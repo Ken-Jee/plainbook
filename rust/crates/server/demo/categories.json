@@ -1,0 +1,296 @@
+{
+  "acme logistics payroll": [
+    "income.pay",
+    0.98,
+    "paycheck",
+    "income"
+  ],
+  "bean there": [
+    "dining.coffee",
+    0.95,
+    "coffee",
+    "spend"
+  ],
+  "bowl o rama": [
+    "fun.events",
+    0.9,
+    "bowling",
+    "spend"
+  ],
+  "burger barn": [
+    "dining.fast_food",
+    0.9,
+    "fast food",
+    "spend"
+  ],
+  "cafe luna": [
+    "dining.coffee",
+    0.7,
+    "cafe: coffee or lunch",
+    "spend"
+  ],
+  "cashbridge": [
+    "transfer.advance",
+    0.9,
+    "pay advance and repayment",
+    "transfer"
+  ],
+  "cellwave wireless": [
+    "utilities.phone",
+    0.96,
+    "mobile phone",
+    "bill"
+  ],
+  "cineplex": [
+    "fun.events",
+    0.9,
+    "movies",
+    "spend"
+  ],
+  "city water utility": [
+    "utilities.water",
+    0.96,
+    "water bill",
+    "bill"
+  ],
+  "cloudlocker": [
+    "subscriptions.tech.cloud",
+    0.7,
+    "cloud storage",
+    "subscription"
+  ],
+  "notewise": [
+    "subscriptions.tech.ai",
+    0.95,
+    "AI assistant subscription",
+    "subscription"
+  ],
+  "costbox": [
+    "groceries",
+    0.75,
+    "warehouse club: groceries and household",
+    "spend"
+  ],
+  "dripworks": [
+    "dining.coffee",
+    0.95,
+    "coffee",
+    "spend"
+  ],
+  "drivewell auto finance": [
+    "debt.loan",
+    0.95,
+    "car loan payment",
+    "debt"
+  ],
+  "fiberline": [
+    "utilities.internet",
+    0.96,
+    "internet",
+    "bill"
+  ],
+  "fitloop": [
+    "subscriptions.other",
+    0.9,
+    "gym membership",
+    "subscription"
+  ],
+  "foreign transaction fee": [
+    "fees.foreign",
+    0.98,
+    "foreign transaction fee",
+    "spend"
+  ],
+  "freshmart": [
+    "groceries",
+    0.95,
+    "groceries",
+    "spend"
+  ],
+  "fuelstop": [
+    "transport.gas",
+    0.95,
+    "gas",
+    "spend"
+  ],
+  "greenbin waste": [
+    "utilities",
+    0.9,
+    "trash pickup",
+    "bill"
+  ],
+  "homebase depot": [
+    "shopping.home",
+    0.85,
+    "home improvement",
+    "spend"
+  ],
+  "megamart": [
+    "shopping.online",
+    0.8,
+    "online marketplace",
+    "spend"
+  ],
+  "newsly": [
+    "subscriptions.other",
+    0.8,
+    "news subscription",
+    "subscription"
+  ],
+  "overdraft fee": [
+    "fees.bank",
+    0.98,
+    "overdraft fee",
+    "spend"
+  ],
+  "pagewise": [
+    "subscriptions.other",
+    0.85,
+    "book club",
+    "subscription"
+  ],
+  "partshive": [
+    "tech.hardware",
+    0.9,
+    "electronics parts",
+    "spend"
+  ],
+  "payment thank you": [
+    "transfer.card_payment",
+    0.98,
+    "paying off the card",
+    "transfer"
+  ],
+  "pedalco bike share": [
+    "transport",
+    0.85,
+    "bike share membership",
+    "subscription"
+  ],
+  "pharmaplus": [
+    "health.pharmacy",
+    0.9,
+    "pharmacy",
+    "spend"
+  ],
+  "pizza planet": [
+    "dining.delivery",
+    0.85,
+    "food delivery",
+    "spend"
+  ],
+  "primeshow": [
+    "subscriptions.media.streaming",
+    0.9,
+    "video streaming",
+    "subscription"
+  ],
+  "promptly": [
+    "subscriptions.tech.software",
+    0.9,
+    "AI writing tool",
+    "subscription"
+  ],
+  "promptly payout": [
+    "income.other",
+    0.95,
+    "creator payout",
+    "income"
+  ],
+  "purchase interest charge": [
+    "fees.interest",
+    0.98,
+    "card interest",
+    "spend"
+  ],
+  "quickcuts": [
+    "personal.hair",
+    0.95,
+    "haircut",
+    "spend"
+  ],
+  "riverbend apartments": [
+    "rent",
+    0.98,
+    "rent",
+    "bill"
+  ],
+  "shield auto insurance": [
+    "insurance.car",
+    0.97,
+    "car insurance",
+    "bill"
+  ],
+  "steamy games": [
+    "fun.games",
+    0.95,
+    "video games",
+    "spend"
+  ],
+  "streamflix": [
+    "subscriptions.media.streaming",
+    0.95,
+    "video streaming",
+    "subscription"
+  ],
+  "sunshine power": [
+    "utilities.electric",
+    0.97,
+    "electric bill",
+    "bill"
+  ],
+  "sushi go": [
+    "dining.restaurants",
+    0.9,
+    "restaurant",
+    "spend"
+  ],
+  "taco orbit": [
+    "dining.fast_food",
+    0.9,
+    "fast food",
+    "spend"
+  ],
+  "transfer from checking": [
+    "transfer.own",
+    0.98,
+    "from checking",
+    "transfer"
+  ],
+  "transfer to savings account": [
+    "transfer.own",
+    0.98,
+    "to savings",
+    "transfer"
+  ],
+  "tunebox": [
+    "subscriptions.media.music",
+    0.95,
+    "music streaming",
+    "subscription"
+  ],
+  "visa signature payment": [
+    "transfer.card_payment",
+    0.98,
+    "card payment",
+    "transfer"
+  ],
+  "voltforge": [
+    "tech.hardware",
+    0.92,
+    "computer parts",
+    "spend"
+  ],
+  "zappy": [
+    "shopping.clothing",
+    0.85,
+    "shoes",
+    "spend"
+  ],
+  "zelle payment to sam q": [
+    "transfer.p2p",
+    0.4,
+    "payment to a person: rent share or a loan?",
+    "transfer"
+  ]
+}

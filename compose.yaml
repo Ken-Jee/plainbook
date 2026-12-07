@@ -1,0 +1,144 @@
+services:
+  app:
+    image: moneyhub-oss:local
+    build: .
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MONEYHUB_DATA_DIR: /data
+      MONEYHUB_BIND: 0.0.0.0
+      MONEYHUB_PORT: "8151"
+      MONEYHUB_PASSWORD_FILE: /run/secrets/moneyhub_password
+      MONEYHUB_LINK_HELPER: "1"
+    ports:
+      - "127.0.0.1:${MONEYHUB_PORT:-8151}:8151"
+    volumes:
+      - data:/data
+    secrets:
+      - source: moneyhub_password
+        target: moneyhub_password
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+    restart: unless-stopped
+
+  sync:
+    image: moneyhub-oss:local
+    build: .
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      disable: true
+    command: ["moneyhub", "sync", "--watch"]
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.sync
+        required: false
+    environment:
+      MONEYHUB_DATA_DIR: /data
+      MONEYHUB_BIND: 0.0.0.0
+      MONEYHUB_PORT: "8151"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+
+  jobs:
+    image: moneyhub-oss:local
+    build: .
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      disable: true
+    command: ["moneyhub", "schedule", "--jobs", "push,receipts,backup,audit"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MONEYHUB_DATA_DIR: /data
+      MONEYHUB_BIND: 0.0.0.0
+      MONEYHUB_PORT: "8151"
+      MONEYHUB_PASSWORD_FILE: /run/secrets/moneyhub_password
+    volumes:
+      - data:/data
+    secrets:
+      - source: moneyhub_password
+        target: moneyhub_password
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+    restart: unless-stopped
+
+  demo:
+    image: moneyhub-oss:local
+    build: .
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /data:size=256m,uid=10001,gid=10001,mode=0700
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    profiles: ["demo"]
+    command: ["moneyhub", "demo"]
+    environment:
+      MONEYHUB_BIND: 0.0.0.0
+      MONEYHUB_PORT: "8151"
+    ports:
+      - "127.0.0.1:8152:8151"
+
+  ocr:
+    build:
+      context: .
+      dockerfile: Dockerfile.ocr
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      disable: true
+    profiles: ["ocr"]
+    command: ["moneyhub", "intake", "--watch", "/data/intake-inbox"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MONEYHUB_DATA_DIR: /data
+      MONEYHUB_OCR: "1"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+
+volumes:
+  data:
+
+secrets:
+  moneyhub_password:
+    file: ./secrets/moneyhub_password

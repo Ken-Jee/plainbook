@@ -1,0 +1,672 @@
+use hub_store::config::Config;
+use platform::{bank::Store, credentials::TokenCipher, file_import::Settings};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
+};
+use views::py::Get;
+fn parse(
+    args: &[String],
+    allowed: &[&str],
+    position: bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(option) = arg.strip_prefix("--") {
+            let (key, inline) = option
+                .split_once('=')
+                .map_or((option, None), |(k, v)| (k, Some(v)));
+            if !allowed.contains(&key) {
+                return Err(format!("unrecognized argument --{key}"));
+            }
+            let value = if let Some(value) = inline {
+                value.to_string()
+            } else {
+                i += 1;
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("--{key} needs a value"))?
+            };
+            out.insert(key.into(), value);
+        } else if position && !out.contains_key("path") {
+            out.insert("path".into(), arg.clone());
+        } else {
+            return Err("unrecognized argument".into());
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+fn stdin_secret(trim: bool) -> Result<String, String> {
+    struct Echo(Option<libc::termios>);
+    impl Drop for Echo {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                unsafe {
+                    libc::tcsetattr(0, libc::TCSANOW, &old);
+                }
+            }
+        }
+    }
+    let mut echo = Echo(None);
+    unsafe {
+        if libc::isatty(0) == 1 {
+            let mut old = std::mem::MaybeUninit::<libc::termios>::uninit();
+            if libc::tcgetattr(0, old.as_mut_ptr()) == 0 {
+                let old = old.assume_init();
+                let mut noecho = old;
+                noecho.c_lflag &= !libc::ECHO;
+                if libc::tcsetattr(0, libc::TCSANOW, &noecho) == 0 {
+                    echo.0 = Some(old);
+                }
+            }
+        }
+    }
+    let mut raw = String::new();
+    io::stdin()
+        .read_line(&mut raw)
+        .map_err(|_| "cannot read stdin")?;
+    Ok(if trim {
+        raw.trim().to_string()
+    } else {
+        raw.trim_end_matches(['\r', '\n']).to_string()
+    })
+}
+extern "C" fn terminate(signal: i32) {
+    platform::STOP.store(signal, std::sync::atomic::Ordering::SeqCst);
+}
+pub(crate) fn signals() {
+    unsafe {
+        libc::signal(libc::SIGTERM, terminate as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, terminate as *const () as libc::sighandler_t);
+    }
+}
+pub(crate) fn stopped() -> i32 {
+    platform::STOP.load(std::sync::atomic::Ordering::SeqCst)
+}
+pub(crate) fn pause(seconds: u64) {
+    for _ in 0..seconds * 10 {
+        if stopped() != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+/// The link page is plain HTTP, so its Plaid tokens would cross the network in clear: serve it on
+/// loopback unless the owner asks for a private-network address with --lan.
+fn link_page_bind(bind: &str, lan: bool) -> Result<(), String> {
+    let loopback = bind.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !loopback && !lan {
+        return Err(format!(
+            "link --page serves plain HTTP, so it listens on loopback only; add --lan to serve it on {bind} (link tokens then cross your network unencrypted)"
+        ));
+    }
+    if !loopback {
+        println!("link: warning: the page is plain HTTP; anyone on this network can watch its link tokens");
+    }
+    Ok(())
+}
+fn link_command(argv: &[String]) -> i32 {
+    signals();
+    let watch = argv.iter().any(|s| s == "--watch");
+    let page_mode = argv.iter().any(|s| s == "--page");
+    let lan = argv.iter().any(|s| s == "--lan");
+    let rest = argv
+        .iter()
+        .skip(1)
+        .filter(|s| !["--watch", "--page", "--lan"].contains(&s.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let result = (|| -> Result<(), String> {
+        let args = parse(&rest, &["bind", "port"], false)?;
+        let cfg = Config::from_env()?;
+        let worker = platform::link_job::Worker::new(cfg.clone())?;
+        let bind = args.get("bind").cloned().unwrap_or(cfg.bind);
+        if page_mode {
+            link_page_bind(&bind, lan)?;
+        }
+        let port = args
+            .get("port")
+            .map(|p| p.parse::<u16>().map_err(|_| "bad port"))
+            .transpose()?
+            .unwrap_or(0);
+        let mut page = |token: &str| {
+            platform::link_page::serve_once(
+                token,
+                &bind,
+                port,
+                std::time::Duration::from_secs(600),
+                |url| {
+                    println!("link: open {url} in a browser");
+                    let _ = io::stdout().flush();
+                },
+            )
+        };
+        loop {
+            let handled = worker.once(
+                std::time::Duration::from_millis(250),
+                if page_mode { Some(&mut page) } else { None },
+            )?;
+            if !watch {
+                println!(
+                    "link {}",
+                    views::json::dumps_spaced(&json!({"handled":handled}))
+                );
+                return Ok(());
+            }
+            if stopped() != 0 {
+                return Ok(());
+            }
+            if handled.is_none() {
+                pause(2);
+            }
+        }
+    })();
+    if stopped() != 0 {
+        return 128 + stopped();
+    }
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("STOP: {e}");
+            1
+        }
+    }
+}
+fn sync_once(cfg: &Config) -> Result<i32, String> {
+    let (mut result, source) = crate::oss_jobs::sync(cfg)?;
+    if !source {
+        println!("sync: {}", crate::oss_jobs::NO_SOURCE);
+    }
+    let success = source && ["done", "skipped"].contains(&result.s("state"));
+    result["error"] = json!(views::py::truthy(
+        result.get("error").unwrap_or(&serde_json::Value::Null)
+    ));
+    println!("sync {}", views::json::dumps_spaced(&result));
+    Ok(if success { 0 } else { 1 })
+}
+fn sync_command(argv: &[String]) -> i32 {
+    signals();
+    let result = (|| -> Result<i32, String> {
+        let cfg = Config::from_env()?;
+        if argv.len() == 1 {
+            return sync_once(&cfg);
+        }
+        if argv.len() != 2 || argv[1] != "--watch" {
+            return Err("usage: moneyhub sync [--watch]".into());
+        }
+        let jobs = if cfg.bank_source.is_some() {
+            vec![(
+                "sync".to_string(),
+                if cfg.bank_source.as_deref() == Some("simplefin") {
+                    14400.0
+                } else {
+                    1800.0
+                },
+            )]
+        } else {
+            vec![]
+        };
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        loop {
+            if stopped() != 0 {
+                return Ok(128 + stopped());
+            }
+            if cfg.data_dir.join("sync-request").exists() {
+                let _ = sync_once(&cfg)?;
+            }
+            let out = platform::scheduler::run_due(
+                &jobs,
+                &cfg.data_dir,
+                "sync-schedule.json",
+                None,
+                false,
+                |_| {
+                    let (res, source) =
+                        crate::oss_jobs::sync(&cfg).map_err(platform::scheduler::JobError::from)?;
+                    if !source {
+                        return Ok(json!({"state":"skipped"}));
+                    }
+                    let mut out = json!({"state":if ["done","skipped"].contains(&res.s("state")){"ok"}else{"failed"},"error":res.at("error")});
+                    for key in ["added", "modified", "removed"] {
+                        if let Some(n) = res.get(key) {
+                            out[key] = n.clone();
+                        }
+                    }
+                    Ok(out)
+                },
+            )?;
+            for (name, row) in out.as_object().into_iter().flatten() {
+                if row.s("state") != "wait" {
+                    println!(
+                        "scheduler: {name} {}{}",
+                        row.s("state"),
+                        row.at("error")
+                            .as_str()
+                            .map(|e| format!(" ({e})"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+            if cfg.data_dir.join("link/request.json").exists()
+                && !busy.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let busy = busy.clone();
+                let cfg = cfg.clone();
+                std::thread::spawn(move || {
+                    if let Ok(worker) = platform::link_job::Worker::new(cfg) {
+                        let _ = worker.once(std::time::Duration::from_millis(250), None);
+                    }
+                    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            let _ = io::stdout().flush();
+            pause(2);
+        }
+    })();
+    if stopped() != 0 {
+        return 128 + stopped();
+    }
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            println!("STOP: {e}");
+            1
+        }
+    }
+}
+fn backup_command(argv: &[String]) -> i32 {
+    let restore = argv[0] == "restore";
+    let no_files = argv.iter().any(|a| a == "--no-files");
+    let force = argv.iter().any(|a| a == "--force");
+    let dry = argv.iter().any(|a| a == "--dry-run");
+    if argv.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("usage: moneyhub {} [options]", argv[0]);
+        return 0;
+    }
+    let rest = argv
+        .iter()
+        .skip(1)
+        .filter(|a| {
+            !if restore {
+                ["--force", "--dry-run"].contains(&a.as_str())
+            } else {
+                a.as_str() == "--no-files"
+            }
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let args = match parse(&rest, if restore { &[] } else { &["out"] }, restore) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("moneyhub: error: {e}");
+            return 2;
+        }
+    };
+    if restore && !args.contains_key("path") {
+        eprintln!("moneyhub: error: archive file is required");
+        return 2;
+    }
+    let result = (|| -> Result<(), String> {
+        let cfg = Config::from_env()?;
+        hub_store::config::check_private_dir(&cfg.data_dir)?;
+        if restore {
+            let path = &args["path"];
+            let got =
+                platform::backup::restore_paths(std::path::Path::new(path), &platform::backup::Paths::configured(&cfg), force, dry)?;
+            println!(
+                "restore {path}: {} files, schema v{}, checkpoint={}{}{}",
+                got.i("files"),
+                got.at("schema"),
+                got.s("checkpoint"),
+                if dry { " (dry run)" } else { "" },
+                got.at("moved_aside")
+                    .as_str()
+                    .map(|p| format!(", old files in {p}"))
+                    .unwrap_or_default()
+            );
+        } else {
+            let got = platform::backup::create_paths(
+                &platform::backup::Paths::configured(&cfg),
+                args.get("out").map(std::path::Path::new),
+                !no_files,
+                None,
+                None,
+            )?;
+            println!(
+                "backup {} ({} bytes, {} files, schema v{}, checkpoint={})",
+                got.s("file"),
+                got.i("bytes"),
+                got.i("files"),
+                got.at("schema"),
+                got.s("checkpoint")
+            );
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("STOP: {e}");
+            1
+        }
+    }
+}
+
+fn demo_command(argv:&[String])->i32 {
+    let result=(||->Result<(),String>{
+        let args=parse(&argv[1..],&["bind","port"],false)?;
+        let mut cfg=Config::from_env()?;
+        let announce=!cfg.no_auth && cfg.pin.is_none();
+        cfg.data_dir=cfg.data_dir.join("demo");
+        cfg.money_db=cfg.data_dir.join("bank.sqlite");
+        cfg.statements=cfg.data_dir.join("bill-statements.jsonl");
+        cfg.bank_source=Some("demo".into());
+        cfg.demo=true;
+        if !cfg.no_auth && cfg.pin.is_none(){cfg.pin=Some("demo".into());}
+        if cfg.no_auth{cfg.pin=None;}
+        let cfg=cfg.validate()?;
+        hub_store::hubdb::private_dir(&cfg.data_dir).map_err(|e|e.to_string())?;
+        for name in ["hub.sqlite","hub.sqlite-journal","hub.sqlite-wal","hub.sqlite-shm",
+                     "passkeys.sqlite","passkeys.sqlite-journal","passkeys.sqlite-wal","passkeys.sqlite-shm"] {
+            match std::fs::remove_file(cfg.data_dir.join(name)){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}
+        }
+        let counts=workers::fixture::build(cfg.money_db.to_str().ok_or("invalid bank path")?,crate::hub::today()?,&[7]).map_err(|e|e.to_string())?;
+        let mut hub=crate::hub::Hub::open(cfg.clone())?;
+        for mut bill in rebuild::bills::parse_list(include_str!("../demo/bills.csv")).map_err(|e|e.to_string())? {
+            bill["source"]=json!("list");
+            crate::writes::bills::add_bill(&mut hub,bill.as_object().ok_or("bad demo bill")?).map_err(|_|"cannot seed demo bills")?;
+        }
+        hub_store::hubdb::set_setting(&hub.hub,"paydays",&views::json::dumps_spaced(&json!({"cadence":"biweekly","anchor":counts.payday_anchor.iso(),"source":"calendar"}))).map_err(|e|e.to_string())?;
+        hub.bump();
+        let view=hub.data().map_err(|_|"cannot rebuild demo")?;
+        let calls=serde_json::from_str(include_str!("../demo/categories.json")).map_err(|e|e.to_string())?;
+        workers::classify::seed_fixture(&hub.hub,rebuild::py::arr(view.d.at("txns")),&calls).map_err(|e|e.to_string())?;
+        drop(hub);
+        if announce{println!("demo sign-in PIN: demo");}
+        let port=args.get("port").map(|p|p.parse::<u16>().map_err(|_|"bad port")).transpose()?;
+        crate::serve_config(cfg,crate::cli::ServeArgs{bind:args.get("bind").cloned(),port})
+    })();
+    match result{Ok(())=>0,Err(e)=>{eprintln!("{e}");1}}
+}
+
+fn migrate_command(argv:&[String])->i32 {
+    let outcome=(||->Result<(),String>{
+        let flags=argv[1..].iter().filter(|s|!["--status","--baseline"].contains(&s.as_str())).cloned().collect::<Vec<_>>();
+        let args=parse(&flags,&["target"],false)?;
+        let target=args.get("target").map(|s|s.parse::<i64>().map_err(|_|"--target requires an integer")).transpose()?;
+        let inspect=argv.iter().any(|s|s=="--status");
+        let baseline=argv.iter().any(|s|s=="--baseline");
+        let cfg=Config::from_env()?;
+        hub_store::config::check_private_dir(&cfg.data_dir)?;
+        let db=cfg.hub_db();
+        if !db.exists() && (inspect||baseline) {
+            println!("app store {}: not found{}",db.display(),if inspect{"; nothing to report"}else{""});
+            return if inspect{Ok(())}else{Err("no store to stamp".into())};
+        }
+        let held=if !inspect {
+            hub_store::hubdb::private_dir(&cfg.data_dir).map_err(|e|e.to_string())?;
+            Some(hub_store::heavylock::hold_file(&cfg.data_dir.join("hub.sqlite.lock"),true).map_err(|e|e.to_string())?)
+        }else{None};
+        let before=if db.exists(){hub_store::hubdb::status(&db)?}else{json!({"version":0,"pending":[]})};
+        if inspect {
+            println!("app store {}: schema v{} of v{}",db.display(),before.i("version"),before.i("head"));
+            for row in before.at("pending").as_array().into_iter().flatten(){println!("pending v{} {}",row.i("version"),row.s("name"));}
+            return Ok(());
+        }
+        if before.i("version")>0 && before.at("pending").as_array().is_some_and(|a|!a.is_empty()) {
+            let backed=platform::backup::create_paths(&platform::backup::Paths::configured(&cfg),Some(&cfg.data_dir.join("backups")),true,None,held.as_ref())?;
+            println!("backup {} ({} bytes)",backed.s("file"),backed.i("bytes"));
+        }
+        let _conn=hub_store::hubdb::migrate_locked(&db,target,baseline,held.as_ref().expect("mutation holds migration lock"))?;
+        let after=hub_store::hubdb::status(&db)?;
+        if baseline {println!("app store {}: stamped as baseline v1",db.display());}
+        let count=(after.i("version")-before.i("version")-i64::from(baseline)).max(0);
+        if count>0 {println!("app store {}: migrated to v{} (ran {count})",db.display(),after.i("version"));}
+        else {println!("app store {}: already at v{}",db.display(),after.i("version"));}
+        Ok(())
+    })();
+    match outcome{Ok(())=>0,Err(e)=>{println!("STOP: {e}");1}}
+}
+
+pub fn help(argv:&[String])->Option<i32>{
+    if !argv.iter().any(|s|s=="--help"||s=="-h"){return None;}
+    if argv.first().map(String::as_str)==Some("short"){return None;}
+    let key=argv.first().filter(|s|!s.starts_with('-')).map_or("",String::as_str);
+    let help:serde_json::Value=serde_json::from_str(include_str!("public-cli-help.json")).expect("public help");
+    if let Some(text)=help.get(key).and_then(serde_json::Value::as_str){print!("{text}");Some(0)}else{None}
+}
+
+pub fn lease(argv: &[String]) -> Option<hub_store::heavylock::Held> {
+    let command = argv.first()?.as_str();
+    if ["restore", "serve", "fixture", "passwd-hash", "bank-key", "aliases"].contains(&command) {
+        return None;
+    }
+    let result = Config::from_env().and_then(|cfg| {
+        hub_store::config::check_private_dir(&cfg.data_dir)?;
+        hub_store::hubdb::private_dir(&cfg.data_dir).map_err(|error| error.to_string())?;
+        hub_store::heavylock::running(&cfg.data_dir).map_err(|error| error.to_string())
+    });
+    match result {
+        Ok(held) => Some(held),
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    }
+}
+
+pub fn run(argv: &[String]) -> Option<i32> {
+    let cmd = argv.first()?.as_str();
+    if cmd == "trial-push" {
+        return Some(workers::trialpush::cli_app(&argv[1..]));
+    }
+    if cmd=="logos-fetch" {
+        let result=(||->Result<(),String>{
+            let flags=argv[1..].iter().filter(|s|!["--retry","--dry-run"].contains(&s.as_str())).cloned().collect::<Vec<_>>();
+            let args=parse(&flags,&["max"],false)?;
+            let max=args.get("max").map(|s|s.parse::<i64>().map_err(|_|"--max requires an integer")).transpose()?.unwrap_or(60);
+            let hub=crate::hub::Hub::open(Config::from_env()?)?;
+            let _files = hub_store::heavylock::hold(&hub.cfg.data_dir, true).map_err(|e|e.to_string())?;
+            let view=hub.data().map_err(|_|"cannot rebuild merchant list")?;
+            let result=platform::logos::run(rebuild::py::arr(view.d.at("txns")),&hub.cfg.data_dir,max,argv.iter().any(|s|s=="--retry"),argv.iter().any(|s|s=="--dry-run"),None,None)?;
+            println!("logos-fetch {}",views::json::dumps_spaced(&result));Ok(())
+        })();return Some(match result{Ok(())=>0,Err(e)=>{eprintln!("{e}");1}});
+    }
+    if cmd=="sessions" {
+        if argv.len()!=2||argv[1]!="revoke-all" {eprintln!("usage: moneyhub sessions revoke-all");return Some(2);}
+        let result=(||->Result<usize,String>{
+            let cfg=Config::from_env()?;
+            let path=cfg.hub_db();
+            if !path.exists(){return Ok(0);}
+            let c=hub_store::hubdb::open(&path,false)?;
+            crate::identity::revoke_all(&c,crate::auth::now_f() as i64)
+        })();
+        return Some(match result{Ok(n)=>{println!("ended {n} sign-in(s); every browser must sign in again");0},Err(e)=>{eprintln!("{e}");1}});
+    }
+    if cmd=="short" {return Some(crate::shorthand::run(&argv[1..]));}
+    if cmd=="aliases" {return Some(if argv.len()==1 {crate::shorthand::aliases()}else{2});}
+    if cmd=="classify" {
+        if argv.len()!=1 {eprintln!("usage: moneyhub classify");return Some(2);}
+        let result=(||->Result<(),String>{
+            let hub=crate::hub::Hub::open(Config::from_env()?)?;
+            let view=hub.data().map_err(|_|"cannot profile merchants")?;
+            let profile=workers::classify::profile(rebuild::py::arr(view.d.at("txns")));
+            let inflow=profile.iter().filter(|p|p.inflow).count();
+            println!("clusters={} spend={} inflow={inflow}",profile.len(),profile.len()-inflow);Ok(())
+        })();
+        return Some(match result{Ok(())=>0,Err(e)=>{eprintln!("{e}");1}});
+    }
+    if cmd=="demo" {return Some(demo_command(argv));}
+    if cmd=="schedule" {return Some(crate::schedule_cli::run(argv));}
+    if cmd=="migrate" {return Some(migrate_command(argv));}
+    if cmd=="intake"{return Some(crate::intake_cli::run(argv));}
+    if ["backup", "restore"].contains(&cmd) {
+        return Some(backup_command(argv));
+    }
+    if cmd == "link" {
+        return Some(link_command(argv));
+    }
+    if cmd == "sync" {
+        return Some(sync_command(argv));
+    }
+    if !["import-file", "bank-key", "bank-token", "passwd-hash"].contains(&cmd) {
+        return None;
+    }
+    if argv[1..].iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: moneyhub {cmd} [options]");
+        return Some(0);
+    }
+    let parsed = match cmd {
+        "bank-key" => parse(&argv[1..], &["out"], false),
+        "bank-token" => parse(&argv[1..], &["item", "env", "institution-name"], false),
+        "import-file" => parse(
+            &argv[1..],
+            &["format", "map", "preset", "account", "name", "currency"],
+            true,
+        ),
+        _ => {
+            if argv.len() == 1 {
+                Ok(BTreeMap::new())
+            } else {
+                Err("unrecognized argument".into())
+            }
+        }
+    };
+    let args = match parsed {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("usage: moneyhub {cmd} [options]\nmoneyhub: error: {error}");
+            return Some(2);
+        }
+    };
+    let required = match cmd {
+        "bank-key" => &["out"][..],
+        "bank-token" => &["item", "env"][..],
+        "import-file" => &["path"][..],
+        _ => &[][..],
+    };
+    if required.iter().any(|k| !args.contains_key(*k))
+        || cmd == "bank-token"
+            && args
+                .get("env")
+                .is_some_and(|s| !["sandbox", "production"].contains(&s.as_str()))
+        || cmd == "import-file"
+            && args
+                .get("format")
+                .is_some_and(|s| !["csv", "ofx", "qfx"].contains(&s.as_str()))
+    {
+        eprintln!("usage: moneyhub {cmd} [options]\nmoneyhub: error: missing or invalid argument");
+        return Some(2);
+    }
+    let result = (|| -> Result<(), String> {
+        match cmd {
+            "passwd-hash" => {
+                if argv.len() != 1 {
+                    return Err("passwd-hash takes no arguments".into());
+                }
+                let raw = stdin_secret(false)?;
+                if unsafe { libc::isatty(0) } == 1 && stdin_secret(false)? != raw {
+                    return Err("the passwords differ".into());
+                }
+                if raw.chars().count() < 8 {
+                    return Err("the password must be at least 8 characters".into());
+                }
+                println!("{}", platform::credentials::verifier(&raw)?);
+            }
+            "bank-key" => {
+                use base64::Engine;
+                let path = args.get("out").ok_or("--out is required")?;
+                platform::bank_key::refuse_inside(
+                    std::path::Path::new(path),
+                    &platform::bank_key::data_dir_from_env(),
+                    "--out",
+                )?;
+                let key = base64::engine::general_purpose::URL_SAFE
+                    .encode(crate::auth::random_bytes::<32>());
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            format!("{path} exists already (refusing to replace a bank key)")
+                        } else {
+                            "cannot create the bank key file".into()
+                        }
+                    })?;
+                file.write_all(format!("{key}\n").as_bytes())
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "bank key written to {path} (fingerprint {}); mount it as a secret into the sync process only, as MONEYHUB_BANK_KEY_FILE",
+                    &platform::hash(key.as_bytes())[..12]
+                );
+            }
+            "bank-token" => {
+                let item = args.get("item").ok_or("--item is required")?;
+                let env = args
+                    .get("env")
+                    .filter(|e| ["sandbox", "production"].contains(&e.as_str()))
+                    .ok_or("--env must be sandbox or production")?;
+                let cfg = Config::from_env()?;
+                hub_store::config::check_private_dir(&cfg.data_dir)?;
+                let raw = stdin_secret(true)?;
+                if raw.is_empty() {
+                    return Err("give the token on stdin (it is never echoed back)".into());
+                }
+                let cipher = TokenCipher::from_env()?;
+                let store = Store::open(&cfg.money_db)?;
+                let row: Option<(String, Option<String>)> = store
+                    .db
+                    .query_row(
+                        "SELECT env,institution_name FROM items WHERE item_id=?",
+                        [item],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                if let Some((old, _)) = row {
+                    if old != *env {
+                        return Err(format!(
+                            "item {item} is already in the {old} env; pass --env {old}"
+                        ));
+                    }
+                    store
+                        .db
+                        .execute(
+                            "UPDATE items SET token_item=? WHERE item_id=?",
+                            rusqlite::params![cipher.encrypt(&raw)?, item],
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    store.upsert_item(&json!({"item_id":item,"env":env,"token_item":cipher.encrypt(&raw)?,"institution_name":args.get("institution-name")}))?;
+                }
+                println!("item {item}: credential encrypted in the bank store (env {env})");
+            }
+            _ => {
+                if !args.contains_key("path") {
+                    return Err("a statement path is required".into());
+                }
+                let cfg = Config::from_env()?;
+                hub_store::config::check_private_dir(&cfg.data_dir)?;
+                let settings = Settings::from_options(&args)?;
+                let counts = settings.sync(&cfg.money_db)?;
+                let note = settings
+                    .preset
+                    .map(|p| format!(" preset={p} (unverified layout)"))
+                    .unwrap_or_default();
+                println!("import {}{note}", views::json::dumps_spaced(&counts));
+            }
+        }
+        Ok(())
+    })();
+    Some(match result {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("STOP: {e}");
+            1
+        }
+    })
+}

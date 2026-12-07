@@ -1,0 +1,1629 @@
+use crate::Error;
+use crate::py::{self, Obj, Py, add_days, date, day10, month_end, truthy};
+use crate::taxonomy::{OUTFLOW_ROLES, Taxonomy};
+use indexmap::IndexMap;
+use money_core::{Cents, Day};
+use crate::tx::{Rule, Targets, Tx};
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use foldhash::{HashMap, HashMapExt, HashSet};
+
+pub const CADENCES: [(&str, i64, i64); 5] =
+    [("weekly", 7, 2), ("biweekly", 14, 3), ("monthly", 30, 5), ("quarterly", 91, 10), ("yearly", 365, 20)];
+pub const SUBSCRIPTION_ROLES: [&str; 2] = ["subscription", "discretionary"];
+pub const BILL_ROLES: [&str; 1] = ["fixed"];
+pub const BILL_LIKE_ROLES: [&str; 3] = ["fixed", "subscription", "debt"];
+pub const FLEX_ROLES: [&str; 4] = ["essential", "discretionary", "fees", "unsorted"];
+pub const SILENT_STATUSES: [&str; 2] = ["notbill", "cancelled"];
+pub const ROLL_BACK_CADENCES: [&str; 2] = ["semimonthly", "monthly"];
+pub const PROJECT_CAP: usize = 400;
+
+fn step_days(c: &str) -> Option<i64> {
+    match c {
+        "weekly" => Some(7),
+        "biweekly" => Some(14),
+        _ => None,
+    }
+}
+
+fn step_months(c: &str) -> Option<i64> {
+    match c {
+        "monthly" => Some(1),
+        "quarterly" => Some(3),
+        "yearly" => Some(12),
+        _ => None,
+    }
+}
+
+pub fn snap_days(c: &str) -> i64 {
+    match c {
+        "weekly" => 2,
+        "biweekly" | "semimonthly" => 3,
+        "monthly" => 5,
+        "quarterly" => 10,
+        "yearly" => 20,
+        _ => 0,
+    }
+}
+
+
+pub fn counts_as_due(r: &Value) -> bool {
+    if r.t("ended") {
+        return false;
+    }
+    if r.at("status").as_str() == Some("cancelled") && r.t("charged_after_cancel") {
+        return true;
+    }
+    !r.at("status").as_str().is_some_and(|s| SILENT_STATUSES.contains(&s))
+}
+
+pub fn role_of<'a>(t: &'a Value) -> std::borrow::Cow<'a, str> {
+    if t.t("role") {
+        return std::borrow::Cow::Borrowed(t.s("role"));
+    }
+    let cat = if t.t("category") { t.s("category") } else { "other" };
+    std::borrow::Cow::Owned(default_tax().role(cat).to_string())
+}
+
+pub fn role_with<'a>(t: &'a Value, tax: &'a Taxonomy) -> &'a str {
+    if t.t("role") {
+        return t.s("role");
+    }
+    tax.role(if t.t("category") { t.s("category") } else { "other" })
+}
+
+pub fn default_tax() -> &'static Taxonomy {
+    static T: std::sync::LazyLock<Taxonomy> = std::sync::LazyLock::new(|| Taxonomy::new(crate::taxonomy::default_rows()));
+    &T
+}
+
+pub fn is_spend(t: &Value) -> bool {
+    OUTFLOW_ROLES.contains(&role_of(t).as_ref())
+}
+
+pub fn merge_splits(txns: &[Value]) -> Result<Vec<Cow<'_, Value>>, Error> {
+    if !txns.iter().any(|t| t.t("split_of")) {
+        return Ok(txns.iter().map(Cow::Borrowed).collect());
+    }
+    let mut out: Vec<Cow<Value>> = Vec::new();
+    let mut groups: py::FastIndexMap<String, (usize, Cents)> = py::FastIndexMap::default();
+    for t in txns {
+        if !t.t("split_of") {
+            out.push(Cow::Borrowed(t));
+            continue;
+        }
+        let sid = t.s("split_of").to_string();
+        let (gi, big) = match groups.get(&sid) {
+            Some(&g) => g,
+            None => {
+                let mut g = t.clone();
+                let o = py::obj_mut(&mut g);
+                o.insert("transaction_id".into(), json!(sid));
+                o.insert("amount_cents".into(), json!(0));
+                o.shift_remove("split_of");
+                out.push(Cow::Owned(g));
+                groups.insert(sid.clone(), (out.len() - 1, Cents::ZERO));
+                (out.len() - 1, Cents::ZERO)
+            }
+        };
+        let amt = t.c("amount_cents");
+        let g = py::obj_mut(out[gi].to_mut());
+        let total = py::add(g.c("amount_cents"), amt)?;
+        g.insert("amount_cents".into(), json!(total));
+        let a = py::abs(amt)?;
+        let mut nb = big;
+        if a > big {
+            nb = a;
+            g.insert("category".into(), t.at("category").clone());
+            g.insert("role".into(), t.at("role").clone());
+        }
+        groups.insert(sid, (gi, nb));
+    }
+    Ok(out)
+}
+
+
+pub fn month_of(d: &str) -> &str {
+    py::head(d, 7)
+}
+
+fn ym(m: &str) -> Result<(i64, i64), Error> {
+    Ok((py::int_str(py::head(m, 4))?, py::int_str(py::slice(m, 5, Some(7)))?))
+}
+
+pub fn prev_month(m: &str) -> Result<String, Error> {
+    let (y, mo) = ym(m)?;
+    Ok(if mo == 1 { format!("{}-12", y - 1) } else { format!("{y}-{:02}", mo - 1) })
+}
+
+pub fn next_month(m: &str) -> Result<String, Error> {
+    let (y, mo) = ym(m)?;
+    Ok(if mo == 12 { format!("{}-01", y + 1) } else { format!("{y}-{:02}", mo + 1) })
+}
+
+pub fn days_in_month(month: &str) -> Result<i64, Error> {
+    let (y, m) = ym(month)?;
+    dim(y, m)
+}
+
+pub fn dim(y: i64, m: i64) -> Result<i64, Error> {
+    let nxt = if m == 12 { date(y + 1, 1, 1)? } else { date(y, m + 1, 1)? };
+    Ok(nxt.days_since(date(y, m, 1)?))
+}
+
+
+pub fn add_months(d: Day, n: i64) -> Result<Day, Error> {
+    let (y0, m0, day) = d.ymd();
+    let total = y0 as i64 * 12 + (m0 as i64 - 1) + n;
+    let (y, m) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+    let last = month_end(y, m)?;
+    date(y, m, (day as i64).min(last.ymd().2 as i64))
+}
+
+pub fn step(d: Day, cadence: &str) -> Result<Day, Error> {
+    match cadence {
+        "weekly" => add_days(d, 7),
+        "biweekly" => add_days(d, 14),
+        c => add_months(d, step_months(c).ok_or(Error::Py("KeyError"))?),
+    }
+}
+
+pub fn next_due(due_day: i64, as_of: Day) -> Result<Day, Error> {
+    let (y, m, _) = as_of.ymd();
+    let dm = dim(y.into(), m.into())?;
+    let d = due_day.min(dm);
+    let cand = replace_day(as_of, d)?;
+    if cand < as_of {
+        let c = add_months(replace_day(as_of, 1)?, 1)?;
+        let (y, m, _) = c.ymd();
+        let dm2 = dim(y.into(), m.into())?;
+        return replace_day(c, due_day.min(dm2));
+    }
+    Ok(cand)
+}
+
+fn replace_day(d: Day, day: i64) -> Result<Day, Error> {
+    let (y, m, _) = d.ymd();
+    date(y as i64, m as i64, day)
+}
+
+pub fn prior_business_day(d: Day) -> Result<Day, Error> {
+    add_days(d, -(0.max(d.weekday() as i64 - 4)))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CadDays {
+    Ints(Vec<i64>),
+    Dates(Vec<Day>),
+}
+
+impl CadDays {
+    pub fn ints(&self) -> &[i64] {
+        match self {
+            CadDays::Ints(v) => v,
+            CadDays::Dates(_) => &[],
+        }
+    }
+    pub fn to_json(&self) -> Value {
+        match self {
+            CadDays::Ints(v) => json!(v),
+            CadDays::Dates(v) => json!(v.iter().map(|d| d.iso()).collect::<Vec<_>>()),
+        }
+    }
+}
+
+pub fn parse_cadence(value: &str) -> Option<(String, CadDays)> {
+    let (name, rest) = match value.split_once(':') {
+        Some((n, r)) => (n, Some(r)),
+        None => (value, None),
+    };
+    let rest_s = rest.unwrap_or("");
+    if step_days(name).is_some() || step_months(name).is_some() {
+        return if rest_s.is_empty() { Some((name.into(), CadDays::Ints(vec![]))) } else { None };
+    }
+    if name == "semimonthly" {
+        let mut set = BTreeSet::new();
+        for x in rest_s.split(',') {
+            if py::strip(x).is_empty() {
+                continue;
+            }
+            match py::int_str(x) {
+                Ok(v) => {
+                    set.insert(v);
+                }
+                Err(Error::Py("OverflowError")) => return None,
+                Err(_) => return None,
+            }
+        }
+        let days: Vec<i64> = set.into_iter().collect();
+        return if days.len() == 2 && days.iter().all(|d| (1..=31).contains(d)) { Some((name.into(), CadDays::Ints(days))) } else { None };
+    }
+    if name == "dates" {
+        let mut set = BTreeSet::new();
+        for x in rest_s.split(',') {
+            let s = py::strip(x);
+            if s.is_empty() {
+                continue;
+            }
+            set.insert(Day::parse_iso(s).ok()?);
+        }
+        let ds: Vec<Day> = set.into_iter().collect();
+        return if ds.is_empty() { None } else { Some((name.into(), CadDays::Dates(ds))) };
+    }
+    None
+}
+
+pub fn first_on_or_after(anchor: Day, cadence: &str, days: &CadDays, t: Day) -> Result<Option<Day>, Error> {
+    if let Some(n) = step_days(cadence) {
+        let k = -(anchor.days_since(t).div_euclid(n));
+        return Ok(Some(add_days(anchor, n * k)?));
+    }
+    if let Some(n) = step_months(cadence) {
+        let (ty, tm, _) = t.ymd();
+        let (ay, am, _) = anchor.ymd();
+        let mut k = ((ty as i64 - ay as i64) * 12 + tm as i64 - am as i64).div_euclid(n) - 1;
+        while add_months(anchor, n * k)? < t {
+            k += 1;
+        }
+        while add_months(anchor, n * (k - 1))? >= t {
+            k -= 1;
+        }
+        return Ok(Some(add_months(anchor, n * k)?));
+    }
+    if cadence == "semimonthly" {
+        let (ty, tm, _) = t.ymd();
+        let (mut y, mut m) = (ty as i64, tm as i64);
+        for _ in 0..3 {
+            let last = dim(y, m)?;
+            for &d in days.ints() {
+                let c = date(y, m, d.min(last))?;
+                if c >= t {
+                    return Ok(Some(c));
+                }
+            }
+            (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        }
+        return Ok(None);
+    }
+    if cadence == "dates" && let CadDays::Dates(ds) = days {
+        return Ok(ds.iter().copied().find(|d| *d >= t));
+    }
+    Ok(None)
+}
+
+fn until10(r: &Value) -> Option<&str> {
+    if r.t("until_date") { Some(py::head(r.s("until_date"), 10)) } else { None }
+}
+
+pub fn covers(r: &Value, d: Day) -> bool {
+    let iso = d.iso();
+    let from = py::head(r.s("from_date"), 10);
+    if r.s("scope") == "one" {
+        return from == iso;
+    }
+    if from > iso.as_str() {
+        return false;
+    }
+    until10(r).is_none_or(|u| iso.as_str() <= u)
+}
+
+pub fn newest<'a>(rules: &'a [Value], field: &str, d: Day) -> Option<&'a Value> {
+    rules.iter().rev().find(|r| r.s("field") == field && covers(r, d))
+}
+
+pub fn rule_start(r: &Value) -> Result<Day, Error> {
+    let mut s = py::day_of(r.at("from_date"))?;
+    if r.s("field") == "day" && let Ok(v) = py::day_of(r.at("value")) {
+        s = s.min(v);
+    }
+    Ok(s)
+}
+
+pub fn in_force(r: &Value, t: Day) -> Result<bool, Error> {
+    Ok(rule_start(r)? <= t && until10(r).is_none_or(|u| t.iso().as_str() <= u))
+}
+
+pub fn probe(gens: &[Value], t: Day) -> Result<Day, Error> {
+    let mut p = t;
+    for r in gens {
+        if r.s("field") == "day" {
+            let from = py::day_of(r.at("from_date"))?;
+            if rule_start(r)? <= t && t < from && until10(r).is_none_or(|u| t.iso().as_str() <= u) {
+                p = p.max(from);
+            }
+        }
+    }
+    Ok(p)
+}
+
+fn slot(days: &[i64], frm: Day) -> Result<i64, Error> {
+    let (y, m, fd) = frm.ymd();
+    let last = dim(y.into(), m.into())?;
+    let fd = fd as i64;
+    if let Some(&hit) = days.iter().find(|&&d| d.min(last) == fd) {
+        return Ok(hit);
+    }
+    py::min_by(days, |&d| ((d.min(last) - fd).abs(), d)).copied().ok_or(Error::Py("ValueError"))
+}
+
+fn shift_slot(days: &[i64], frm: Day, to: Day) -> Result<Vec<i64>, Error> {
+    let s = slot(days, frm)?;
+    let mut set: BTreeSet<i64> = days.iter().copied().filter(|&d| d != s).collect();
+    set.insert(to.ymd().2 as i64);
+    let out: Vec<i64> = set.into_iter().collect();
+    Ok(if out.len() == days.len() { out } else { days.to_vec() })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Regime {
+    pub anchor: Day,
+    pub cad: String,
+    pub days: CadDays,
+}
+
+pub fn regime(base: Regime, gens: &[Value], t: Day) -> Result<Regime, Error> {
+    let mut g = base;
+    let p = probe(gens, t)?;
+    for r in gens {
+        if !in_force(r, p)? {
+            continue;
+        }
+        if r.s("field") == "cadence" {
+            let (c, d) = parse_cadence(r.s("value")).ok_or(Error::Py("TypeError"))?;
+            g.cad = c;
+            g.days = d;
+            g.anchor = py::day_of(r.at("from_date"))?;
+        } else {
+            g.anchor = py::day_of(r.at("value"))?;
+            if g.cad == "semimonthly" {
+                g.days = CadDays::Ints(shift_slot(g.days.ints(), py::day_of(r.at("from_date"))?, g.anchor)?);
+            }
+        }
+    }
+    Ok(g)
+}
+
+pub fn cadence_text(cad: &str, days: &CadDays) -> String {
+    match (cad, days) {
+        ("semimonthly", d) => format!("semimonthly:{}", d.ints().iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")),
+        ("dates", CadDays::Dates(ds)) => format!("dates:{}", ds.iter().map(|d| d.iso()).collect::<Vec<_>>().join(",")),
+        (c, _) => c.to_string(),
+    }
+}
+
+pub fn rule_ok(r: &Value) -> bool {
+    let v = r.at("value");
+    let s = if truthy(v) { v.as_str() } else { Some("") };
+    if r.s("field") == "cadence" {
+        return s.is_some_and(|s| parse_cadence(s).is_some());
+    }
+    s.is_some_and(|s| day10(s).is_ok())
+}
+
+pub fn gen_rules_of(rules: &[Value]) -> Vec<Value> {
+    let mut active: Vec<&Value> = rules.iter().filter(|r| !r.t("undone_at")).collect();
+    active.sort_by_key(|r| r.i("id"));
+    active
+        .into_iter()
+        .filter(|r| r.s("scope") == "forward" && matches!(r.s("field"), "cadence" | "day") && rule_ok(r))
+        .cloned()
+        .collect()
+}
+
+pub fn cadence_in_force(base: Option<&str>, rules: &[Value], t: Day) -> Result<Option<String>, Error> {
+    let gens = gen_rules_of(rules);
+    let p = probe(&gens, t)?;
+    let mut any = false;
+    for r in &gens {
+        if in_force(r, p)? {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return Ok(base.map(str::to_string));
+    }
+    let pb = match parse_cadence(base.unwrap_or("")) {
+        Some(pb) => pb,
+        None => {
+            let mut cad_rule = false;
+            for r in &gens {
+                if r.s("field") == "cadence" && in_force(r, p)? {
+                    cad_rule = true;
+                    break;
+                }
+            }
+            if !cad_rule {
+                return Ok(base.map(str::to_string));
+            }
+            ("monthly".to_string(), CadDays::Ints(vec![]))
+        }
+    };
+    let g = regime(Regime { anchor: t, cad: pb.0, days: pb.1 }, &gens, t)?;
+    Ok(Some(cadence_text(&g.cad, &g.days)))
+}
+
+fn generate(s: &Value, gens: &[Value], as_of: Day, horizon: Day) -> Result<Vec<Day>, Error> {
+    let parsed = if s.t("cadence") { parse_cadence(s.s("cadence")) } else { None };
+    let Some(parsed) = parsed.filter(|_| s.t("next")) else { return Ok(vec![]) };
+    let nxt = py::day_of(s.at("next"))?;
+    let base = Regime { anchor: nxt, cad: parsed.0, days: parsed.1 };
+    let mut start = nxt;
+    for r in gens {
+        let rs = rule_start(r)?;
+        if rs < nxt && (rs >= as_of || py::day_of(r.at("from_date"))? >= nxt) {
+            start = start.min(rs);
+        }
+    }
+    let mut bset = BTreeSet::new();
+    for r in gens {
+        bset.insert(rule_start(r)?);
+        if r.t("until_date") {
+            bset.insert(add_days(py::day_of(r.at("until_date"))?, 1)?);
+        }
+    }
+    let bounds: Vec<Day> = bset.into_iter().collect();
+    let stop = if s.t("ends_on") { horizon.min(py::day_of(s.at("ends_on"))?) } else { horizon };
+    let mut out = Vec::new();
+    let mut t = start;
+    for _ in 0..PROJECT_CAP * 3 {
+        if out.len() >= PROJECT_CAP || t > stop {
+            break;
+        }
+        let g = regime(base.clone(), gens, t)?;
+        if t < nxt && g == base {
+            t = nxt;
+            continue;
+        }
+        let Some(c) = first_on_or_after(g.anchor, &g.cad, &g.days, t)? else {
+            match bounds.iter().find(|&&b| b > t) {
+                Some(&nb) => {
+                    t = nb;
+                    continue;
+                }
+                None => break,
+            }
+        };
+        if let Some(&nb) = bounds.iter().find(|&&b| t < b && b <= c) {
+            t = nb;
+            continue;
+        }
+        if c > stop {
+            break;
+        }
+        out.push(c);
+        t = add_days(c, 1)?;
+    }
+    Ok(out)
+}
+
+fn drop_rolled_collisions(seq: &[Day], gens: &[Value], base: &(String, CadDays)) -> Result<Vec<Day>, Error> {
+    let mut out = seq.to_vec();
+    for &d in seq {
+        let rolled = prior_business_day(d)?;
+        if rolled == d {
+            continue;
+        }
+        let g = regime(Regime { anchor: d, cad: base.0.clone(), days: base.1.clone() }, gens, d)?;
+        if !ROLL_BACK_CADENCES.contains(&g.cad.as_str()) {
+            continue;
+        }
+        let mut starts = Vec::new();
+        for r in gens {
+            let rs = rule_start(r)?;
+            if rs <= d && until10(r).is_none_or(|u| d.iso().as_str() <= u) {
+                starts.push(rs);
+            }
+        }
+        let Some(&start) = starts.iter().max() else { continue };
+        out.retain(|x| !(rolled <= *x && *x < start));
+    }
+    Ok(out)
+}
+
+fn snap_one(rules: Vec<Value>, seq: &[Day], cadence: &str) -> Result<Vec<Value>, Error> {
+    let have: HashSet<String> = seq.iter().map(|d| d.iso()).collect();
+    let tol = snap_days(cadence.split_once(':').map_or(cadence, |(a, _)| a));
+    let mut out = Vec::with_capacity(rules.len());
+    for r in rules {
+        if r.s("scope") != "one" || have.contains(py::head(r.s("from_date"), 10)) || tol == 0 || seq.is_empty() {
+            out.push(r);
+            continue;
+        }
+        let Ok(f) = py::day_of(r.at("from_date")) else {
+            out.push(r);
+            continue;
+        };
+        let near = *py::min_by(seq, |d| (d.days_since(f).abs(), *d)).expect("seq");
+        if near.days_since(f).abs() <= tol {
+            let mut nr = r.clone();
+            let o = py::obj_mut(&mut nr);
+            let snapped = py::head(r.s("from_date"), 10).to_string();
+            o.insert("from_date".into(), json!(near.iso()));
+            o.insert("snapped_from".into(), json!(snapped));
+            out.push(nr);
+        } else {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+pub fn str_or_empty(v: &Value) -> String {
+    if truthy(v) { value_str(v) } else { String::new() }
+}
+
+pub fn int_value(v: &Value) -> Result<i64, Error> {
+    match v {
+        Value::String(s) => py::int_str(s),
+        Value::Number(n) => n.as_i64().ok_or(Error::Py("ValueError")),
+        Value::Bool(b) => Ok(*b as i64),
+        _ => Err(Error::Py("TypeError")),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SeriesSummary {
+    pub next: Option<usize>,
+    pub forward_cents: Value,
+    pub rules: Vec<Value>,
+    pub count: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Projection {
+    pub occurrences: Vec<Value>,
+    pub series: IndexMap<String, SeriesSummary>,
+    pub unresolved: Vec<Value>,
+    pub as_of: String,
+    pub horizon: String,
+}
+
+impl Projection {
+    pub fn next(&self, key: &str) -> Option<&Value> {
+        self.series.get(key).and_then(|s| s.next).map(|i| &self.occurrences[i])
+    }
+
+    pub fn into_value(self) -> Value {
+        let occ = &self.occurrences;
+        let series: Obj = self
+            .series
+            .into_iter()
+            .map(|(k, s)| {
+                let mut o = Obj::new();
+                o.insert("next".into(), s.next.map_or(Value::Null, |i| occ[i].clone()));
+                o.insert("forward_cents".into(), s.forward_cents);
+                o.insert("rules".into(), Value::Array(s.rules));
+                o.insert("count".into(), Value::from(s.count));
+                (k, Value::Object(o))
+            })
+            .collect();
+        let mut o = Obj::new();
+        o.insert("occurrences".into(), Value::Array(self.occurrences));
+        o.insert("series".into(), Value::Object(series));
+        o.insert("unresolved".into(), Value::Array(self.unresolved));
+        o.insert("as_of".into(), Value::String(self.as_of));
+        o.insert("horizon".into(), Value::String(self.horizon));
+        Value::Object(o)
+    }
+}
+
+pub fn project(series: &[Value], rules: &[Value], as_of: Day, horizon: Day) -> Result<Projection, Error> {
+    let mut active: Vec<&Value> = rules.iter().filter(|r| !r.t("undone_at")).collect();
+    active.sort_by_key(|r| r.i("id"));
+    let mut by_key: IndexMap<&str, Vec<Value>> = IndexMap::new();
+    for r in &active {
+        by_key.entry(r.s("series_key")).or_default().push((*r).clone());
+    }
+    let keys: HashSet<&str> = series.iter().map(|s| s.s("key")).collect();
+    let unresolved: Vec<Value> = active.iter().filter(|r| !keys.contains(r.s("series_key"))).map(|r| r.at("id").clone()).collect();
+    let iso_as_of = as_of.iso();
+    let mut occs: Vec<(usize, Value)> = Vec::new();
+    let mut summary: IndexMap<String, (Option<usize>, Value, Vec<Value>, i64)> = IndexMap::new();
+    let mut seq_no = 0usize;
+    for s in series {
+        let empty = Vec::new();
+        let rs = by_key.get(s.s("key")).unwrap_or(&empty);
+        let gens: Vec<Value> =
+            rs.iter().filter(|r| r.s("scope") == "forward" && matches!(r.s("field"), "cadence" | "day") && rule_ok(r)).cloned().collect();
+        let rest: Vec<Value> = rs
+            .iter()
+            .filter(|r| matches!(r.s("field"), "amount" | "paycheck" | "category" | "skip") || (r.s("field") == "day" && r.s("scope") == "one"))
+            .cloned()
+            .collect();
+        let mut seq = generate(s, &gens, as_of, horizon)?;
+        let cad_s = if s.t("cadence") { s.s("cadence") } else { "" };
+        let base_cad = parse_cadence(cad_s);
+        if s.s("kind") == "pay" && !gens.is_empty() && let Some(bc) = &base_cad {
+            seq = drop_rolled_collisions(&seq, &gens, bc)?;
+        }
+        let rest = snap_one(rest, &seq, cad_s)?;
+        let mut mine: Vec<Value> = Vec::new();
+        for (i, &d) in seq.iter().enumerate() {
+            if d < as_of && !(i == 0 && s.t("late")) {
+                continue;
+            }
+            let p = probe(&gens, d)?;
+            let mut used: Vec<Value> = Vec::new();
+            for r in &gens {
+                if in_force(r, p)? {
+                    used.push(r.at("id").clone());
+                }
+            }
+            if let Some(sk) = newest(&rest, "skip", d) {
+                let v = sk.at("value");
+                let sv = if truthy(v) { v.clone() } else { json!("1") };
+                if sv != json!("0") {
+                    continue;
+                }
+            }
+            let g = match &base_cad {
+                Some(bc) => Some(regime(Regime { anchor: d, cad: bc.0.clone(), days: bc.1.clone() }, &gens, d)?),
+                None => None,
+            };
+            let (cadence, cadence_value) = match &g {
+                Some(g) => (json!(g.cad), json!(cadence_text(&g.cad, &g.days))),
+                None => (s.at("cadence").clone(), s.at("cadence").clone()),
+            };
+            let mut o = json!({"key": s.at("key"), "label": s.at("label"), "kind": s.at("kind"), "orig_date": d.iso(), "date": d.iso(),
+                "amount_cents": s.at("amount_cents"), "base_cents": s.at("amount_cents"), "late": i == 0 && s.t("late"),
+                "estimate": s.t("estimate"), "uncertain": if s.t("uncertain") { s.at("uncertain").clone() } else { json!([]) },
+                "category": s.at("category"), "checking": s.get("checking").cloned().unwrap_or(json!(true)), "source": s.at("source"),
+                "account_id": s.at("account_id"), "bill_id": s.at("bill_id"), "paycheck": null, "paid_early": false, "rules": used,
+                "cadence": cadence, "cadence_value": cadence_value});
+            let oo = py::obj_mut(&mut o);
+            let mv = newest(&rest, "day", d);
+            if mv.is_none() && s.s("kind") == "pay" {
+                let g = g.as_ref().ok_or(Error::Py("TypeError"))?;
+                if ROLL_BACK_CADENCES.contains(&g.cad.as_str()) {
+                    oo.insert("date".into(), json!(prior_business_day(d)?.iso()));
+                }
+            }
+            if let Some(mv) = mv && let Ok(nd) = py::day_of(mv.at("value")) {
+                let nd = nd.iso();
+                let late = oo.t("late") && nd < iso_as_of;
+                oo.insert("date".into(), json!(nd));
+                oo.insert("late".into(), json!(late));
+                oo["rules"].as_array_mut().expect("rules").push(mv.at("id").clone());
+            }
+            if let Some(am) = newest(&rest, "amount", d) {
+                let sv = str_or_empty(am.at("value"));
+                if py::str_isdigit(sv.trim_start_matches('-')) {
+                    oo.insert("amount_cents".into(), json!(int_value(am.at("value"))?));
+                    oo["rules"].as_array_mut().expect("rules").push(am.at("id").clone());
+                }
+            }
+            if let Some(ca) = newest(&rest, "category", d)
+                && ca.t("value") {
+                    oo.insert("category".into(), ca.at("value").clone());
+                    oo["rules"].as_array_mut().expect("rules").push(ca.at("id").clone());
+                }
+            if let Some(pc) = newest(&rest, "paycheck", d)
+                && pc.t("value") {
+                    oo.insert("paycheck".into(), pc.at("value").clone());
+                    oo.insert("paid_early".into(), json!(pc.at("value").as_str() == Some("paid")));
+                    oo["rules"].as_array_mut().expect("rules").push(pc.at("id").clone());
+                }
+            mine.push(o);
+        }
+        let order = py::order(&mine.iter().map(|o| (o.s("date"), o.s("orig_date"))).collect::<Vec<_>>());
+        let mine = py::permute(mine, order);
+        let first = if mine.is_empty() { None } else { Some(seq_no) };
+        let probe_day = match mine.first() {
+            Some(n) => py::day_of(n.at("orig_date"))?,
+            None => as_of,
+        };
+        let mut fwd = s.at("amount_cents").clone();
+        if let Some(fam) = rest.iter().rev().find(|r| r.s("field") == "amount" && r.s("scope") == "forward" && covers(r, probe_day))
+            && py::str_isdigit(&str_or_empty(fam.at("value"))) {
+                fwd = json!(int_value(fam.at("value"))?);
+            }
+        let count = mine.len() as i64;
+        for o in mine {
+            occs.push((seq_no, o));
+            seq_no += 1;
+        }
+        summary.insert(s.s("key").to_string(), (first, fwd, rs.iter().map(|r| r.at("id").clone()).collect(), count));
+    }
+    let order = py::order(&occs.iter().map(|(_, o)| (o.s("date"), o.s("key"))).collect::<Vec<_>>());
+    let occs = py::permute(occs, order);
+    let mut pos = vec![0usize; occs.len()];
+    for (i, (n, _)) in occs.iter().enumerate() {
+        pos[*n] = i;
+    }
+    Ok(Projection {
+        occurrences: occs.into_iter().map(|(_, o)| o).collect(),
+        series: summary
+            .into_iter()
+            .map(|(k, (n, fwd, rules, count))| (k, SeriesSummary { next: n.map(|i| pos[i]), forward_cents: fwd, rules, count }))
+            .collect(),
+        unresolved,
+        as_of: as_of.iso(),
+        horizon: horizon.iso(),
+    })
+}
+
+
+static NOISE: std::sync::LazyLock<py::Re> = std::sync::LazyLock::new(|| {
+    py::Re::new(r"(?i)\b(pos|debit|credit|card|purchase|ach|pmt|autopay|billpay|dir dep|web|tst|sq|dd|ppd|ccd|des|id|online|recurring|xfer)\b")
+});
+static STORE_NO: std::sync::LazyLock<py::Re> =
+    std::sync::LazyLock::new(|| py::Re::new(r"[#*]\s*\w+|\b\d{3,}\b|\b[A-Z]{2}\s*\d{5}\b"));
+static DATES: std::sync::LazyLock<py::Re> = std::sync::LazyLock::new(|| py::Re::new(r"\b\d{1,2}/\d{1,2}(/\d{2,4})?\b"));
+static MULTI: std::sync::LazyLock<py::Re> = std::sync::LazyLock::new(|| py::Re::new(r"[\s\-_.,]+"));
+static NON_KEY: std::sync::LazyLock<py::Re> = std::sync::LazyLock::new(|| py::Re::new(r"[^a-z0-9 ]"));
+const SMALL: [&str; 12] = ["and", "of", "the", "to", "from", "for", "at", "a", "an", "in", "on", "by"];
+
+pub fn clean_merchant(name: Option<&str>, merchant_name: Option<&str>) -> String {
+    if let Some(m) = merchant_name
+        && !py::strip(m).is_empty() {
+            return py::strip(m).to_string();
+        }
+    let name = name.unwrap_or("");
+    let mut s = match name.split_once('*') {
+        Some((_, tail)) if tail.chars().count() > 3 => tail.to_string(),
+        _ => name.to_string(),
+    };
+    s = DATES.sub_all(&s, " ");
+    s = STORE_NO.sub_all(&s, " ");
+    s = NOISE.sub_all(&s, " ");
+    s = py::strip(&MULTI.sub_all(&s, " ")).to_string();
+    if s.is_empty() {
+        s = py::strip(name).to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (i, w) in s.split(' ').enumerate() {
+        let lw = w.to_lowercase();
+        if i > 0 && SMALL.contains(&lw.as_str()) {
+            out.push(lw);
+        } else {
+            let mut cs = w.chars();
+            let first: String = cs.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            out.push(first + &cs.as_str().to_lowercase());
+        }
+    }
+    py::head(&out.join(" "), 48).to_string()
+}
+
+pub fn merchant_key(name: Option<&str>, merchant_name: Option<&str>) -> String {
+    let base = match merchant_name {
+        Some(m) if !m.is_empty() => m.to_lowercase(),
+        _ => clean_merchant(name, None).to_lowercase(),
+    };
+    let s = MULTI.sub_all(&NON_KEY.sub_all(&base, " "), " ");
+    py::head(py::strip(&s), 48).to_string()
+}
+
+
+pub const CONFIDENCE_BAR: f64 = 0.8;
+
+fn is_model(row: Option<&Value>) -> bool {
+    row.is_some_and(|r| truthy(r) && r.at("source").as_str() == Some("model") && !r.t("confirmed"))
+}
+
+fn conf(row: &Value) -> f64 {
+    let c = match row.at("confidence") {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        Value::Bool(b) => *b as i64 as f64,
+        Value::String(s) => match py::strip(s).replace('_', "").to_lowercase().parse::<f64>() {
+            Ok(f) => f,
+            Err(_) => return 0.0,
+        },
+        _ => return 0.0,
+    };
+    if c.is_nan() { 0.0 } else { c }
+}
+
+struct MerchantEdit {
+    model: Option<(String, bool)>,
+    label: Option<String>,
+    category: Option<String>,
+}
+
+impl MerchantEdit {
+    fn new(row: &Value, tax: &Taxonomy) -> Self {
+        let live = truthy(row);
+        let model = is_model(Some(row));
+        MerchantEdit {
+            model: (model && row.t("category")).then(|| (tax.normalise(row.os("category")), conf(row) >= CONFIDENCE_BAR)),
+            label: (live && row.t("label")).then(|| value_str(row.at("label"))),
+            category: (live && row.t("category") && !model).then(|| tax.normalise(row.os("category"))),
+        }
+    }
+}
+
+pub const OVERLAY_KEYS: [&str; 9] = ["merchant", "merchant_key", "category", "category_source", "note", "confirmed", "role", "tags", "reviewed"];
+
+struct Overlay {
+    merchant: Value,
+    key: String,
+    category: String,
+    source: &'static str,
+    note: Value,
+    tags: Value,
+    reviewed: Value,
+    confirmed: bool,
+}
+
+pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Value>, overrides: &py::FastIndexMap<String, Value>, rules: &[Value],
+                      tax: &Taxonomy, receipt_cats: &HashMap<String, String>) -> Vec<Value> {
+    let posted: HashMap<(String,String),String> = txns.iter().filter(|t|!t.t("pending") && t.t("pending_transaction_id"))
+        .map(|t|((t.s("account_id").to_owned(),t.s("pending_transaction_id").to_owned()),t.s("transaction_id").to_owned())).collect();
+    let rules: Vec<Rule> = rules.iter().map(Rule::new).collect();
+    let edits: HashMap<&str, MerchantEdit> = merchants.iter().map(|(k, r)| (k.as_str(), MerchantEdit::new(r, tax))).collect();
+    type Named<'e> = (String, String, Option<&'e MerchantEdit>, Option<&'e MerchantEdit>);
+    let mut names: HashMap<(Option<&str>, Option<&str>), Named> = HashMap::new();
+    let mut plaid: HashMap<(Option<&str>, Option<&str>), String> = HashMap::new();
+    let mut picker = py::Picker::new([
+        "name", "merchant_name", "category_primary", "category_detailed", "entry_category", "entry_confirmed", "amount_cents",
+        "transaction_id",
+    ]);
+    let decided: Vec<Overlay> = txns
+        .iter()
+        .map(|t| {
+            let f = picker.pick(t).map(|x| x.unwrap_or(&py::NULL));
+            let (name, mname) = (f[0].as_str(), f[1].as_str());
+            let (key, label, m, m_in) = names.entry((name, mname)).or_insert_with(|| {
+                let key = merchant_key(name, mname);
+                let (m, m_in) = (edits.get(key.as_str()), edits.get(format!("{key}|in").as_str()));
+                (key, clean_merchant(name, mname), m, m_in)
+            });
+            let (key, mut label, m) = (key.clone(), label.clone(), *m);
+            let m_in = if Cents(py::int_of(f[6])) > Cents::ZERO { *m_in } else { None };
+            let (primary, detailed) = (f[2].as_str(), f[3].as_str());
+            let mut cat = plaid.entry((primary, detailed)).or_insert_with(|| tax.normalise(Some(tax.leaf_for_plaid(primary, detailed)))).clone();
+            let mut src = "plaid";
+            let mut confirmed = false;
+            if truthy(f[4]) {
+                cat = tax.normalise(f[4].as_str());
+                src = "entry";
+                confirmed = truthy(f[5]);
+            }
+            for (c, ok) in [m, m_in].into_iter().flatten().filter_map(|e| e.model.as_ref()) {
+                cat = c.clone();
+                src = "model";
+                confirmed = *ok;
+            }
+            if !rules.is_empty() {
+                let targets = Targets::new(name.unwrap_or(""), mname.unwrap_or(""));
+                for rule in &rules {
+                    let r = rule.v;
+                    if rule.matches(&targets) {
+                        if r.t("category") {
+                            cat = tax.normalise(r.os("category"));
+                            src = "rule";
+                            confirmed = true;
+                        }
+                        if r.t("label") {
+                            label = value_str(r.at("label"));
+                        }
+                    }
+                }
+            }
+            for e in [m, m_in].into_iter().flatten() {
+                if let Some(l) = &e.label {
+                    label = l.clone();
+                }
+                if let Some(c) = &e.category {
+                    cat = c.clone();
+                    src = "merchant";
+                    confirmed = true;
+                }
+            }
+            let tid = f[7].as_str().unwrap_or("");
+            if let Some(rc) = receipt_cats.get(tid).filter(|s| !s.is_empty()) {
+                cat = tax.normalise(Some(rc));
+                src = "receipt";
+                confirmed = true;
+            }
+            let mut note = Value::Null;
+            let mut tags = json!([]);
+            let mut reviewed = Value::Null;
+            let mut label_v = Value::String(label);
+            if let Some(o) = overrides.get(tid).or_else(|| t.os("pending_transaction_id").and_then(|id| overrides.get(id))).filter(|o| truthy(o)) {
+                if o.t("category") {
+                    cat = tax.normalise(o.os("category"));
+                    src = "edit";
+                    confirmed = true;
+                }
+                if o.t("merchant_label") {
+                    label_v = o.at("merchant_label").clone();
+                }
+                note = o.at("note").clone();
+                tags = o.os("tags").and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| json!([]));
+                if !o.at("reviewed").is_null() { confirmed = o.t("reviewed"); }
+                reviewed = o.at("reviewed").clone();
+            }
+            Overlay { merchant: label_v, key, category: cat, source: src, note, tags, reviewed, confirmed }
+        })
+        .collect();
+    drop(names);
+    drop(plaid);
+    txns.into_iter()
+        .zip(decided)
+        .map(|(mut e, d)| {
+            let replacement = e.t("pending").then(||posted.get(&(e.s("account_id").to_owned(),e.s("transaction_id").to_owned()))).flatten();
+            let role = if replacement.is_some() { "superseded" } else { tax.role(&d.category) }.to_string();
+            let vals = [d.merchant, Value::String(d.key), Value::String(d.category), Value::String(d.source.into()), d.note,
+                        Value::Bool(d.confirmed), Value::String(role), d.tags, d.reviewed];
+            py::set_tail(py::obj_mut(&mut e), OVERLAY_KEYS, vals);
+            if let Some(id) = replacement {
+                py::obj_mut(&mut e).insert("superseded_by".into(),json!(id));
+            }
+            e
+        })
+        .collect()
+}
+
+pub fn value_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".into(),
+        Value::Bool(b) => if *b { "True".into() } else { "False".into() },
+        Value::Number(n) => n.as_i64().map_or_else(|| n.to_string(), |i| i.to_string()),
+        other => other.to_string(),
+    }
+}
+
+pub fn split_id(tid: &str, part: i64) -> String {
+    format!("{tid}~{part}")
+}
+
+pub fn apply_splits(txns: Vec<Value>, splits: &py::FastIndexMap<String, Vec<Value>>, tax: &Taxonomy) -> Result<Vec<Value>, Error> {
+    if splits.is_empty() {
+        return Ok(txns);
+    }
+    let mut out = Vec::with_capacity(txns.len());
+    for t in txns {
+        let Some(parts) = splits.get(t.s("transaction_id")).filter(|ps| ps.len() >= 2) else {
+            out.push(t);
+            continue;
+        };
+        let amt = t.c("amount_cents");
+        if py::sum(parts.iter().map(|p| Cents(p.i("amount_cents").abs())))? != Cents(amt.0.abs()) {
+            out.push(t);
+            continue;
+        }
+        let mut ps: Vec<&Value> = parts.iter().collect();
+        ps.sort_by_key(|p| p.i("part"));
+        let sign = if amt < Cents::ZERO { -1 } else { 1 };
+        for p in ps {
+            let cat = tax.normalise(p.os("category"));
+            let mut e = t.clone();
+            let tid = t.s("transaction_id").to_string();
+            let eo = py::obj_mut(&mut e);
+            eo.insert("transaction_id".into(), json!(split_id(&tid, p.i("part"))));
+            eo.insert("split_of".into(), json!(tid));
+            eo.insert("split_part".into(), p.at("part").clone());
+            eo.insert("split_total_cents".into(), json!(amt));
+            eo.insert("amount_cents".into(), json!(Cents(sign * p.i("amount_cents").abs())));
+            eo.insert("role".into(), json!(if t.t("superseded_by") { "superseded" } else { tax.role(&cat) }));
+            eo.insert("category".into(), json!(cat));
+            eo.insert("category_source".into(), json!("split"));
+            eo.insert("confirmed".into(), json!(if t.at("reviewed").is_null() { true } else { t.t("reviewed") }));
+            eo.insert("receipt_id".into(), p.at("receipt_id").clone());
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
+pub const RECEIPT_NOT_COUNTING: [&str; 2] = ["deleted", "duplicate"];
+pub const LIVE_LINKS: [&str; 2] = ["linked", "pending_hint"];
+
+pub fn receipt_counts(r: &Value) -> bool {
+    let st = r.at("status").as_str();
+    !st.is_some_and(|s| RECEIPT_NOT_COUNTING.contains(&s)) && !(st == Some("asked") && r.t("duplicate_of"))
+}
+
+
+fn cadence_of(intervals: &[i64]) -> Result<Option<(&'static str, i64)>, Error> {
+    if intervals.is_empty() {
+        return Ok(None);
+    }
+    let med = py::median(intervals.iter().copied())?.f();
+    for (name, nominal, tol) in CADENCES {
+        if (med - nominal as f64).abs() <= tol as f64 {
+            let hits = intervals.iter().filter(|&&i| (i - nominal).abs() <= tol + 2).count();
+            if hits as f64 >= 2f64.max(0.6 * intervals.len() as f64) {
+                return Ok(Some((name, nominal)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn bands<'t, 'a>(items: &[&'t Tx<'a>]) -> Vec<Vec<&'t Tx<'a>>> {
+    let mut sorted: Vec<&Tx> = items.to_vec();
+    sorted.sort_by_key(|x| Cents(x.amount.0.abs()));
+    let mut out: Vec<Vec<&Tx>> = Vec::new();
+    for t in sorted {
+        let a = Cents(t.amount.0.abs());
+        if let Some(last) = out.last_mut() {
+            let prev = Cents(last.last().expect("band").amount.0.abs());
+            if (a.0 as f64) <= prev.0 as f64 * 1.12 + 100.0 {
+                last.push(t);
+                continue;
+            }
+        }
+        out.push(vec![t]);
+    }
+    for b in &mut out {
+        b.sort_by(|x, y| x.date.cmp(y.date));
+    }
+    out
+}
+
+fn uniq_dates(items: &[&Tx]) -> Result<Vec<Day>, Error> {
+    let mut ds = items.iter().map(|x| x.day()).collect::<Result<Vec<_>, _>>()?;
+    ds.sort();
+    let mut uniq: Vec<Day> = Vec::new();
+    for d in ds {
+        if uniq.last().is_none_or(|u| d.days_since(*u) > 2) {
+            uniq.push(d);
+        }
+    }
+    Ok(uniq)
+}
+
+fn price_change(items: &[&Tx]) -> Result<Value, Error> {
+    let amts: Vec<Cents> = items.iter().filter(|t| !t.pending).map(|t| Cents(t.amount.0.abs())).collect();
+    let n = amts.len();
+    if n < 6 {
+        return Ok(Value::Null);
+    }
+    let a = py::median(amts[n - 6..n - 3].iter().map(|c| c.0))?;
+    let b = py::median(amts[n - 3..].iter().map(|c| c.0))?;
+    if (b.f() - a.f()).abs() >= 200f64.max(0.1 * a.f()) {
+        return Ok(json!({"from_cents": Cents(a.trunc()), "to_cents": Cents(b.trunc())}));
+    }
+    Ok(Value::Null)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn series(key: &str, inflow: bool, items: &[&Tx], pend: &[Day], as_of: Day, min_occ: usize, band: bool) -> Result<Option<Value>, Error> {
+    let mut items: Vec<&Tx> = items.to_vec();
+    items.sort_by(|a, b| a.date.cmp(b.date));
+    let uniq = uniq_dates(&items)?;
+    if items.len() < min_occ || uniq.len() < min_occ {
+        return Ok(None);
+    }
+    let intervals: Vec<i64> = uniq.windows(2).map(|w| w[1].days_since(w[0])).collect();
+    let tail = &intervals[intervals.len().saturating_sub(8)..];
+    let Some((name, nominal)) = cadence_of(tail)? else { return Ok(None) };
+    let tol = CADENCES.iter().find(|c| c.0 == name).expect("cadence").2;
+    let last8 = &items[items.len().saturating_sub(8)..];
+    let amounts: Vec<Cents> = last8.iter().map(|x| Cents(x.amount.0.abs())).collect();
+    let typical = Cents(py::median(amounts.iter().map(|c| c.0))?.trunc());
+    let spread = *amounts.iter().max().expect("amounts") - *amounts.iter().min().expect("amounts");
+    let variable = spread > Cents(1000) && spread.0 as f64 > 0.2 * typical.0 as f64;
+    let lastt = *items.last().expect("items");
+    let cat = lastt.v.at("category").clone();
+    let role = lastt.role_of().into_owned();
+    if variable && spread > Cents(5000) && spread.0 as f64 > 0.6 * typical.0 as f64 && !BILL_ROLES.contains(&role.as_str()) {
+        return Ok(None);
+    }
+    let last = *uniq.last().expect("uniq");
+    let active = (as_of.days_since(last) as f64) <= nominal as f64 * 1.5 + 7.0;
+    let mut nxt = step(last, name)?;
+
+    let late = if inflow {
+        while nxt < as_of && active {
+            nxt = step(nxt, name)?;
+        }
+        false
+    } else {
+        let edge = add_days(as_of, -tol)?;
+        while nxt < edge && active {
+            nxt = step(nxt, name)?;
+        }
+        let mut l = active && nxt < as_of;
+        if l {
+            let lim = add_days(nxt, -tol)?;
+            if pend.iter().any(|pd| *pd >= lim) {
+                l = false;
+                nxt = step(nxt, name)?;
+            }
+        }
+        l
+    };
+    let cat_s = cat.as_str();
+    let kind = if inflow {
+        if cat_s == Some("transfer.card_payment") {
+            return Ok(None);
+        }
+        "income"
+    } else if role == "debt" || cat_s == Some("transfer.card_payment") {
+        "debt_payment"
+    } else if BILL_ROLES.contains(&role.as_str()) || typical >= Cents(20000) {
+        "bill"
+    } else if SUBSCRIPTION_ROLES.contains(&role.as_str()) && matches!(name, "monthly" | "yearly") && typical < Cents(10000) && !variable {
+        "subscription"
+    } else if role == "discretionary" {
+        "other"
+    } else if matches!(name, "monthly" | "quarterly" | "yearly") {
+        "bill"
+    } else {
+        "other"
+    };
+    if kind == "other" {
+        return Ok(None);
+    }
+    let merchant = lastt.v.at("merchant");
+    let skey = format!("{key}|{}", if inflow { "in" } else { "out" })
+        + &if band { format!("@{}", py::round_half_even(typical.0 as f64 / 100.0)) } else { String::new() };
+    let mult = match name {
+        "weekly" => 52,
+        "biweekly" => 26,
+        "monthly" => 12,
+        "quarterly" => 4,
+        _ => 1,
+    };
+    let due_day = if matches!(name, "monthly" | "quarterly" | "yearly") {
+        let tail6 = &uniq[uniq.len().saturating_sub(6)..];
+        json!(py::median(tail6.iter().map(|d| d.ymd().2 as i64))?.trunc())
+    } else {
+        Value::Null
+    };
+    Ok(Some(json!({
+        "series_key": skey,
+        "merchant": if band { json!(format!("{} ({} plan)", value_str(merchant), py::fmt_dollars(typical))) } else { merchant.clone() },
+        "merchant_key": key,
+        "category": cat,
+        "role": role,
+        "kind": kind,
+        "cadence": name,
+        "typical_cents": typical,
+        "variable": variable,
+        "first_seen": uniq[0].iso(),
+        "last_seen": last.iso(),
+        "next_expected": if active { json!(nxt.iso()) } else { Value::Null },
+        "late": late,
+        "occurrences": uniq.len(),
+        "active": active,
+        "account_id": lastt.v.at("account_id"),
+        "yearly_cents": typical.checked_mul(mult)?,
+        "price_change": price_change(&items)?,
+        "due_day": due_day,
+        "weekday": if matches!(name, "weekly" | "biweekly") { json!(last.weekday()) } else { Value::Null },
+        "band": band,
+        "member_ids": items.iter().map(|t| t.id).collect::<Vec<_>>(),
+    })))
+}
+
+pub fn detect_recurring(txns: &[Value], as_of: Day) -> Result<Vec<Value>, Error> {
+    let merged = merge_splits(txns)?;
+    detect(&crate::tx::view(merged.iter().map(|t| &**t)), as_of)
+}
+
+pub fn detect(merged: &[Tx], as_of: Day) -> Result<Vec<Value>, Error> {
+    Ok(detect_with_members(merged, as_of)?.0)
+}
+
+pub fn detect_with_members(merged: &[Tx], as_of: Day) -> Result<(Vec<Value>, Value), Error> {
+    let min_occ = 3;
+    let mut groups: py::FastIndexMap<(&str, bool), Vec<&Tx>> = py::FastIndexMap::default();
+    let mut pending: HashMap<(&str, bool), Vec<Day>> = HashMap::new();
+    for t in merged {
+        let r = t.role_of();
+        if r == "fees" || (r == "transfer" && t.v.at("category").as_str() != Some("transfer.card_payment")) {
+            continue;
+        }
+        if t.v.get("merchant_key").is_none() {
+            continue;
+        }
+        let gkey = (t.merchant_key, t.amount > Cents::ZERO);
+        if t.pending {
+            pending.entry(gkey).or_default().push(t.day()?);
+            continue;
+        }
+        groups.entry(gkey).or_default().push(t);
+    }
+    let none: Vec<Day> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+    for (&(key, inflow), items) in &groups {
+        let pend = pending.get(&(key, inflow)).unwrap_or(&none);
+        let whole = series(key, inflow, items, pend, as_of, min_occ, false)?;
+        let newest = *py::max_by(items, |x| x.date).expect("items");
+        if !inflow && newest.role_of() == "subscription" {
+            let mut bs = Vec::new();
+            for b in bands(items) {
+                if uniq_dates(&b)?.len() >= min_occ {
+                    bs.push(b);
+                }
+            }
+            if bs.len() >= 2 || (whole.is_none() && !bs.is_empty()) {
+                let mut found = Vec::new();
+                for b in &bs {
+                    if let Some(s) = series(key, inflow, b, pend, as_of, min_occ, true)? {
+                        found.push(s);
+                    }
+                }
+                if found.len() == 1 {
+                    let o = py::obj_mut(&mut found[0]);
+                    o.insert("series_key".into(), json!(format!("{key}|out")));
+                    o.insert("merchant".into(), newest.v.at("merchant").clone());
+                    o.insert("band".into(), json!(false));
+                }
+                if !found.is_empty() {
+                    out.extend(found);
+                    continue;
+                }
+            }
+        }
+        if let Some(w) = whole {
+            out.push(w);
+        }
+    }
+    out.sort_by(|a, b| {
+        let ka = (!a.t("active"), a.at("next_expected").as_str().filter(|s| !s.is_empty()).unwrap_or("9999"), -a.c("typical_cents"));
+        let kb = (!b.t("active"), b.at("next_expected").as_str().filter(|s| !s.is_empty()).unwrap_or("9999"), -b.c("typical_cents"));
+        ka.cmp(&kb)
+    });
+    let mut members = Obj::new();
+    for row in &mut out {
+        let key = row.s("series_key").to_owned();
+        members.insert(key, py::obj_mut(row).remove("member_ids").expect("detector membership"));
+    }
+    Ok((out, Value::Object(members)))
+}
+
+
+type Counter<V = Cents> = py::FastIndexMap<String, V>;
+
+pub trait Tally: Copy {
+    fn plus(self, o: Self) -> Result<Self, Error>;
+}
+
+impl Tally for Cents {
+    fn plus(self, o: Self) -> Result<Self, Error> {
+        py::add(self, o)
+    }
+}
+
+impl Tally for i64 {
+    fn plus(self, o: Self) -> Result<Self, Error> {
+        Ok(self.checked_add(o).ok_or(money_core::CentsOverflow)?)
+    }
+}
+
+fn bump<V: Tally>(m: &mut Counter<V>, k: &str, v: V) -> Result<(), Error> {
+    match m.get_mut(k) {
+        Some(x) => *x = x.plus(v)?,
+        None => {
+            m.insert(k.to_string(), v);
+        }
+    }
+    Ok(())
+}
+
+pub fn rollup<V: Tally>(leaf: &Counter<V>, tax: &Taxonomy) -> Result<Counter<V>, Error> {
+    let mut out = Counter::default();
+    for (nid, v) in leaf {
+        let anc = tax.ancestors(nid);
+        if anc.is_empty() {
+            bump(&mut out, nid, *v)?;
+        } else {
+            for a in anc {
+                bump(&mut out, a, *v)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn month_range(txns: &[Tx], as_of: Day) -> Result<Vec<String>, Error> {
+    let last = as_of.month();
+    let Some(first) = txns.iter().map(|t| t.date).min() else { return Ok(vec![last]) };
+    let first = py::head(first, 7).to_string();
+    let mut m = if first < last { first } else { last.clone() };
+    let mut out = Vec::new();
+    while m <= last && out.len() < 120 {
+        out.push(m.clone());
+        m = next_month(&m)?;
+    }
+    Ok(out)
+}
+
+fn day_of_month(d: &str) -> Result<i64, Error> {
+    let b = d.as_bytes();
+    if b.len() >= 10 && b[..8].is_ascii() && b[8].is_ascii_digit() && b[9].is_ascii_digit() {
+        return Ok(((b[8] - b'0') * 10 + (b[9] - b'0')) as i64);
+    }
+    py::int_str(py::slice(d, 8, Some(10)))
+}
+
+fn counter_json(c: &Counter) -> Value {
+    Value::Object(c.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
+}
+
+fn med_opt(vals: &[Cents]) -> Result<Value, Error> {
+    Ok(if vals.len() >= 2 { json!(Cents(py::median(vals.iter().map(|c| c.0))?.trunc())) } else { Value::Null })
+}
+
+pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Error> {
+    let typical_months = 6;
+    let months = month_range(txns, as_of)?;
+    let cur = as_of.month();
+    let day = as_of.ymd().2 as i64;
+    let days = days_in_month(&cur)?;
+    let idx: HashMap<&str, usize> = months.iter().enumerate().map(|(i, m)| (m.as_str(), i)).collect();
+    let mut leaf: Vec<Counter> = vec![Counter::default(); months.len()];
+    let mut leaf_to_day: Vec<Counter> = vec![Counter::default(); months.len()];
+    let mut counts: Vec<Counter<i64>> = vec![Counter::default(); months.len()];
+    let (mut income, mut transfers, mut pending) = (Counter::default(), Counter::default(), Counter::default());
+    for t in txns {
+        let d = t.date;
+        let m = month_of(d);
+        let Some(&mi) = idx.get(m) else { continue };
+        let role = t.role_with(tax);
+        let amt = t.amount;
+        if role == "income" {
+            bump(&mut income, m, amt)?;
+        } else if role == "transfer" {
+            bump(&mut transfers, m, amt)?;
+        } else if t.spend {
+            let cat = t.category;
+            bump(&mut leaf[mi], cat, py::neg(amt)?)?;
+            bump(&mut counts[mi], cat, 1)?;
+            if day_of_month(d)? <= day {
+                bump(&mut leaf_to_day[mi], cat, py::neg(amt)?)?;
+            }
+            if t.pending {
+                bump(&mut pending, m, py::neg(amt)?)?;
+            }
+        }
+    }
+    let by_month: Vec<Counter> = leaf.iter().map(|l| rollup(l, tax)).collect::<Result<_, _>>()?;
+    let ci = idx[cur.as_str()];
+    let count_cur = rollup(&counts[ci], tax)?;
+    let full: Vec<usize> = (0..months.len()).filter(|&i| months[i] < cur).collect();
+    let last_full = full.last().copied();
+    let recent3: Vec<usize> = full[full.len().saturating_sub(3)..].to_vec();
+    let mut cand = Vec::new();
+    for &i in &full[full.len().saturating_sub(typical_months)..] {
+        if py::sum(by_month[i].values().copied())? != Cents::ZERO {
+            cand.push(i);
+        }
+    }
+    let n_rows: Vec<i64> = cand.iter().map(|&i| counts[i].values().sum()).collect();
+    let floor = if cand.len() >= 3 { 0.35 * py::median(n_rows.iter().copied())?.f() } else { 0.0 };
+    let thin: Vec<usize> = cand.iter().zip(&n_rows).filter(|(_, n)| (**n as f64) < floor).map(|(i, _)| *i).collect();
+    let typ_src: Vec<usize> = cand.iter().copied().filter(|i| !thin.contains(i)).collect();
+    let mut to_day: HashMap<usize, Counter> = HashMap::new();
+    for &i in &typ_src {
+        to_day.insert(i, rollup(&leaf_to_day[i], tax)?);
+    }
+    let get = |c: &Counter, k: &str| c.get(k).copied().unwrap_or(Cents::ZERO);
+    let mut nodes = Obj::new();
+    let mut node_typical: HashMap<String, Option<Cents>> = HashMap::new();
+    for nid in tax.walk(None) {
+        let vals: Vec<Cents> = typ_src.iter().map(|&i| get(&by_month[i], &nid)).collect();
+        let typical = if vals.len() >= 2 { Some(Cents(py::median(vals.iter().map(|c| c.0))?.trunc())) } else { None };
+        let this = get(&by_month[ci], &nid);
+        let avg3 = if recent3.is_empty() {
+            Value::Null
+        } else {
+            let s = py::sum(recent3.iter().map(|&i| get(&by_month[i], &nid)))?;
+            json!(Cents((s.0 as f64 / recent3.len() as f64).trunc() as i64))
+        };
+        let role = tax.role(&nid);
+        let ttd = if vals.len() >= 2 && FLEX_ROLES.contains(&role) {
+            json!(Cents(py::median(typ_src.iter().map(|i| get(&to_day[i], &nid).0))?.trunc()))
+        } else {
+            Value::Null
+        };
+        node_typical.insert(nid.clone(), typical);
+        nodes.insert(nid.clone(), json!({
+            "id": nid, "label": tax.label(&nid), "path": tax.path(&nid), "role": role, "depth": tax.depth(&nid),
+            "parent_id": tax.nodes[&nid].at("parent_id"),
+            "this_month_cents": this, "this_month_count": count_cur.get(&nid).copied().unwrap_or(0),
+            "last_full_cents": last_full.map_or(Value::Null, |i| json!(get(&by_month[i], &nid))),
+            "avg3_cents": avg3, "typical_cents": typical, "typical_months": vals.len(),
+            "typical_to_day_cents": ttd,
+            "vs_typical_cents": match typical { Some(t) => json!(py::sub(this, t)?), None => Value::Null },
+            "all_time_cents": py::sum(by_month.iter().map(|b| get(b, &nid)))?,
+        }));
+    }
+    let top = |c: &Counter| -> Result<Cents, Error> {
+        py::sum(c.iter().filter(|(n, _)| tax.depth(n) == 0 && OUTFLOW_ROLES.contains(&tax.role(n))).map(|(_, v)| *v))
+    };
+    let spend_total = top(&by_month[ci])?;
+    let typ_total_vals: Vec<Cents> = typ_src.iter().map(|&i| top(&by_month[i])).collect::<Result<_, _>>()?;
+    let typ_income: Vec<Cents> = typ_src.iter().map(|&i| get(&income, &months[i])).collect();
+    let (mut fixed_part, mut flex_part) = (Cents::ZERO, Cents::ZERO);
+    for b in tax.buckets() {
+        let role = tax.role(&b);
+        if !OUTFLOW_ROLES.contains(&role) {
+            continue;
+        }
+        let this = get(&by_month[ci], &b);
+        if BILL_LIKE_ROLES.contains(&role) {
+            let typ = node_typical.get(&b).copied().flatten().unwrap_or(Cents::ZERO);
+            fixed_part = py::add(fixed_part, this.max(typ))?;
+        } else {
+            flex_part = py::add(flex_part, Cents(((this.0 as f64 * days as f64) / day as f64).trunc() as i64))?;
+        }
+    }
+    let names = |v: &[usize]| -> Vec<String> { v.iter().map(|&i| months[i].clone()).collect() };
+    let thin_names = names(&thin);
+    let n_typ = typ_src.len();
+    let typical_basis = if n_typ >= 2 {
+        format!("median of the last {n_typ} full months with activity")
+            + &if thin_names.is_empty() { String::new() } else { format!(" ({} left out: too little data that month)", thin_names.join(", ")) }
+    } else {
+        "not enough full months yet".to_string()
+    };
+    let per = |c: &Counter| Value::Object(months.iter().map(|m| (m.clone(), json!(get(c, m)))).collect());
+    let counters = |v: &[Counter]| Value::Object(months.iter().zip(v).map(|(m, b)| (m.clone(), counter_json(b))).collect());
+    let moved = [
+        ("by_month", counters(&by_month)), ("own_by_month", counters(&leaf)), ("income_by_month", per(&income)),
+        ("transfers_by_month", per(&transfers)), ("pending_by_month", per(&pending)), ("nodes", Value::Object(nodes)),
+    ];
+    let mut out = json!({
+        "months": null, "current": cur, "last_full": last_full.map(|i| months[i].clone()), "typical_from": names(&typ_src),
+        "thin_months": thin_names, "recent3": names(&recent3),
+        "by_month": null, "own_by_month": null, "income_by_month": null, "transfers_by_month": null, "pending_by_month": null,
+        "nodes": null,
+        "totals": {
+            "this_month_cents": spend_total, "day": day, "days": days,
+            "projection_cents": py::add(fixed_part, flex_part)?,
+            "projection_parts": {"bills_cents": fixed_part, "flexible_cents": flex_part},
+            "typical_cents": med_opt(&typ_total_vals)?,
+            "typical_income_cents": med_opt(&typ_income)?,
+            "last_full_cents": match last_full { Some(i) => json!(top(&by_month[i])?), None => Value::Null },
+            "income_this_month_cents": get(&income, &cur),
+        },
+        "basis": {
+            "this_month": format!("posted and pending charges dated {cur}, refunds netted, transfers excluded"),
+            "typical": typical_basis,
+            "typical_to_day": if n_typ >= 2 { format!("median of what the last {n_typ} full months had spent by day {day}") } else { "not enough full months yet".to_string() },
+            "avg3": if recent3.is_empty() { "no full month yet".to_string() } else { format!("average of {} full months", recent3.len()) },
+            "projection": format!("fixed bills, subscriptions and debt payments at their typical month (or what is already paid, if more) + flexible spending so far ÷ {day} days × {days} days: an estimate"),
+        },
+    });
+    let o = py::obj_mut(&mut out);
+    for (k, v) in moved {
+        o.insert(k.into(), v);
+    }
+    o.insert("months".into(), Value::Array(months.into_iter().map(Value::String).collect()));
+    Ok(out)
+}
+
+
+pub fn daily_balances(current: Cents, txns: &[&Tx], as_of: Day, days: usize, credit: bool) -> Result<Vec<(Day, Cents)>, Error> {
+    let sign = if credit { -1 } else { 1 };
+    let mut by_day: HashMap<Day, Cents> = HashMap::new();
+    for t in txns {
+        if t.pending {
+            continue;
+        }
+        let d = t.day()?;
+        let e = by_day.entry(d).or_insert(Cents::ZERO);
+        *e = py::add(*e, t.amount)?;
+    }
+    let mut out = Vec::with_capacity(days);
+    let mut bal = current;
+    let mut d = as_of;
+    for _ in 0..days {
+        out.push((d, bal));
+        bal = py::sub(bal, Cents(sign * by_day.get(&d).copied().unwrap_or(Cents::ZERO).0))?;
+        d = add_days(d, -1)?;
+    }
+    out.reverse();
+    Ok(out)
+}
+
+fn spendable(a: &Value) -> Cents {
+    if a.at("available_cents").is_null() { a.c("current_cents") } else { a.c("available_cents") }
+}
+
+pub fn checking_accounts(accounts: &[Value]) -> Vec<&Value> {
+    let c: Vec<&Value> = accounts.iter().filter(|a| a.s("type") == "depository" && a.s("subtype") == "checking").collect();
+    if c.is_empty() { accounts.iter().filter(|a| a.s("type") == "depository").collect() } else { c }
+}
+
+fn moved_in(v: &Value, within: impl Fn(Day) -> bool) -> bool {
+    match v.as_str() {
+        Some("paid") => true,
+        Some(s) if !s.is_empty() && !py::str_isdigit(s.trim_start_matches(['+', '-'])) => py::day10(s).is_ok_and(within),
+        _ => false,
+    }
+}
+
+pub fn safe_to_spend(accounts: &[Value], recurring: &[Value], as_of: Day, projection: &Projection, payday_hint: Option<Day>,
+                     next_payday: Option<Day>, payday_source: Option<&str>) -> Result<Value, Error> {
+    let columns = next_payday.is_some();
+    let checking = checking_accounts(accounts);
+    let excluded: Vec<_> = checking.iter().filter(|a| a.at("current_cents").is_null()).map(|a| a.at("account_id").clone()).collect();
+    let available = py::sum(checking.iter().filter(|a| !a.at("current_cents").is_null()).map(|a| spendable(a)))?;
+    let mut incomes: Vec<&Value> =
+        recurring.iter().filter(|r| r.s("kind") == "income" && r.t("active") && r.t("next_expected")).collect();
+    incomes.sort_by_key(|r| -r.c("typical_cents"));
+    let mut payday = match incomes.first() {
+        Some(r) => Some(py::day_of(r.at("next_expected"))?),
+        None => payday_hint,
+    };
+    if next_payday.is_some() {
+        payday = next_payday;
+    }
+    let horizon = match payday {
+        Some(p) => p.max(as_of),
+        None => add_days(as_of, 14)?,
+    };
+    let source = payday_source.or(if !incomes.is_empty() { Some("deposits") } else if payday_hint.is_some() { Some("calendar") } else { None });
+    let checking_ids: HashSet<&str> = checking.iter().map(|a| a.s("account_id")).collect();
+    let mut by_id: IndexMap<&str, &Value> = IndexMap::new();
+    for a in accounts {
+        by_id.insert(a.s("account_id"), a);
+    }
+    let mut left: HashMap<&str, Cents> = HashMap::new();
+    for (aid, a) in &by_id {
+        if a.s("type") == "depository" && !checking_ids.contains(aid) {
+            left.insert(aid, spendable(a).max(Cents::ZERO));
+        }
+    }
+    let mut items: Vec<Value> = Vec::new();
+    let mut estimates = 0;
+    let within = |x: Day| match payday {
+        Some(p) if p > as_of => x < p,
+        _ => x <= horizon,
+    };
+    for o in &projection.occurrences {
+        let kind_ok = matches!(o.at("kind").as_str(), Some("bill" | "subscription" | "debt_payment"));
+        let checking_ok = o.get("checking").is_none_or(truthy);
+        if !kind_ok || !checking_ok {
+            continue;
+        }
+        let d = py::day_of(o.at("date"))?;
+        if o.has("column") {
+            if o.at("column").as_str() != Some("current") {
+                continue;
+            }
+            if !columns && !(o.t("late") || within(d) || moved_in(o.at("paycheck"), within)) {
+                continue;
+            }
+        } else if !(o.t("late") || (as_of <= d && within(d))) {
+            continue;
+        }
+        let full = o.c("amount_cents");
+        let mut basis = if o.t("basis") { o.s("basis").to_string() } else { "projected".to_string() };
+        let mut covered = Cents::ZERO;
+        let aid = o.s("account_id");
+        if let Some(l) = o.at("account_id").as_str().and_then(|_| left.get_mut(aid)) {
+            covered = full.min(*l);
+            *l = py::sub(*l, covered)?;
+            let other = by_id[aid].at("subtype");
+            let other = if truthy(other) { value_str(other) } else { "other account".to_string() };
+            basis += &format!("; paid from {other}");
+            basis += &if covered != Cents::ZERO { format!(", which already holds {} of it", py::fmt_dollars(covered)) } else { ", so checking has to fund it".into() };
+        }
+        let mut it = json!({"merchant": o.at("label"), "date": o.at("date"), "amount_cents": if o.at("amount_cents").is_null() { Value::Null } else { json!(py::sub(full, covered)?) }, "bill_cents": o.at("amount_cents"),
+            "covered_cents": covered, "late": o.t("late"), "estimate": o.t("estimate"), "basis": basis, "orig_date": o.at("orig_date"),
+            "rules": if o.t("rules") { o.at("rules").clone() } else { json!([]) }});
+        let io = py::obj_mut(&mut it);
+        if o.at("source").as_str() == Some("detected") {
+            io.insert("series_key".into(), o.at("key").clone());
+        } else {
+            io.insert("bill_id".into(), o.at("bill_id").clone());
+            io.insert("keyed".into(), json!(o.at("source").as_str() == Some("keyed")));
+        }
+        if it.t("estimate") {
+            estimates += 1;
+        }
+        items.push(it);
+    }
+    items.sort_by(|a, b| a.s("date").cmp(b.s("date")));
+    let bills = py::sum(items.iter().map(|x| x.c("amount_cents")))?;
+    let unknown = items.iter().filter(|x| x.at("amount_cents").is_null()).count();
+    let known_safe = py::sub(available, bills)?;
+    Ok(json!({
+        "complete":excluded.is_empty() && unknown == 0, "unknown_bills_count":unknown, "excluded_account_ids":excluded,
+        "known_safe_cents": known_safe, "safe_cents": if unknown == 0 { json!(known_safe) } else { Value::Null }, "available_cents": available, "bills_cents": bills, "bills_count": items.len(),
+        "estimates": estimates, "until": horizon.iso(), "payday_known": payday.is_some(),
+        "payday_source": source, "bills": items,
+        "basis": format!("available balance on checking, minus every bill expected before the next payday{}",
+                         if estimates > 0 { " (incl. estimates from your list)" } else { "" }),
+    }))
+}

@@ -1,0 +1,2 @@
+ALTER TABLE txn_overrides ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE txn_overrides ADD COLUMN reviewed INTEGER;

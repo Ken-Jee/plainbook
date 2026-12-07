@@ -1,0 +1,40 @@
+Date,Description,Category,Amount,Balance
+2026-08-03,Harbor Electric Co,Bills,-96.40,1403.60
+2026-08-03,Northwind Grocery,Bills,-82.14,1321.46
+2026-08-05,Contoso Coffee,Bills,-12.50,1308.96
+2026-08-06,City Water Utility,Bills,-54.18,1254.78
+2026-08-06,Fabrikam Fuel Station,Bills,-45.02,1209.76
+2026-08-07,Northwind Traders Payroll,Bills,2450.00,3659.76
+2026-08-09,Northwind Mobile,Bills,-58.00,3601.76
+2026-08-09,Northwind Pharmacy,Bills,-23.77,3577.99
+2026-08-11,Adventure Works Cycles,Bills,-119.00,3458.99
+2026-08-12,Summit Insurance Group,Bills,-141.25,3317.74
+2026-08-13,Tailspin Toys,Bills,-34.99,3282.75
+2026-08-15,BluePeak Internet,Bills,-74.99,3207.76
+2026-08-15,Northwind Grocery,Bills,-67.43,3140.33
+2026-08-17,Contoso Books,Bills,-28.15,3112.18
+2026-08-18,Metro Rent Payment,Bills,-725.00,2387.18
+2026-08-19,Northwind Grocery,Bills,-82.14,2305.04
+2026-08-21,Northwind Traders Payroll,Bills,2450.00,4755.04
+2026-08-22,Contoso Coffee,Bills,-12.50,4742.54
+2026-09-03,Harbor Electric Co,Bills,-96.40,4646.14
+2026-09-03,Fabrikam Fuel Station,Bills,-45.02,4601.12
+2026-09-04,Northwind Traders Payroll,Bills,2450.00,7051.12
+2026-09-05,Northwind Pharmacy,Bills,-23.77,7027.35
+2026-09-06,City Water Utility,Bills,-54.18,6973.17
+2026-09-06,Adventure Works Cycles,Bills,-119.00,6854.17
+2026-09-09,Northwind Mobile,Bills,-58.00,6796.17
+2026-09-09,Tailspin Toys,Bills,-34.99,6761.18
+2026-09-10,Northwind Grocery REFUND,Bills,23.77,6784.95
+2026-09-11,Northwind Grocery,Bills,-67.43,6717.52
+2026-09-12,Summit Insurance Group,Bills,-141.25,6576.27
+2026-09-12,Transfer to Savings x1234,Bills,-300.00,6276.27
+2026-09-13,Contoso Books,Bills,-28.15,6248.12
+2026-09-15,BluePeak Internet,Bills,-74.99,6173.13
+2026-09-15,Northwind Grocery,Bills,-82.14,6090.99
+2026-09-17,Contoso Coffee,Bills,-12.50,6078.49
+2026-09-18,Northwind Traders Payroll,Bills,2450.00,8528.49
+2026-09-18,Metro Rent Payment,Bills,-725.00,7803.49
+2026-09-19,Fabrikam Fuel Station,Bills,-45.02,7758.47
+2026-09-22,Northwind Pharmacy,Bills,-23.77,7734.70
+2026-09-30,Monthly Service Fee,Bills,-5.00,7729.70

@@ -1,0 +1,18 @@
+# Optional: hand the bank key to the sync worker as a file instead of MONEYHUB_BANK_KEY in .env.sync.
+# Only the sync service gets it. Use with:
+#   docker compose -f compose.yaml -f compose.bank-key.yaml up -d
+# (or set COMPOSE_FILE=compose.yaml:compose.bank-key.yaml in .env). See docs/bank-and-files.md.
+services:
+  sync:
+    environment:
+      MONEYHUB_BANK_KEY_FILE: /run/secrets/moneyhub_bank_key
+    secrets:
+      - source: moneyhub_bank_key
+        target: moneyhub_bank_key
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+
+secrets:
+  moneyhub_bank_key:
+    file: ./secrets/moneyhub_bank_key

@@ -1,0 +1,35 @@
+[package]
+name = "platform"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+money-core.workspace = true
+views.workspace = true
+rebuild.workspace = true
+foldhash = "0.2"
+hub-store = { path = "../hub-store" }
+receipts = { path = "../receipts" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
+sha2 = "0.11"
+base64 = "0.23"
+getrandom = "0.4"
+openssl = "0.10"
+csv = "1"
+encoding_rs = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+regex = "1"
+scraper = "0.27"
+indexmap.workspace = true
+url = "2"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+libc = "0.2"
+
+tar = "0.4.46"
+flate2 = "1"
+zip = { version = "9.1.1", default-features = false, features = ["deflate", "bzip2", "lzma"] }

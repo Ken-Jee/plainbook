@@ -1,0 +1,18 @@
+[package]
+name = "views"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The read-only screen responses over the data model: views, category bars, periods, credit, trials, logos and letters."
+
+[dependencies]
+money-core.workspace = true
+rebuild.workspace = true
+hub-data.workspace = true
+rusqlite = "0.41"
+serde_json.workspace = true
+serde.workspace = true
+indexmap.workspace = true
+sha2 = "0.11"

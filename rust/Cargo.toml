@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+rust-version = "1.99.1"
+
+[workspace.dependencies]
+money-core = { path = "crates/money-core" }
+hub-data = { path = "crates/hub-data" }
+rebuild = { path = "crates/rebuild" }
+views = { path = "crates/views" }
+receipts = { path = "crates/receipts" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
+rusqlite = "0.41"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 4
+
+[profile.dev]
+overflow-checks = true
+
+[patch.crates-io]
+aho-corasick = { git = "https://github.com/BurntSushi/aho-corasick", rev = "5178060ce73d91938f8582d0360e3be031380440" }
+tracing-attributes = { git = "https://github.com/tokio-rs/tracing", rev = "55086231ec4aaeffcaab9932e696f40278f06bd1" }

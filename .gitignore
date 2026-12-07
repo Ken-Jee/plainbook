@@ -1,0 +1,14 @@
+.env
+.env.sync
+token_key
+__pycache__/
+*.sqlite*
+/data/
+secrets/
+.pytest_cache/
+/rust/target/
+/.venv/
+/.plugin-venv/
+/native-contracts.json
+/NOTICES
+*.egg-info/

@@ -1,0 +1,4 @@
+ALTER TABLE goals ADD COLUMN contribution_cents INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE goals ADD COLUMN contribution_cadence TEXT NOT NULL DEFAULT 'monthly';
+ALTER TABLE goals ADD COLUMN contribution_date TEXT;
+ALTER TABLE bills ADD COLUMN cancel_intent INTEGER NOT NULL DEFAULT 0;

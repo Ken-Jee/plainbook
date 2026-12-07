@@ -1,0 +1,4165 @@
+{
+ "kinds": [
+  "object"
+ ],
+ "fields": {
+  "txns": {
+   "kinds": [
+    "list"
+   ],
+   "items": {
+    "kinds": [
+     "object"
+    ],
+    "fields": {
+     "transaction_id": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "account_id": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "date": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "authorized_date": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "amount_cents": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "currency": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "name": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "merchant_name": {
+      "kinds": [
+       "str",
+       "null"
+      ],
+      "optional": false
+     },
+     "pending": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "pending_transaction_id": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "category_primary": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "category_detailed": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "payment_channel": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "updated_at": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "logo_url": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "website": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "merchant": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "merchant_key": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "category": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "category_source": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "note": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "confirmed": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": false
+     },
+     "role": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     }
+    }
+   },
+   "optional": false
+  },
+  "accounts": {
+   "kinds": [
+    "list"
+   ],
+   "items": {
+    "kinds": [
+     "object"
+    ],
+    "fields": {
+     "account_id": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "item_id": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "institution_id": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "name": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "official_name": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "type": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "subtype": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "updated_at": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "mask": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "current_cents": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "available_cents": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "limit_cents": {
+      "kinds": [
+       "int",
+       "null"
+      ],
+      "optional": false
+     },
+     "currency": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "fetched_at": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     }
+    }
+   },
+   "optional": false
+  },
+  "recurring": {
+   "kinds": [
+    "list"
+   ],
+   "items": {
+    "kinds": [
+     "object"
+    ],
+    "fields": {
+     "series_key": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "merchant": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "merchant_key": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "category": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "role": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "kind": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "cadence": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "typical_cents": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "variable": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": false
+     },
+     "first_seen": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "last_seen": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "next_expected": {
+      "kinds": [
+       "null",
+       "str"
+      ],
+      "optional": false
+     },
+     "late": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": false
+     },
+     "occurrences": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "active": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": false
+     },
+     "account_id": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "yearly_cents": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "price_change": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "due_day": {
+      "kinds": [
+       "int",
+       "null"
+      ],
+      "optional": false
+     },
+     "weekday": {
+      "kinds": [
+       "null",
+       "int"
+      ],
+      "optional": false
+     },
+     "band": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": false
+     },
+     "status": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "note": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "cancelled_at": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "charged_after_cancel": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": false
+     },
+     "counted": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": false
+     },
+     "next_cents": {
+      "kinds": [
+       "null",
+       "int"
+      ],
+      "optional": true
+     },
+     "next_orig_date": {
+      "kinds": [
+       "null",
+       "str"
+      ],
+      "optional": true
+     },
+     "uncertain": {
+      "kinds": [
+       "list"
+      ],
+      "items": {
+       "kinds": [
+        "str"
+       ]
+      },
+      "optional": true
+     },
+     "projected": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": true
+     },
+     "rules": {
+      "kinds": [
+       "list"
+      ],
+      "items": {
+       "kinds": []
+      },
+      "optional": true
+     }
+    }
+   },
+   "optional": false
+  },
+  "as_of": {
+   "kinds": [
+    "str"
+   ],
+   "optional": false
+  },
+  "tax": {
+   "kinds": [
+    "list"
+   ],
+   "items": {
+    "kinds": [
+     "object"
+    ],
+    "fields": {
+     "id": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "parent_id": {
+      "kinds": [
+       "null",
+       "str"
+      ],
+      "optional": false
+     },
+     "label": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "role": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "own_role": {
+      "kinds": [
+       "str",
+       "null"
+      ],
+      "optional": false
+     },
+     "depth": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "path": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "archived": {
+      "kinds": [
+       "bool"
+      ],
+      "optional": false
+     },
+     "sort": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "bucket": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     }
+    }
+   },
+   "optional": false
+  },
+  "merchants": {
+   "kinds": [
+    "object"
+   ],
+   "map": true,
+   "values": {
+    "kinds": [
+     "object"
+    ],
+    "fields": {
+     "merchant_key": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "label": {
+      "kinds": [
+       "null"
+      ],
+      "optional": false
+     },
+     "category": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "updated_at": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "confidence": {
+      "kinds": [
+       "float"
+      ],
+      "optional": false
+     },
+     "source": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "what": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "reason": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     },
+     "confirmed": {
+      "kinds": [
+       "int"
+      ],
+      "optional": false
+     },
+     "kind": {
+      "kinds": [
+       "str"
+      ],
+      "optional": false
+     }
+    }
+   },
+   "optional": false
+  },
+  "sync": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "institution": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "last_sync_at": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "last_sync_ok": {
+     "kinds": [
+      "bool"
+     ],
+     "optional": false
+    },
+    "last_ok_at": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "error_code": {
+     "kinds": [
+      "null"
+     ],
+     "optional": false
+    },
+    "transactions": {
+     "kinds": [
+      "int"
+     ],
+     "optional": false
+    }
+   },
+   "optional": false
+  },
+  "bills": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "bills": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "id": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "label": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "due_day": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "amount_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "variable": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "series_key": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "category": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "paid_from": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "source": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "note": {
+        "kinds": [
+         "null",
+         "str"
+        ],
+        "optional": false
+       },
+       "active": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "created_at": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "updated_at": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "statement_key": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "kind": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "cadence": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "next_date": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "ends_on": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "tags": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "state": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "match_key": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "basis": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "price_source": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "confirmed_at": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "trial_state": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "trial_ends_on": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "trial_undo": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "keyed": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "matched": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "how": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "merchant": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       },
+       "merchant_key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       },
+       "real_due_day": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "real_amount_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "real_variable": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": true
+       },
+       "next_expected": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "late": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "occurrences": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "estimate": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "statement": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "note_auto": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       },
+       "next_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "next_orig_date": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       },
+       "uncertain": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": [
+          "str"
+         ]
+        },
+        "optional": true
+       },
+       "projected": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": true
+       },
+       "rules": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": []
+        },
+        "optional": true
+       },
+       "stale": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": true
+       },
+       "last_seen": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       }
+      },
+      "order_varies": true
+     },
+     "optional": false
+    },
+    "unlisted_series": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "series_key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "merchant": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "merchant_key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "category": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "role": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "kind": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "cadence": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "typical_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "variable": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "first_seen": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "last_seen": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "next_expected": {
+        "kinds": [
+         "null",
+         "str"
+        ],
+        "optional": false
+       },
+       "late": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "occurrences": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "active": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "account_id": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "yearly_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "price_change": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "due_day": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "weekday": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "band": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "status": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "note": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "cancelled_at": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "charged_after_cancel": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "counted": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "next_cents": {
+        "kinds": [
+         "null",
+         "int"
+        ],
+        "optional": false
+       },
+       "next_orig_date": {
+        "kinds": [
+         "null",
+         "str"
+        ],
+        "optional": false
+       },
+       "uncertain": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": [
+          "str"
+         ]
+        },
+        "optional": false
+       },
+       "projected": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "rules": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": []
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "unmatched_bills": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "id": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "label": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "due_day": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "amount_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "variable": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "series_key": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "category": {
+        "kinds": [
+         "null",
+         "str"
+        ],
+        "optional": false
+       },
+       "paid_from": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "source": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "note": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "active": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "created_at": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "updated_at": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "statement_key": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "kind": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "cadence": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "next_date": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "ends_on": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "tags": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "state": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "match_key": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "basis": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "price_source": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "confirmed_at": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "trial_state": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "trial_ends_on": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "trial_undo": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "keyed": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "matched": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "how": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "estimate": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "next_expected": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "statement": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "next_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "next_orig_date": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "uncertain": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": [
+          "str"
+         ]
+        },
+        "optional": false
+       },
+       "late": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "projected": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "rules": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": []
+        },
+        "optional": false
+       },
+       "stale": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": true
+       },
+       "merchant": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       },
+       "merchant_key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       },
+       "last_seen": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       }
+      },
+      "order_varies": true
+     },
+     "optional": false
+    }
+   },
+   "optional": false
+  },
+  "paydays": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "source": {
+     "kinds": [
+      "str",
+      "null"
+     ],
+     "optional": false
+    },
+    "cadence": {
+     "kinds": [
+      "str",
+      "null"
+     ],
+     "optional": false
+    },
+    "next": {
+     "kinds": [
+      "str",
+      "null"
+     ],
+     "optional": false
+    },
+    "confirmed": {
+     "kinds": [
+      "bool"
+     ],
+     "optional": false
+    },
+    "basis": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "weekday": {
+     "kinds": [
+      "int"
+     ],
+     "optional": true
+    }
+   },
+   "optional": false
+  },
+  "safe": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "safe_cents": {
+     "kinds": [
+      "int",
+      "null"
+     ],
+     "optional": false
+    },
+    "available_cents": {
+     "kinds": [
+      "int"
+     ],
+     "optional": false
+    },
+    "bills_cents": {
+     "kinds": [
+      "int"
+     ],
+     "optional": false
+    },
+    "bills_count": {
+     "kinds": [
+      "int"
+     ],
+     "optional": false
+    },
+    "estimates": {
+     "kinds": [
+      "int"
+     ],
+     "optional": false
+    },
+    "until": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "payday_known": {
+     "kinds": [
+      "bool"
+     ],
+     "optional": false
+    },
+    "payday_source": {
+     "kinds": [
+      "null",
+      "str"
+     ],
+     "optional": false
+    },
+    "bills": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "merchant": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "date": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "amount_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "bill_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "covered_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "late": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "estimate": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "basis": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "orig_date": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "rules": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": []
+        },
+        "optional": false
+       },
+       "series_key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": true
+       },
+       "bill_id": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "keyed": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    },
+    "basis": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "complete": {
+     "kinds": [
+      "bool"
+     ],
+     "optional": true
+    },
+    "unknown_bills_count": {
+     "kinds": [
+      "int"
+     ],
+     "optional": true
+    },
+    "known_safe_cents": {
+     "kinds": [
+      "int"
+     ],
+     "optional": true
+    }
+   },
+   "optional": false
+  },
+  "ts": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "months": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "str"
+      ]
+     },
+     "optional": false
+    },
+    "current": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "last_full": {
+     "kinds": [
+      "null",
+      "str"
+     ],
+     "optional": false
+    },
+    "typical_from": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "str"
+      ]
+     },
+     "optional": false
+    },
+    "thin_months": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "str"
+      ]
+     },
+     "optional": false
+    },
+    "recent3": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "str"
+      ]
+     },
+     "optional": false
+    },
+    "by_month": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "object"
+      ],
+      "map": true,
+      "values": {
+       "kinds": [
+        "int"
+       ]
+      }
+     },
+     "optional": false
+    },
+    "own_by_month": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "object"
+      ],
+      "map": true,
+      "values": {
+       "kinds": [
+        "int"
+       ]
+      }
+     },
+     "optional": false
+    },
+    "income_by_month": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "int"
+      ]
+     },
+     "optional": false
+    },
+    "transfers_by_month": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "int"
+      ]
+     },
+     "optional": false
+    },
+    "pending_by_month": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "int"
+      ]
+     },
+     "optional": false
+    },
+    "nodes": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "id": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "label": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "path": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "role": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "depth": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "parent_id": {
+        "kinds": [
+         "null",
+         "str"
+        ],
+        "optional": false
+       },
+       "this_month_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "this_month_count": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "last_full_cents": {
+        "kinds": [
+         "null",
+         "int"
+        ],
+        "optional": false
+       },
+       "avg3_cents": {
+        "kinds": [
+         "null",
+         "int"
+        ],
+        "optional": false
+       },
+       "typical_cents": {
+        "kinds": [
+         "null",
+         "int"
+        ],
+        "optional": false
+       },
+       "typical_months": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "typical_to_day_cents": {
+        "kinds": [
+         "null",
+         "int"
+        ],
+        "optional": false
+       },
+       "vs_typical_cents": {
+        "kinds": [
+         "null",
+         "int"
+        ],
+        "optional": false
+       },
+       "all_time_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "totals": {
+     "kinds": [
+      "object"
+     ],
+     "fields": {
+      "this_month_cents": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      },
+      "day": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      },
+      "days": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      },
+      "projection_cents": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      },
+      "projection_parts": {
+       "kinds": [
+        "object"
+       ],
+       "fields": {
+        "bills_cents": {
+         "kinds": [
+          "int"
+         ],
+         "optional": false
+        },
+        "flexible_cents": {
+         "kinds": [
+          "int"
+         ],
+         "optional": false
+        }
+       },
+       "optional": false
+      },
+      "typical_cents": {
+       "kinds": [
+        "null",
+        "int"
+       ],
+       "optional": false
+      },
+      "typical_income_cents": {
+       "kinds": [
+        "null",
+        "int"
+       ],
+       "optional": false
+      },
+      "last_full_cents": {
+       "kinds": [
+        "null",
+        "int"
+       ],
+       "optional": false
+      },
+      "income_this_month_cents": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      }
+     },
+     "optional": false
+    },
+    "basis": {
+     "kinds": [
+      "object"
+     ],
+     "fields": {
+      "this_month": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "typical": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "typical_to_day": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "avg3": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "projection": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      }
+     },
+     "optional": false
+    }
+   },
+   "optional": false
+  },
+  "reconcile": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "ok": {
+     "kinds": [
+      "bool"
+     ],
+     "optional": false
+    },
+    "checks": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "id": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "label": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "ok": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "detail": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "basis": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "as_of": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "transactions": {
+     "kinds": [
+      "int"
+     ],
+     "optional": false
+    },
+    "accounts": {
+     "kinds": [
+      "int"
+     ],
+     "optional": false
+    }
+   },
+   "optional": false
+  },
+  "bank_amounts": {
+   "kinds": [
+    "object"
+   ],
+   "map": true,
+   "values": {
+    "kinds": [
+     "int"
+    ]
+   },
+   "optional": false
+  },
+  "splits": {
+   "kinds": [
+    "object"
+   ],
+   "map": true,
+   "values": {
+    "kinds": []
+   },
+   "optional": false
+  },
+  "statement_items": {
+   "kinds": [
+    "list"
+   ],
+   "items": {
+    "kinds": []
+   },
+   "optional": false
+  },
+  "folders": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "folders": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "id": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "owner_id": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "visibility": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "slug": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "name": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "color": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "sort": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "archived_at": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "created_at": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "updated_at": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "members": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "list"
+      ],
+      "items": {
+       "kinds": [
+        "object"
+       ],
+       "fields": {
+        "folder_id": {
+         "kinds": [
+          "int"
+         ],
+         "optional": false
+        },
+        "kind": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "ref": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "mode": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "created_at": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "created_by": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        }
+       }
+      }
+     },
+     "optional": false
+    },
+    "membership": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "list"
+      ],
+      "items": {
+       "kinds": [
+        "str"
+       ]
+      }
+     },
+     "optional": false
+    },
+    "member_counts": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "object"
+      ],
+      "map": true,
+      "values": {
+       "kinds": [
+        "int"
+       ]
+      }
+     },
+     "optional": false
+    },
+    "figures": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "by_month": {
+        "kinds": [
+         "object"
+        ],
+        "map": true,
+        "values": {
+         "kinds": [
+          "int"
+         ]
+        },
+        "optional": false
+       },
+       "count_by_month": {
+        "kinds": [
+         "object"
+        ],
+        "map": true,
+        "values": {
+         "kinds": [
+          "int"
+         ]
+        },
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "rows": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "transaction_id": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "account_id": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "date": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "authorized_date": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "amount_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "currency": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "name": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "merchant_name": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "pending": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "pending_transaction_id": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "category_primary": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "category_detailed": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "payment_channel": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "updated_at": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "logo_url": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "website": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "merchant": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "merchant_key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "category": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "category_source": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "note": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "confirmed": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "role": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "ctx": {
+     "kinds": [
+      "object"
+     ],
+     "fields": {
+      "series": {
+       "kinds": [
+        "object"
+       ],
+       "map": true,
+       "values": {
+        "kinds": [
+         "object"
+        ],
+        "fields": {
+         "series_key": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "merchant": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "merchant_key": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "category": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "role": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "kind": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "cadence": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "typical_cents": {
+          "kinds": [
+           "int"
+          ],
+          "optional": false
+         },
+         "variable": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "first_seen": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "last_seen": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "next_expected": {
+          "kinds": [
+           "null",
+           "str"
+          ],
+          "optional": false
+         },
+         "late": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "occurrences": {
+          "kinds": [
+           "int"
+          ],
+          "optional": false
+         },
+         "active": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "account_id": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "yearly_cents": {
+          "kinds": [
+           "int"
+          ],
+          "optional": false
+         },
+         "price_change": {
+          "kinds": [
+           "null"
+          ],
+          "optional": false
+         },
+         "due_day": {
+          "kinds": [
+           "int",
+           "null"
+          ],
+          "optional": false
+         },
+         "weekday": {
+          "kinds": [
+           "null",
+           "int"
+          ],
+          "optional": false
+         },
+         "band": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "status": {
+          "kinds": [
+           "null"
+          ],
+          "optional": false
+         },
+         "note": {
+          "kinds": [
+           "null"
+          ],
+          "optional": false
+         },
+         "cancelled_at": {
+          "kinds": [
+           "null"
+          ],
+          "optional": false
+         },
+         "charged_after_cancel": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "counted": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "next_cents": {
+          "kinds": [
+           "null",
+           "int"
+          ],
+          "optional": true
+         },
+         "next_orig_date": {
+          "kinds": [
+           "null",
+           "str"
+          ],
+          "optional": true
+         },
+         "uncertain": {
+          "kinds": [
+           "list"
+          ],
+          "items": {
+           "kinds": [
+            "str"
+           ]
+          },
+          "optional": true
+         },
+         "projected": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": true
+         },
+         "rules": {
+          "kinds": [
+           "list"
+          ],
+          "items": {
+           "kinds": []
+          },
+          "optional": true
+         }
+        }
+       },
+       "optional": false
+      },
+      "bills": {
+       "kinds": [
+        "object"
+       ],
+       "map": true,
+       "values": {
+        "kinds": [
+         "str",
+         "null"
+        ]
+       },
+       "optional": false
+      },
+      "rules": {
+       "kinds": [
+        "object"
+       ],
+       "fields": {},
+       "optional": false
+      }
+     },
+     "optional": false
+    }
+   },
+   "optional": false
+  },
+  "rules": {
+   "kinds": [
+    "list"
+   ],
+   "items": {
+    "kinds": []
+   },
+   "optional": false
+  },
+  "entries": {
+   "kinds": [
+    "list"
+   ],
+   "items": {
+    "kinds": []
+   },
+   "optional": false
+  },
+  "entry_match": {
+   "kinds": [
+    "object"
+   ],
+   "map": true,
+   "values": {
+    "kinds": []
+   },
+   "optional": false
+  },
+  "projection": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "occurrences": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "label": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "kind": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "orig_date": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "date": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "amount_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "base_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "late": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "estimate": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "uncertain": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": [
+          "str"
+         ]
+        },
+        "optional": false
+       },
+       "category": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "checking": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "source": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "account_id": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "bill_id": {
+        "kinds": [
+         "null",
+         "int"
+        ],
+        "optional": false
+       },
+       "paycheck": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "paid_early": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "rules": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": []
+        },
+        "optional": false
+       },
+       "cadence": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "cadence_value": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "column": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    },
+    "series": {
+     "kinds": [
+      "object"
+     ],
+     "map": true,
+     "values": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "next": {
+        "kinds": [
+         "null",
+         "object"
+        ],
+        "fields": {
+         "key": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "label": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "kind": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "orig_date": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "date": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "amount_cents": {
+          "kinds": [
+           "int",
+           "null"
+          ],
+          "optional": false
+         },
+         "base_cents": {
+          "kinds": [
+           "int",
+           "null"
+          ],
+          "optional": false
+         },
+         "late": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "estimate": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "uncertain": {
+          "kinds": [
+           "list"
+          ],
+          "items": {
+           "kinds": [
+            "str"
+           ]
+          },
+          "optional": false
+         },
+         "category": {
+          "kinds": [
+           "str",
+           "null"
+          ],
+          "optional": false
+         },
+         "checking": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "source": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "account_id": {
+          "kinds": [
+           "str",
+           "null"
+          ],
+          "optional": false
+         },
+         "bill_id": {
+          "kinds": [
+           "null",
+           "int"
+          ],
+          "optional": false
+         },
+         "paycheck": {
+          "kinds": [
+           "null"
+          ],
+          "optional": false
+         },
+         "paid_early": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "rules": {
+          "kinds": [
+           "list"
+          ],
+          "items": {
+           "kinds": []
+          },
+          "optional": false
+         },
+         "cadence": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "cadence_value": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "column": {
+          "kinds": [
+           "str",
+           "null"
+          ],
+          "optional": true
+         }
+        },
+        "optional": false
+       },
+       "forward_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "rules": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": []
+        },
+        "optional": false
+       },
+       "count": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "unresolved": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": []
+     },
+     "optional": false
+    },
+    "as_of": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "horizon": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    }
+   },
+   "optional": false
+  },
+  "planner": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "as_of": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "horizon": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    },
+    "carry": {
+     "kinds": [
+      "bool"
+     ],
+     "optional": false
+    },
+    "needs_pay": {
+     "kinds": [
+      "bool"
+     ],
+     "optional": false
+    },
+    "pay": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "label": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "cadence": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "next": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "last": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "amount_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "approx": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "source": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "active": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "default": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "pay_id": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "basis": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "deposits": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "cadence_by_payday": {
+        "kinds": [
+         "object"
+        ],
+        "map": true,
+        "values": {
+         "kinds": [
+          "str"
+         ]
+        },
+        "optional": false
+       },
+       "orig_by_payday": {
+        "kinds": [
+         "object"
+        ],
+        "map": true,
+        "values": {
+         "kinds": [
+          "str"
+         ]
+        },
+        "optional": false
+       },
+       "cadence_in_force": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "current": {
+     "kinds": [
+      "object"
+     ],
+     "fields": {
+      "until": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "now_cents": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      },
+      "bills_cents": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      },
+      "safe_cents": {
+       "kinds": [
+        "int",
+        "null"
+       ],
+       "optional": false
+      },
+      "bills": {
+       "kinds": [
+        "list"
+       ],
+       "items": {
+        "kinds": [
+         "object"
+        ],
+        "fields": {
+         "key": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "label": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "date": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "orig_date": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "amount_cents": {
+          "kinds": [
+           "int",
+           "null"
+          ],
+          "optional": false
+         },
+         "kind": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "estimate": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "late": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "uncertain": {
+          "kinds": [
+           "list"
+          ],
+          "items": {
+           "kinds": [
+            "str"
+           ]
+          },
+          "optional": false
+         },
+         "paycheck": {
+          "kinds": [
+           "null"
+          ],
+          "optional": false
+         },
+         "paid_early": {
+          "kinds": [
+           "bool"
+          ],
+          "optional": false
+         },
+         "rules": {
+          "kinds": [
+           "list"
+          ],
+          "items": {
+           "kinds": []
+          },
+          "optional": false
+         },
+         "category": {
+          "kinds": [
+           "str",
+           "null"
+          ],
+          "optional": false
+         },
+         "source": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         },
+         "bill_id": {
+          "kinds": [
+           "null",
+           "int"
+          ],
+          "optional": false
+         },
+         "cadence": {
+          "kinds": [
+           "str"
+          ],
+          "optional": false
+         }
+        }
+       },
+       "optional": false
+      },
+      "state": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "estimate": {
+       "kinds": [
+        "bool"
+       ],
+       "optional": false
+      },
+      "from": {
+       "kinds": [
+        "str",
+        "null"
+       ],
+       "optional": false
+      },
+      "complete": {
+       "kinds": [
+        "bool"
+       ],
+       "optional": true
+      },
+      "unknown_bills_count": {
+       "kinds": [
+        "int"
+       ],
+       "optional": true
+      },
+      "known_safe_cents": {
+       "kinds": [
+        "int"
+       ],
+       "optional": true
+      },
+      "excluded_account_ids": {
+       "kinds": ["list"],
+       "items": {"kinds": ["str"], "optional": false},
+       "optional": true
+      }
+     },
+     "optional": false
+    },
+    "columns": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "payday": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "next_payday": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "pay_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "pay_known": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "carry_in_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "start_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "bills_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "left_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "state": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "short_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": false
+       },
+       "bills": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": [
+          "object"
+         ],
+         "fields": {
+          "key": {
+           "kinds": [
+            "str"
+           ],
+           "optional": false
+          },
+          "label": {
+           "kinds": [
+            "str"
+           ],
+           "optional": false
+          },
+          "date": {
+           "kinds": [
+            "str"
+           ],
+           "optional": false
+          },
+          "orig_date": {
+           "kinds": [
+            "str"
+           ],
+           "optional": false
+          },
+          "amount_cents": {
+           "kinds": [
+            "int",
+            "null"
+           ],
+           "optional": false
+          },
+          "kind": {
+           "kinds": [
+            "str"
+           ],
+           "optional": false
+          },
+          "estimate": {
+           "kinds": [
+            "bool"
+           ],
+           "optional": false
+          },
+          "late": {
+           "kinds": [
+            "bool"
+           ],
+           "optional": false
+          },
+          "uncertain": {
+           "kinds": [
+            "list"
+           ],
+           "items": {
+            "kinds": [
+             "str"
+            ]
+           },
+           "optional": false
+          },
+          "paycheck": {
+           "kinds": [
+            "null"
+           ],
+           "optional": false
+          },
+          "paid_early": {
+           "kinds": [
+            "bool"
+           ],
+           "optional": false
+          },
+          "rules": {
+           "kinds": [
+            "list"
+           ],
+           "items": {
+            "kinds": []
+           },
+           "optional": false
+          },
+          "category": {
+           "kinds": [
+            "str",
+            "null"
+           ],
+           "optional": false
+          },
+          "source": {
+           "kinds": [
+            "str"
+           ],
+           "optional": false
+          },
+          "bill_id": {
+           "kinds": [
+            "null",
+            "int"
+           ],
+           "optional": false
+          },
+          "cadence": {
+           "kinds": [
+            "str"
+           ],
+           "optional": false
+          }
+         }
+        },
+        "optional": false
+       },
+       "estimate": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "pay_series": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": [
+          "str"
+         ]
+        },
+        "optional": false
+       },
+       "pay_rules": {
+        "kinds": [
+         "list"
+        ],
+        "items": {
+         "kinds": []
+        },
+        "optional": false
+       },
+       "complete": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": true
+       },
+       "unknown_bills_count": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "known_left_cents": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "carry_complete": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": true
+       }
+      }
+     },
+     "optional": false
+    },
+    "short": {
+     "kinds": [
+      "null",
+      "object"
+     ],
+     "fields": {
+      "payday": {
+       "kinds": [
+        "null",
+        "str"
+       ],
+       "optional": false
+      },
+      "short_cents": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      }
+     },
+     "optional": false
+    },
+    "suggestion": {
+     "kinds": [
+      "null",
+      "object"
+     ],
+     "fields": {
+      "key": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "label": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "amount_cents": {
+       "kinds": [
+        "int"
+       ],
+       "optional": false
+      },
+      "date": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "from_payday": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "to_payday": {
+       "kinds": [
+        "str"
+       ],
+       "optional": false
+      },
+      "rule_one": {
+       "kinds": [
+        "object"
+       ],
+       "fields": {
+        "series_key": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "field": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "scope": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "from_date": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "value": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        }
+       },
+       "optional": false
+      },
+      "rule_forward": {
+       "kinds": [
+        "object"
+       ],
+       "fields": {
+        "series_key": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "field": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "scope": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "from_date": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        },
+        "value": {
+         "kinds": [
+          "str"
+         ],
+         "optional": false
+        }
+       },
+       "optional": false
+      }
+     },
+     "optional": false
+    },
+    "drift": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": []
+     },
+     "optional": false
+    },
+    "rules": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": []
+     },
+     "optional": false
+    },
+    "unresolved_rules": {
+     "kinds": [
+      "int"
+     ],
+     "optional": false
+    },
+    "basis": {
+     "kinds": [
+      "str"
+     ],
+     "optional": false
+    }
+   },
+   "optional": false
+  },
+  "pay": {
+   "kinds": [
+    "object"
+   ],
+   "fields": {
+    "series": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "label": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "kind": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "cadence": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "next": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "last": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "amount_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "approx": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "source": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "active": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "default": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "deposits": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "pay_id": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "basis": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "active": {
+     "kinds": [
+      "list"
+     ],
+     "items": {
+      "kinds": [
+       "object"
+      ],
+      "fields": {
+       "key": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "label": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "kind": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "cadence": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "next": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "last": {
+        "kinds": [
+         "str",
+         "null"
+        ],
+        "optional": false
+       },
+       "amount_cents": {
+        "kinds": [
+         "int",
+         "null"
+        ],
+        "optional": false
+       },
+       "approx": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "source": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       },
+       "active": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "default": {
+        "kinds": [
+         "bool"
+        ],
+        "optional": false
+       },
+       "deposits": {
+        "kinds": [
+         "int"
+        ],
+        "optional": true
+       },
+       "pay_id": {
+        "kinds": [
+         "null"
+        ],
+        "optional": false
+       },
+       "basis": {
+        "kinds": [
+         "str"
+        ],
+        "optional": false
+       }
+      }
+     },
+     "optional": false
+    },
+    "needs_pay": {
+     "kinds": [
+      "bool"
+     ],
+     "optional": false
+    }
+   },
+   "optional": false
+  },
+  "series_rules": {
+   "kinds": [
+    "list"
+   ],
+   "items": {
+    "kinds": []
+   },
+   "optional": false
+  }
+ }
+}

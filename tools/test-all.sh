@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Run every test group in order and print a summary. Usage: tools/test-all.sh [group ...]
+# Groups: rust python js contracts native-browser native-scripts native-checks
+set -u
+cd "$(dirname "$0")/.."
+root=$PWD
+py=${PYTHON:-$root/.venv/bin/python}
+cargo() { command cargo "$1" --locked --manifest-path rust/Cargo.toml "${@:2}"; }  # flags go after the subcommand
+rel=$root/rust/target/release
+bin=$rel/moneyhub
+export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+# WebKit asks GLib whether the machine is online. On hosts where NetworkManager says "disconnected" (VMs, containers)
+# navigator.onLine is false and the app rightly refuses uploads. Tests never use the real network, so use the plain monitor.
+export GIO_USE_NETWORK_MONITOR=${GIO_USE_NETWORK_MONITOR:-base}
+out=${OUT:-$(mktemp -d -t plainbook-tests-XXXX)}; mkdir -p "$out"
+groups=("$@")
+[ ${#groups[@]} -eq 0 ] && groups=(rust python js contracts native-browser native-scripts native-checks)
+summary=()
+
+step() {  # step NAME COMMAND... : run one command, log it, record PASS/FAIL and any test counts
+  local name=$1 log=$out/$1.log; shift
+  printf '%-34s' "$name"
+  if "$@" >"$log" 2>&1; then status=PASS; else status=FAIL; fi
+  counts=$(grep -E '^(Ran [0-9]+ tests|OK|FAILED|(#|ℹ) (pass|fail|skipped) [0-9]+|test result:)' "$log" | tr '\n' ' ' | cut -c1-120)
+  echo "$status $counts"
+  summary+=("$status $name")
+}
+
+check() {  # check MODULE FLAGS... : one tools.native_checks module
+  local module=$1; shift
+  step "check-$module$(printf '%s' "$*" | grep -oE -- '-(parsers|ocr|pipeline)')" "$py" -m tools.native_checks."$module" --reference "$root" "$@" --out "$out/check-$module-$RANDOM.json"
+}
+
+for group in "${groups[@]}"; do
+  echo "== $group (logs in $out)"
+  case $group in
+    rust)
+      step rust-build cargo build --release --workspace --features workers/bundled
+      step rust-build-rebuild-pure cargo build --release -p rebuild --features bundled --bin rebuild-pure
+      step rust-test cargo test --workspace --features workers/bundled ;;
+    python)
+      step python-unittest "$py" -m unittest ;;
+    js)
+      step js node --test 'tests/js/*.test.mjs' ;;
+    contracts)
+      step native-contracts "$py" tools/native_contracts.py --reference . --rust "$bin" --out "$out/native-contracts.json" ;;
+    native-browser)
+      step native-browser-classes env MONEYHUB_TEST_NATIVE_BIN="$bin" "$py" -m unittest tests.test_recurring_ui \
+        tests.test_browser_ux.FiguresChromium tests.test_browser_ux.FiguresWebKit tests.test_dashboard_ui tests.test_planner_ui ;;
+    native-scripts)
+      for script in valuations money_paths alerts transactions calendar_goals auth_hardening; do
+        step "native-$script" "$py" "tests/native_$script.py" "$bin"
+      done
+      for script in csrf publication widgets backup; do
+        step "native-$script" "$py" "tests/native_$script.py" "$bin" --out "$out/native-$script.json"
+      done
+      step native-valuations-browser "$py" tests/native_valuations.py "$bin" "$out/valuations-browser"
+      step native-money-paths-browser "$py" tests/native_money_paths.py "$bin" --browser
+      step native-csrf-browser "$py" tests/native_csrf_browser.py "$bin" "$out/csrf-browser"
+      step native-transactions-ui "$py" tests/native_transactions_ui.py "$bin" "$out/transactions-ui" ;;
+    native-checks)
+      for module in migrations runtime assets plugins; do check "$module" --rust "$bin"; done
+      check sender --rust "$rel/notifier-pure"
+      check trial --rust "$rel/notifier-pure"
+      check reconcile --rust "$rel/rebuild-pure"
+      check notifier --pure "$rel/notifier-pure"
+      check plugin_intake --pure "$rel/platform-pure"
+      check intake --pure "$rel/platform-pure"
+      check intake --pure "$rel/platform-pure" --parsers
+      check intake --pure "$rel/platform-pure" --ocr
+      check intake --pure "$rel/platform-pure" --pipeline --rust "$bin" ;;
+    *) echo "unknown group: $group"; exit 2 ;;
+  esac
+done
+
+echo "== summary"
+printf '%s\n' "${summary[@]}"
+failed=$(printf '%s\n' "${summary[@]}" | grep -c '^FAIL')
+echo "$failed failed of ${#summary[@]} steps. A skip is not a pass: check the skipped counts above."
+[ "$failed" -eq 0 ]

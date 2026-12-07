@@ -1,0 +1,12 @@
+# Known test values: Web Push keys from the RFC 8291 example and a fake Plaid stand-in secret.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Published RFC 8291 Web Push test vectors and fake test credentials"
+paths = [
+  '''^tests/js/push_mock\.js$''',
+  '''^tests/fakeplaid\.py$''',
+  '''^tests/test_browser\.py$''',
+  '''^tests/test_push\.py$''',
+]

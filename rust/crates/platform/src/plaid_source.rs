@@ -1,0 +1,280 @@
+use crate::{Result, bank::Store, credentials::TokenCipher, net, sources};
+use serde_json::{Value, json};
+use std::{io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use views::py::{Get, truthy};
+pub struct Client {
+    pub env: String,
+    client: String,
+    secret: String,
+}
+impl Client {
+    pub fn from_env() -> Result<Self> {
+        let env = std::env::var("PLAID_ENV")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "sandbox".into());
+        let client = std::env::var("PLAID_CLIENT_ID").unwrap_or_default();
+        if !["sandbox", "production"].contains(&env.as_str())
+            || !regex::Regex::new(r"\A[0-9a-f]{24}\z")
+                .unwrap()
+                .is_match(&client)
+        {
+            return Err(
+                "plaid: env and 24-character PLAID_CLIENT_ID must be set in the sync process"
+                    .into(),
+            );
+        }
+        if let Ok(redirect) = std::env::var("PLAID_REDIRECT_URI") {
+            if !redirect.is_empty()
+                && !regex::Regex::new(r"\Ahttps://[a-z0-9.-]+(:[0-9]{2,5})?/[A-Za-z0-9/_.-]*\z")
+                    .unwrap()
+                    .is_match(&redirect)
+            {
+                return Err("plaid: redirect_uri must be an https URL with a path".into());
+            }
+        }
+        let secret = crate::secret("PLAID_SECRET")?
+            .ok_or("plaid: set PLAID_SECRET (or PLAID_SECRET_FILE) in the sync process")?;
+        Ok(Self {
+            env,
+            client,
+            secret,
+        })
+    }
+    pub fn post(&self, path: &str, body: &Value) -> net::Result<Value> {
+        net::plaid_post(&self.env, path, body, &self.client, &self.secret)
+    }
+    pub fn link_session(
+        &self,
+        user: &str,
+        token: Option<&str>,
+        selection: bool,
+        redirect: Option<&str>,
+    ) -> net::Result<Value> {
+        let mut body = json!({"client_name":"moneyhub-oss","language":"en","country_codes":["US"],"user":{"client_user_id":user}});
+        if let Some(redirect) = redirect.filter(|s| !s.is_empty()) {
+            body["redirect_uri"] = json!(redirect);
+        }
+        if let Some(token) = token.filter(|s| !s.is_empty()) {
+            body["access_token"] = json!(token);
+            if selection {
+                body["update"] = json!({"account_selection_enabled":true});
+            }
+        } else {
+            body["products"] = json!(["transactions"]);
+            body["transactions"] = json!({"days_requested":730});
+        }
+        let result = self.post("/link/token/create", &body)?;
+        Ok(json!({"link_token":result.at("link_token"),"expiration":result.at("expiration")}))
+    }
+    pub fn exchange(&self, public: &str) -> net::Result<(String, String)> {
+        let result = self.post(
+            "/item/public_token/exchange",
+            &json!({"public_token":public}),
+        )?;
+        Ok((result.s("access_token").into(), result.s("item_id").into()))
+    }
+    pub fn changes(
+        &self,
+        token: &str,
+        cursor: Option<&str>,
+        item: &str,
+    ) -> std::result::Result<Value, Failure> {
+        let mut restarts = 0;
+        loop {
+            let (mut added, mut modified, mut removed) = (vec![], vec![], vec![]);
+            let mut current = cursor.map(str::to_string);
+            let result = (|| -> std::result::Result<Value, Failure> {
+                loop {
+                    let mut body = json!({"access_token":token,"count":500});
+                    if let Some(cursor) = current.as_ref().filter(|s| !s.is_empty()) {
+                        body["cursor"] = json!(cursor);
+                    }
+                    let page = self.post("/transactions/sync", &body)?;
+                    for value in page.at("added").as_array().into_iter().flatten() {
+                        added.push(sources::plaid_transaction(value, item)?);
+                    }
+                    for value in page.at("modified").as_array().into_iter().flatten() {
+                        modified.push(sources::plaid_transaction(value, item)?);
+                    }
+                    for value in page.at("removed").as_array().into_iter().flatten() {
+                        removed.push(value.s("transaction_id").to_string());
+                    }
+                    if let Some(next) = page.at("next_cursor").as_str().filter(|s| !s.is_empty()) {
+                        current = Some(next.into());
+                    }
+                    if !truthy(page.at("has_more")) {
+                        return Ok(
+                            json!({"added":added,"modified":modified,"removed":removed,"cursor":current,"restarts":restarts,"status":page.at("transactions_update_status")}),
+                        );
+                    }
+                }
+            })();
+            match result {
+                Err(Failure::Net(error))
+                    if error.code() == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
+                        && restarts < 3 =>
+                {
+                    restarts += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+pub enum Failure {
+    Token,
+    Net(net::Error),
+    Data(String),
+}
+impl From<net::Error> for Failure {
+    fn from(e: net::Error) -> Self {
+        Self::Net(e)
+    }
+}
+impl From<String> for Failure {
+    fn from(e: String) -> Self {
+        Self::Data(e)
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token => f.write_str("the stored bank credential cannot be opened with this key"),
+            Self::Net(e) => write!(f, "{e}"),
+            Self::Data(e) => f.write_str(e),
+        }
+    }
+}
+fn values(value: &Value, key: &str) -> Vec<Value> {
+    value.at(key).as_array().cloned().unwrap_or_default()
+}
+pub fn one(
+    client: &Client,
+    cipher: &TokenCipher,
+    store: &Store,
+    item: &str,
+    blob: &str,
+    start: &str,
+) -> std::result::Result<Value, Failure> {
+    let token = cipher.decrypt(blob).map_err(|_| Failure::Token)?;
+    let info = client.post("/item/get", &json!({"access_token":token}))?;
+    let bank = info.at("item");
+    let status = info.at("status").at("transactions");
+    store.upsert_item(&json!({"item_id":item,"env":client.env,"token_item":blob,"institution_id":bank.at("institution_id"),"institution_name":bank.at("institution_name"),"item_error_code":bank.at("error").at("error_code"),"bank_last_success":status.at("last_successful_update"),"bank_last_failure":status.at("last_failed_update")}))?;
+    let accounts = client.post("/accounts/get", &json!({"access_token":token}))?;
+    store.upsert_accounts(item, &values(&accounts, "accounts"), &crate::now())?;
+    let cursor = store.cursor(item)?;
+    let changes = client.changes(&token, cursor.as_deref(), item)?;
+    let removed = values(&changes, "removed")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let counts = store.apply_sync(
+        item,
+        &values(&changes, "added"),
+        &values(&changes, "modified"),
+        &removed,
+        changes.at("cursor").as_str(),
+        cursor.is_none(),
+    )?;
+    store.record_run(item, start, true, Some(&counts), None)?;
+    Ok(counts)
+}
+fn save_failure(
+    store: &Store,
+    path: &str,
+    status: u16,
+    info: &Value,
+    known: &[&str],
+) -> Result<()> {
+    let dir = store.dir.join("failed");
+    hub_store::hubdb::private_dir(&dir).map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now();
+    for entry in std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        if entry.path().is_file()
+            && entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|d| d.as_secs() > 7 * 86400)
+        {
+            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    let stamp = crate::now().replace(['-', ':'], "").replace("+0000", "");
+    let file = dir.join(format!(
+        "{}-{}.json",
+        stamp.get(..15).unwrap_or(&stamp),
+        path.trim_matches('/').replace('/', "_")
+    ));
+    let mut payload = info.clone();
+    payload["endpoint"] = json!(path);
+    payload["status"] = json!(status);
+    let raw = net::redact(&crate::agents::canonical(&payload), known);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(file)
+        .map_err(|e| e.to_string())?;
+    writeln!(file, "{raw}").map_err(|e| e.to_string())
+}
+pub fn sync(path: &Path) -> Result<Value> {
+    let client = Client::from_env()?;
+    let cipher = TokenCipher::from_env()?;
+    let store = Store::open(path)?;
+    let items = views::db::rows(
+        &store.db,
+        "SELECT item_id,env,token_item FROM items WHERE env=? ORDER BY item_id",
+        [&client.env],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut total = json!({"added":0,"modified":0,"removed":0});
+    let mut failed = vec![];
+    for item in &items {
+        let start = crate::now();
+        let id = item.s("item_id");
+        let blob = item.s("token_item");
+        match one(&client, &cipher, &store, id, blob, &start) {
+            Ok(counts) => {
+                for key in ["added", "modified", "removed"] {
+                    total[key] = json!(total.i(key) + counts.i(key));
+                }
+            }
+            Err(Failure::Token) => {
+                store.record_run(id, &start, false, None, Some("TOKEN_UNREADABLE"))?;
+                failed.push("TOKEN_UNREADABLE".to_string());
+            }
+            Err(Failure::Net(error)) => {
+                let code = error.code().to_string();
+                if let net::Error::Plaid { status, info, path } = &error {
+                    let token = cipher.decrypt(blob).unwrap_or_default();
+                    save_failure(
+                        &store,
+                        path,
+                        *status,
+                        info,
+                        &[&client.client, &client.secret, &token],
+                    )?;
+                }
+                store.record_run(id, &start, false, None, Some(&code))?;
+                failed.push(code);
+            }
+            Err(Failure::Data(error)) => return Err(error),
+        }
+    }
+    if !items.is_empty() && failed.len() == items.len() {
+        return Err(format!(
+            "plaid: every bank connection failed ({}); nothing was updated",
+            failed[0]
+        ));
+    }
+    Ok(total)
+}

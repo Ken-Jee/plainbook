@@ -1,0 +1,27 @@
+[package]
+name = "receipts"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Receipt parsing: grammar, tax rates, solving, categories, matching and identity. OCR uses Tesseract."
+
+[dependencies]
+money-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fancy-regex = "0.16"
+unicode-normalization = "0.1"
+rusqlite = { workspace = true, optional = true }
+indexmap = { workspace = true, optional = true }
+sha2 = { version = "0.11", optional = true }
+
+[features]
+default = ["db"]
+db = ["dep:rusqlite", "dep:indexmap", "dep:sha2"]
+bundled = ["db", "rusqlite/bundled"]
+
+[[bin]]
+name = "receipts-db"
+required-features = ["db"]

@@ -1,0 +1,10 @@
+ARG MONEYHUB_IMAGE=moneyhub-oss:local
+FROM ${MONEYHUB_IMAGE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng \
+    && mkdir -p /data/intake-inbox && chown moneyhub /data/intake-inbox
+ENV MONEYHUB_OCR=1
+USER moneyhub
+VOLUME /data
+EXPOSE 8151
+CMD ["moneyhub", "intake", "--watch", "/data/intake-inbox"]

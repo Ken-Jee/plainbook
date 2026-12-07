@@ -1,0 +1,87 @@
+# cargo-deny policy for Plainbook (AGPL-3.0-or-later).
+#
+#   cargo deny --manifest-path rust/Cargo.toml --all-features check
+#
+# The graph is checked for every target and every feature, so it covers the
+# shipped `moneyhub` binary (`-p server --features workers/bundled`) and more.
+
+[graph]
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# RustSec advisories. Vulnerabilities, unsound and yanked crates fail the check
+# by default. Add an ignore entry only with the advisory id and a reason.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but has no known bug and no maintained successor yet; revisit when one exists" },
+]
+
+[licenses]
+# Only licenses whose terms let us distribute a combined AGPL-3.0-or-later
+# binary. Each entry is needed by at least one crate that has no other option
+# in its license expression (cargo-deny warns when an entry goes unused).
+# Copyleft licenses that conflict with AGPL-3.0 (GPL-2.0-only, the SSPL, CC-BY-NC,
+# proprietary terms) and any crate with no license field fail by default.
+allow = [
+    # Permissive; GPL-3.0-compatible per the FSF license list.
+    "MIT",
+    # GPL-3.0-compatible (not GPL-2.0); AGPL-3.0 accepts it.
+    "Apache-2.0",
+    # Apache-2.0 plus a linking exception that only removes obligations.
+    "Apache-2.0 WITH LLVM-exception",
+    # FreeBSD/simplified BSD; GPL-compatible.
+    "BSD-2-Clause",
+    # Modified BSD; GPL-compatible.
+    "BSD-3-Clause",
+    # Functionally equivalent to MIT; GPL-compatible. ring, rustls-webpki, untrusted.
+    "ISC",
+    # Permissive; GPL-compatible. foldhash, zlib-rs.
+    "Zlib",
+    # Unicode data license (ICU4X crates); permissive, notice-only.
+    "Unicode-3.0",
+    # Weak file-level copyleft. MPL-2.0 section 3.3 allows distribution inside a
+    # GPL/AGPL work unless a file carries the "Incompatible With Secondary Licenses"
+    # notice; no source file in these crates does (checked 2026-12-06).
+    # webauthn-rs*, cssparser, selectors, dtoa-short, base64urlsafedata.
+    "MPL-2.0",
+    # Mozilla CA root data in webpki-roots/webpki-root-certs. Permissive data
+    # licence with no restriction on results; notice-only.
+    "CDLA-Permissive-2.0",
+    # BSD-style licence of bzip2, used by the pure-Rust port libbz2-rs-sys.
+    "bzip2-1.0.6",
+]
+confidence-threshold = 0.93
+exceptions = []
+
+[licenses.private]
+# Our own workspace crates (publish = false) are AGPL-3.0-or-later.
+ignore = true
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies carry no version; that is fine for publish = false.
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = [
+    # Keep OpenSSL dynamically linked from the OS (Debian libssl3); a vendored
+    # static copy would need its own notice handling.
+    { name = "openssl-src" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Pinned [patch.crates-io] revisions in rust/Cargo.toml.
+allow-git = [
+    "https://github.com/BurntSushi/aho-corasick",
+    "https://github.com/tokio-rs/tracing",
+]

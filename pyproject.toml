@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moneyhub-oss"
+version = "0.1.0"
+description = "A self-hosted personal finance hub"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = ["cryptography"]
+
+[project.scripts]
+moneyhub = "moneyhub_oss.cli:main"
+bal = "moneyhub_oss.shorthand:bal"
+spent = "moneyhub_oss.shorthand:spent"
+due = "moneyhub_oss.shorthand:due"
+subs = "moneyhub_oss.shorthand:subs"
+txn = "moneyhub_oss.shorthand:txn"
+cats = "moneyhub_oss.shorthand:cats"
+trial = "moneyhub_oss.shorthand:trial"
+
+[project.optional-dependencies]
+browser = ["playwright>=1.45"]
+test = ["pyyaml>=6", "playwright>=1.45"]
+
+[tool.setuptools.packages.find]
+include = ["moneyhub_oss*"]
+
+[tool.setuptools.package-data]
+moneyhub_oss = ["static/**"]

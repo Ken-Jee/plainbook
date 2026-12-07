@@ -1,0 +1,13 @@
+Date,Description,Amount
+09/31/2026,Impossible calendar date,-10.00
+2026-09-15,ISO date in an MM/DD/YYYY file,-10.00
+09/15/2026,"Quoted, description with comma","-1,234.56"
+09/16/2026,Missing amount,
+09/17/2026,Zero amount,0.00
+09/18/2026,Duplicate of the row above,0.00
+09/18/2026,Duplicate of the row above,0.00
+09/19/2026,Pending-style row (no balance effect),-42.00
+09/20/2026,Café Déjà Vu — non-ASCII description,-9.99
+09/21/2026,Amount in parentheses (accounting negative),(15.00)
+
+09/22/2026,Trailing spaces in description   ,-3.25   

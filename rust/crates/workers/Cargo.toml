@@ -1,0 +1,37 @@
+[package]
+name = "workers"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The background workers: sync, push, notify, classify, receipts and OCR, and the demo fixture."
+
+[dependencies]
+money-core.workspace = true
+hub-data.workspace = true
+rebuild.workspace = true
+views.workspace = true
+hub-store = { path = "../hub-store" }
+receipts.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+fancy-regex = "0.20"
+libc = "0.2"
+sha2 = "0.11"
+hmac = "0.13"
+p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+aes-gcm = "0.11"
+base64 = "0.23"
+getrandom = "0.4"
+url = "2"
+flate2 = { version = "1.1", default-features = false, features = ["zlib"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[features]
+bundled = ["rusqlite/bundled", "rebuild/bundled", "receipts/bundled"]
+
+[[bin]]
+name = "moneyhub-workers"
+required-features = ["bundled"]

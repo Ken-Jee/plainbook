@@ -1,0 +1,211 @@
+[
+  {
+    "name": "signed-amount",
+    "sign": "bank",
+    "layouts": [
+      {
+        "headers": [
+          "Details",
+          "Posting Date",
+          "Description",
+          "Amount",
+          "Type",
+          "Balance",
+          "Check or Slip #"
+        ],
+        "date": "Posting Date",
+        "description": "Description",
+        "amount": "Amount",
+        "debit": null,
+        "credit": null,
+        "pending": null
+      },
+      {
+        "headers": [
+          "Date",
+          "Description",
+          "Amount",
+          "Running Bal."
+        ],
+        "date": "Date",
+        "description": "Description",
+        "amount": "Amount",
+        "debit": null,
+        "credit": null,
+        "pending": null
+      }
+    ],
+    "positional": null,
+    "date_format": "%m/%d/%Y",
+    "verified": false
+  },
+  {
+    "name": "debit-credit",
+    "sign": "bank",
+    "layouts": [
+      {
+        "headers": [
+          "Transaction Date",
+          "Posted Date",
+          "Card No.",
+          "Description",
+          "Category",
+          "Debit",
+          "Credit"
+        ],
+        "date": "Transaction Date",
+        "description": "Description",
+        "amount": null,
+        "debit": "Debit",
+        "credit": "Credit",
+        "pending": null
+      },
+      {
+        "headers": [
+          "Status",
+          "Date",
+          "Description",
+          "Debit",
+          "Credit"
+        ],
+        "date": "Date",
+        "description": "Description",
+        "amount": null,
+        "debit": "Debit",
+        "credit": "Credit",
+        "pending": "Status"
+      }
+    ],
+    "positional": null,
+    "date_format": "%m/%d/%Y",
+    "verified": false
+  },
+  {
+    "name": "card-positive",
+    "sign": "card",
+    "layouts": [
+      {
+        "headers": [
+          "Date",
+          "Description",
+          "Amount"
+        ],
+        "date": "Date",
+        "description": "Description",
+        "amount": "Amount",
+        "debit": null,
+        "credit": null,
+        "pending": null
+      },
+      {
+        "headers": [
+          "Trans. Date",
+          "Post Date",
+          "Description",
+          "Amount",
+          "Category"
+        ],
+        "date": "Trans. Date",
+        "description": "Description",
+        "amount": "Amount",
+        "debit": null,
+        "credit": null,
+        "pending": null
+      }
+    ],
+    "positional": null,
+    "date_format": "%m/%d/%Y",
+    "verified": false
+  },
+  {
+    "name": "positional-no-header",
+    "sign": "bank",
+    "layouts": [],
+    "positional": {
+      "fields": [
+        "date",
+        "amount",
+        null,
+        null,
+        "description"
+      ]
+    },
+    "date_format": "%m/%d/%Y",
+    "verified": false
+  },
+  {
+    "name": "quoted-withdrawal-deposit",
+    "sign": "bank",
+    "layouts": [
+      {
+        "headers": [
+          "Posting Date",
+          "Description",
+          "Withdrawal",
+          "Deposit",
+          "Balance"
+        ],
+        "date": "Posting Date",
+        "description": "Description",
+        "amount": null,
+        "debit": "Withdrawal",
+        "credit": "Deposit",
+        "pending": null
+      }
+    ],
+    "positional": null,
+    "date_format": "%m/%d/%Y",
+    "verified": false
+  },
+  {
+    "name": "iso-date-signed",
+    "sign": "bank",
+    "layouts": [
+      {
+        "headers": [
+          "Date",
+          "Description",
+          "Category",
+          "Amount",
+          "Balance"
+        ],
+        "date": "Date",
+        "description": "Description",
+        "amount": "Amount",
+        "debit": null,
+        "credit": null,
+        "pending": null
+      }
+    ],
+    "positional": null,
+    "date_format": "%Y-%m-%d",
+    "verified": false
+  },
+  {
+    "name": "card-clearing-date",
+    "sign": "card",
+    "layouts": [
+      {
+        "headers": [
+          "Transaction Date",
+          "Clearing Date",
+          "Description",
+          "Merchant",
+          "Category",
+          "Type",
+          "Amount (USD)",
+          "Purchased By"
+        ],
+        "date": "Transaction Date",
+        "description": "Description",
+        "amount": "Amount (USD)",
+        "debit": null,
+        "credit": null,
+        "pending": null
+      }
+    ],
+    "positional": null,
+    "date_format": "%m/%d/%Y",
+    "verified": false
+  }
+]

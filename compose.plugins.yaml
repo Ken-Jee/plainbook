@@ -1,0 +1,17 @@
+# Plugins are fully trusted code. They run in the app and jobs services only, never in sync,
+# which holds the bank keys. The plugin image gets its own tag so sync keeps the core image.
+services:
+  app:
+    image: moneyhub-oss:plugins
+    build:
+      context: .
+      target: plugins
+    volumes:
+      - ./plugins:/opt/moneyhub/plugin-host/plugins:ro
+  jobs:
+    image: moneyhub-oss:plugins
+    build:
+      context: .
+      target: plugins
+    volumes:
+      - ./plugins:/opt/moneyhub/plugin-host/plugins:ro

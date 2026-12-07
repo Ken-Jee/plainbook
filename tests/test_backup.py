@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import stat
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from moneyhub_oss import backup, cli, hubdb, migrations
+
+PHOTO = b"\xff\xd8\xff\xe0synthetic"
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / "data"
+        self.data.mkdir(mode=0o700)
+        conn = hubdb.open_hub(self.data / "hub.sqlite")
+        try:
+            hubdb.set_setting(conn, "paydays", json.dumps({"cadence": "biweekly", "anchor": "2030-06-01"}))
+            stamp = hubdb.now()
+            conn.execute("INSERT INTO bills(label, due_day, amount_cents, source, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+                         ("Rent", 1, 180000, "manual", stamp, stamp))
+        finally:
+            conn.close()
+        bank = sqlite3.connect(self.data / "bank.sqlite")
+        try:
+            bank.execute("CREATE TABLE accounts(account_id TEXT PRIMARY KEY, name TEXT)")
+            bank.execute("INSERT INTO accounts VALUES('acct-1', 'Checking')")
+            bank.commit()
+        finally:
+            bank.close()
+        (self.data / "receipts").mkdir(mode=0o700)
+        (self.data / "receipts" / "shot.jpg").write_bytes(PHOTO)
+        (self.data / "logos").mkdir(mode=0o700)
+        (self.data / "logos" / "manifest.json").write_text("{}")
+        (self.data / "intake").mkdir(mode=0o700)
+        (self.data / "intake" / "abc").write_bytes(b"statement")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def settings(self, data_dir: Path) -> str | None:
+        conn = sqlite3.connect(data_dir / "hub.sqlite")
+        try:
+            row = conn.execute("SELECT value FROM settings WHERE key='paydays'").fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+    def fresh(self, name: str = "fresh") -> Path:
+        d = self.root / name
+        d.mkdir(mode=0o700)
+        return d
+
+
+class CreateAndRestore(Fixture):
+    def test_the_archive_holds_a_consistent_store_and_your_files(self):
+        got = backup.create(self.data, now=None)
+        self.assertEqual(got["schema"], migrations.HEAD)
+        archive = Path(got["file"])
+        self.assertTrue(archive.name.startswith("moneyhub-"))
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(archive.parent.stat().st_mode), 0o700)
+        self.assertFalse(list(archive.parent.glob(".backup-*")), "the scratch dir is cleaned up")
+        self.assertFalse(list(archive.parent.glob("*.part")))
+        manifest = backup.inspect(archive)
+        names = {e["name"] for e in manifest["files"]}
+        self.assertEqual(names, {"hub.sqlite", "bank.sqlite", "receipts/shot.jpg", "logos/manifest.json", "intake/abc"})
+        self.assertEqual(manifest["format"], backup.FORMAT)
+
+    def test_restore_round_trips_into_a_clean_dir(self):
+        archive = Path(backup.create(self.data)["file"])
+        target = self.fresh()
+        got = backup.restore(archive, target)
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["files"], 5)
+        self.assertEqual(got["schema"], migrations.HEAD)
+        self.assertIsNone(got["moved_aside"])
+        self.assertEqual(self.settings(target), json.dumps({"cadence": "biweekly", "anchor": "2030-06-01"}))
+        self.assertEqual((target / "receipts" / "shot.jpg").read_bytes(), PHOTO)
+        conn = sqlite3.connect(target / "hub.sqlite")
+        try:
+            self.assertEqual(conn.execute("SELECT label, amount_cents FROM bills").fetchall(), [("Rent", 180000)])
+            self.assertEqual(conn.execute("SELECT max(version) FROM schema_migrations").fetchone()[0], migrations.HEAD)
+        finally:
+            conn.close()
+        for name in ("hub.sqlite", "bank.sqlite", "receipts/shot.jpg", "logos/manifest.json"):
+            self.assertEqual(stat.S_IMODE((target / name).stat().st_mode), 0o600, name)
+        self.assertEqual(hubdb.migrate_only(target / "hub.sqlite"), list(range(1, migrations.HEAD + 1)))
+
+    def test_a_restore_never_deletes_the_store_that_is_there(self):
+        archive = Path(backup.create(self.data)["file"])
+        conn = hubdb.open_hub(self.data / "hub.sqlite")
+        hubdb.set_setting(conn, "paydays", "changed since the backup")
+        conn.execute("INSERT INTO bills(label, due_day, amount_cents, source, created_at, updated_at) VALUES('Later', 2, 100, 'manual', ?, ?)",
+                     (hubdb.now(), hubdb.now()))
+        conn.close()
+        with self.assertRaises(backup.BackupError) as e:
+            backup.restore(archive, self.data)
+        self.assertIn("--force", str(e.exception))
+        self.assertEqual(self.settings(self.data), "changed since the backup")
+        self.assertEqual(backup.restore(archive, self.data, dry_run=True)["files"], 5, "a dry run replaces nothing")
+        self.assertEqual(self.settings(self.data), "changed since the backup")
+        got = backup.restore(archive, self.data, force=True)
+        aside = Path(got["moved_aside"])
+        self.assertTrue(aside.is_dir())
+        self.assertEqual(stat.S_IMODE(aside.stat().st_mode), 0o700)
+        self.assertEqual(self.settings(aside), "changed since the backup", "the old store is kept, not deleted")
+        self.assertEqual(self.settings(self.data), json.dumps({"cadence": "biweekly", "anchor": "2030-06-01"}))
+        self.assertFalse(list(self.data.glob("*.part")))
+        self.assertFalse(list(self.data.glob(".restore-*")))
+
+    def test_a_restore_refuses_when_only_a_data_file_is_already_there(self):
+        archive = Path(backup.create(self.data)["file"])
+        target = self.fresh("partial")
+        (target / "bill-statements.jsonl").write_text("old\n")
+        with self.assertRaises(backup.BackupError) as e:
+            backup.restore(archive, target)
+        self.assertIn("--force", str(e.exception))
+        self.assertIn("bill-statements.jsonl", str(e.exception))
+        self.assertEqual((target / "bill-statements.jsonl").read_text(), "old\n")
+        got = backup.restore(archive, target, force=True)
+        self.assertTrue(Path(got["moved_aside"]).is_dir())
+        self.assertEqual((target / "receipts" / "shot.jpg").read_bytes(), PHOTO)
+
+    def test_a_restore_refuses_when_only_a_data_dir_is_already_there(self):
+        archive = Path(backup.create(self.data)["file"])
+        target = self.fresh("partial-dir")
+        (target / "logos").mkdir(mode=0o700)
+        with self.assertRaises(backup.BackupError) as e:
+            backup.restore(archive, target)
+        self.assertIn("logos", str(e.exception))
+        self.assertIn("--force", str(e.exception))
+
+    def test_no_files_leaves_the_photos_out(self):
+        archive = Path(backup.create(self.data, with_files=False)["file"])
+        names = {e["name"] for e in backup.inspect(archive)["files"]}
+        self.assertEqual(names, {"hub.sqlite", "bank.sqlite"})
+        self.assertEqual(backup.restore(archive, self.fresh())["files"], 2)
+
+    def test_snapshotting_a_live_wal_store_keeps_committed_rows(self):
+        conn = hubdb.open_hub(self.data / "hub.sqlite")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        hubdb.set_setting(conn, "late", "yes")
+        archive = Path(backup.create(self.data)["file"])
+        conn.close()
+        target = self.fresh()
+        backup.restore(archive, target)
+        conn = sqlite3.connect(target / "hub.sqlite")
+        try:
+            self.assertEqual(conn.execute("SELECT value FROM settings WHERE key='late'").fetchone()[0], "yes")
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        finally:
+            conn.close()
+
+    def test_there_must_be_a_store_to_back_up(self):
+        empty = self.fresh("empty")
+        with self.assertRaises(backup.BackupError):
+            backup.create(empty)
+
+
+class DamagedArchives(Fixture):
+    def rewrite(self, archive: Path, name: str, payload: bytes) -> Path:
+        out = archive.parent / "tampered.tar.gz"
+        with tarfile.open(archive, "r:gz") as src, tarfile.open(out, "w:gz") as dst:
+            for member in src.getmembers():
+                raw = payload if member.name == name else src.extractfile(member).read()
+                info = tarfile.TarInfo(member.name)
+                info.size = len(raw)
+                info.mtime = 0
+                dst.addfile(info, io.BytesIO(raw))
+        return out
+
+    def test_a_changed_byte_is_caught_by_the_manifest(self):
+        archive = Path(backup.create(self.data)["file"])
+        tampered = self.rewrite(archive, "hub.sqlite", b"SQLite format 3\x00not really")
+        with self.assertRaises(backup.BackupError) as e:
+            backup.restore(tampered, self.fresh())
+        self.assertIn("does not match the manifest", str(e.exception))
+        self.assertFalse((self.root / "fresh" / "hub.sqlite").exists())
+
+    def test_a_manifest_that_names_a_path_outside_the_data_dir_is_refused(self):
+        archive = self.root / "evil.tar.gz"
+        payload = b"abc"
+        manifest = {"format": 1, "files": [{"name": "../evil.txt", "bytes": 3, "sha256": hashlib.sha256(payload).hexdigest()}]}
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, raw in (("../evil.txt", payload), (backup.MANIFEST, json.dumps(manifest).encode())):
+                info = tarfile.TarInfo(name)
+                info.size = len(raw)
+                tar.addfile(info, io.BytesIO(raw))
+        with self.assertRaises(backup.BackupError) as e:
+            backup.restore(archive, self.fresh())
+        self.assertIn("outside the data dir", str(e.exception))
+        self.assertFalse((self.root / "evil.txt").exists())
+
+    def test_a_manifest_that_is_not_a_moneyhub_one_is_refused(self):
+        archive = self.root / "other.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            raw = json.dumps({"format": 99, "files": []}).encode()
+            info = tarfile.TarInfo(backup.MANIFEST)
+            info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+        with self.assertRaises(backup.BackupError):
+            backup.inspect(archive)
+        plain = self.root / "plain.txt"
+        plain.write_text("hello")
+        with self.assertRaises(backup.BackupError):
+            backup.inspect(plain)
+
+
+class Commands(Fixture):
+    def cli_run(self, argv: list[str]) -> tuple[int, str]:
+        out = io.StringIO()
+        env = {"MONEYHUB_DATA_DIR": str(self.data), "MONEYHUB_NO_AUTH": "1", "MONEYHUB_PIN": ""}
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch("sys.stdout", out):
+            code = cli.main(argv)
+        return code, out.getvalue()
+
+    def test_backup_then_restore_from_the_command_line(self):
+        code, text = self.cli_run(["backup"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("backup ", text)
+        archive = Path(text.split()[1])
+        self.assertTrue(archive.is_file())
+        target = self.fresh("cli")
+        code, text = self.cli_run(["restore", str(archive), "--dry-run"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("dry run", text)
+        self.assertFalse((target / "hub.sqlite").exists())
+        with mock.patch.dict(os.environ, {"MONEYHUB_DATA_DIR": str(target)}, clear=False):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                code = cli.main(["restore", str(archive)])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(self.settings(target), json.dumps({"cadence": "biweekly", "anchor": "2030-06-01"}))
+
+    def test_a_missing_archive_stops_the_restore(self):
+        code, text = self.cli_run(["restore", str(self.root / "nope.tar.gz")])
+        self.assertEqual(code, 1)
+        self.assertIn("STOP", text)
+
+    def test_backup_out_can_point_somewhere_else(self):
+        out = self.fresh("elsewhere")
+        code, text = self.cli_run(["backup", "--out", str(out)])
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(list(out.iterdir())), 1)
+
+
+class Retention(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def touch(self, stamp: str) -> Path:
+        p = self.out / f"moneyhub-{stamp}.tar.gz"
+        p.write_bytes(b"x")
+        return p
+
+    def names(self) -> list[str]:
+        return sorted(p.name for p in self.out.glob("moneyhub-*.tar.gz"))
+
+    def test_daily_and_weekly_retention_keeps_the_newest_of_each_period(self):
+        for stamp in ("20100104T000000Z", "20100105T000000Z", "20100111T000000Z", "20100111T120000Z",
+                      "20100112T000000Z", "20100113T000000Z", "20100113T060000Z"):
+            self.touch(stamp)
+        got = backup.prune(self.out, daily=2, weekly=1)
+        self.assertEqual(self.names(), ["moneyhub-20100112T000000Z.tar.gz", "moneyhub-20100113T060000Z.tar.gz"])
+        self.assertEqual(len(got["kept"]), 2)
+        self.assertEqual(len(got["removed"]), 5)
+
+    def test_fewer_archives_than_the_limits_are_all_kept(self):
+        for stamp in ("20100113T000000Z", "20100114T000000Z"):
+            self.touch(stamp)
+        got = backup.prune(self.out, daily=7, weekly=4)
+        self.assertEqual(len(self.names()), 2)
+        self.assertEqual(got["removed"], [])
+
+    def test_a_non_archive_and_a_bad_stamp_are_left_alone(self):
+        self.touch("20100113T000000Z")
+        (self.out / "not-a-backup.txt").write_text("x")
+        (self.out / "moneyhub-nonsense.tar.gz").write_bytes(b"x")
+        backup.prune(self.out, daily=1, weekly=1)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         ["moneyhub-20100113T000000Z.tar.gz", "moneyhub-nonsense.tar.gz", "not-a-backup.txt"])
+
+
+if __name__ == "__main__":
+    unittest.main()

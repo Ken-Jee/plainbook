@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+DOCKERFILE = (ROOT / "Dockerfile").read_text()
+COMPOSE_TEXT = (ROOT / "compose.yaml").read_text()
+COMPOSE = yaml.safe_load(COMPOSE_TEXT)
+DOCKERIGNORE = [ln.strip() for ln in (ROOT / ".dockerignore").read_text().splitlines() if ln.strip()]
+
+
+def secret_mode(entry: dict) -> int:
+    raw = entry["mode"]
+    return int(raw, 8) if isinstance(raw, str) else int(raw)
+
+
+class Dockerfile(unittest.TestCase):
+    def test_it_runs_as_an_unprivileged_user(self):
+        users = re.findall(r"(?m)^USER\s+(\S+)", DOCKERFILE)
+        self.assertTrue(users)
+        for user in users:
+            self.assertNotIn(user.lower(), ("root", "0"))
+        self.assertRegex(DOCKERFILE, r"useradd\b.*--uid\s+\d{4,}")
+
+    def test_it_declares_a_healthcheck_on_the_health_endpoint(self):
+        self.assertRegex(DOCKERFILE, r"(?m)^HEALTHCHECK\b")
+        self.assertIn("/api/health", DOCKERFILE)
+
+    def test_it_does_not_write_bytecode_in_the_image(self):
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", DOCKERFILE)
+
+    def test_it_starts_the_server(self):
+        self.assertRegex(DOCKERFILE, r'CMD\s+\["moneyhub",\s*"serve"\]')
+
+    def test_it_declares_the_data_dir_and_port(self):
+        self.assertIn("MONEYHUB_DATA_DIR=/data", DOCKERFILE)
+        self.assertRegex(DOCKERFILE, r"(?m)^VOLUME\s+/data")
+        self.assertRegex(DOCKERFILE, r"(?m)^EXPOSE\s+8151")
+
+    def test_no_secrets_are_baked_into_the_image(self):
+        self.assertNotIn("MONEYHUB_PASSWORD=", DOCKERFILE)
+        for line in DOCKERFILE.splitlines():
+            if line.startswith("COPY"):
+                self.assertNotIn("secret", line.lower())
+                self.assertNotIn(".env", line)
+
+
+class Compose(unittest.TestCase):
+    def test_the_expected_services_are_there(self):
+        services = COMPOSE["services"]
+        for name in ("app", "sync", "jobs", "demo"):
+            self.assertIn(name, services)
+        self.assertEqual(services["demo"].get("profiles"), ["demo"], "the demo stays opt-in")
+
+    def test_the_web_and_worker_services_are_hardened(self):
+        for name in ("app", "sync", "jobs"):
+            svc = COMPOSE["services"][name]
+            self.assertTrue(svc["read_only"], name)
+            self.assertTrue(svc["init"], name)
+            self.assertEqual(svc["cap_drop"], ["ALL"], name)
+            self.assertIn("no-new-privileges:true", svc["security_opt"], name)
+            self.assertTrue(svc["tmpfs"], name)
+            self.assertEqual(svc["restart"], "unless-stopped", name)
+
+    def test_the_workers_run_the_expected_commands(self):
+        self.assertEqual(COMPOSE["services"]["sync"]["command"], ["moneyhub", "sync", "--watch"])
+        self.assertEqual(COMPOSE["services"]["jobs"]["command"],
+                         ["moneyhub", "schedule", "--jobs", "push,receipts,backup,audit"])
+
+    def test_only_the_sync_service_syncs(self):
+        jobs = COMPOSE["services"]["jobs"]["command"]
+        self.assertEqual(jobs[-2:], ["--jobs", "push,receipts,backup,audit"])
+        self.assertNotIn("sync", jobs[-1].split(","))
+        self.assertIn("sync", COMPOSE["services"]["sync"]["command"])
+
+    def test_the_published_ports_stay_on_loopback(self):
+        for name in ("app", "demo"):
+            ports = COMPOSE["services"][name]["ports"]
+            for port in ports:
+                self.assertTrue(port.startswith("127.0.0.1:"), f"{name} exposes {port}")
+                self.assertNotIn("0.0.0.0", port)
+
+    def test_the_password_comes_from_a_root_owned_secret_file(self):
+        svc = COMPOSE["services"]["app"]
+        self.assertNotIn("MONEYHUB_NO_AUTH", svc.get("environment", {}))
+        entry = svc["secrets"][0]
+        self.assertEqual(entry["source"], "moneyhub_password")
+        self.assertEqual(entry["target"], "moneyhub_password")
+        self.assertEqual((entry["uid"], entry["gid"]), ("10001", "10001"))
+        self.assertEqual(secret_mode(entry), 0o400)
+        self.assertEqual(COMPOSE["secrets"]["moneyhub_password"]["file"], "./secrets/moneyhub_password")
+        self.assertIn("secrets/", (ROOT / ".gitignore").read_text())
+
+    def test_the_sync_worker_gets_no_sign_in_password(self):
+        svc = COMPOSE["services"]["sync"]
+        self.assertNotIn("secrets", svc)
+        self.assertNotIn("MONEYHUB_PASSWORD_FILE", svc.get("environment", {}))
+
+    def test_the_optional_bank_key_file_goes_to_the_sync_worker_only(self):
+        extra = yaml.safe_load((ROOT / "compose.bank-key.yaml").read_text())
+        self.assertEqual(list(extra["services"]), ["sync"])
+        sync = extra["services"]["sync"]
+        self.assertEqual(sync["environment"]["MONEYHUB_BANK_KEY_FILE"], "/run/secrets/moneyhub_bank_key")
+        self.assertEqual(secret_mode(sync["secrets"][0]), 0o400)
+        self.assertEqual(extra["secrets"]["moneyhub_bank_key"]["file"], "./secrets/moneyhub_bank_key")
+
+    def test_plugins_are_never_loaded_in_the_sync_worker(self):
+        plugins = yaml.safe_load((ROOT / "compose.plugins.yaml").read_text())
+        self.assertNotIn("sync", plugins["services"])
+
+    def test_the_env_file_is_optional_so_the_demo_runs_without_one(self):
+        for name in ("app", "sync", "jobs"):
+            entries = COMPOSE["services"][name]["env_file"]
+            self.assertEqual([e["path"] for e in entries][:1], [".env"], name)
+            for entry in entries:
+                self.assertFalse(entry.get("required", True), name)
+
+    def test_only_the_sync_service_reads_the_sync_env_file(self):
+        app = [e["path"] for e in COMPOSE["services"]["app"]["env_file"]]
+        self.assertNotIn(".env.sync", app)
+        jobs = [e["path"] for e in COMPOSE["services"]["jobs"]["env_file"]]
+        self.assertNotIn(".env.sync", jobs, "the jobs service no longer syncs")
+        sync = [e["path"] for e in COMPOSE["services"]["sync"]["env_file"]]
+        self.assertIn(".env.sync", sync)
+        self.assertEqual(sync[-1], ".env.sync", "the sync service lets .env.sync win")
+
+    def test_the_sync_env_file_is_ignored_by_git(self):
+        ignored = [ln.strip() for ln in (ROOT / ".gitignore").read_text().splitlines()]
+        self.assertIn(".env.sync", ignored)
+
+    def test_only_the_web_service_keeps_the_healthcheck(self):
+        self.assertNotIn("healthcheck", COMPOSE["services"]["app"])
+        for name in ("sync", "jobs"):
+            self.assertEqual(COMPOSE["services"][name]["healthcheck"], {"disable": True}, name)
+
+    def test_the_demo_service_is_hardened_too(self):
+        svc = COMPOSE["services"]["demo"]
+        self.assertTrue(svc["read_only"])
+        self.assertTrue(svc["init"])
+        self.assertEqual(svc["cap_drop"], ["ALL"])
+        self.assertIn("no-new-privileges:true", svc["security_opt"])
+        self.assertTrue(any(t.startswith("/data") for t in svc["tmpfs"]), svc["tmpfs"])
+        self.assertNotIn("env_file", svc, "the demo reads no env file at all")
+
+
+class Dockerignore(unittest.TestCase):
+    def test_it_keeps_junk_and_secrets_out_of_the_build_context(self):
+        for entry in (".git", "tests", "secrets", "data", ".env*", "*.tar.gz", "__pycache__", "*.sqlite*"):
+            self.assertIn(entry, DOCKERIGNORE)
+
+
+@unittest.skipUnless(shutil.which("docker"), "docker is not installed")
+class ComposeValidates(unittest.TestCase):
+    def run_compose(self, *argv):
+        res = subprocess.run(["docker", "compose", *argv], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        if res.returncode and "daemon" in (res.stderr or "").lower():
+            self.skipTest("no docker daemon")
+        return res
+
+    def test_the_file_parses_and_every_published_port_is_loopback(self):
+        res = self.run_compose("config")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        parsed = yaml.safe_load(res.stdout)
+        for name, svc in parsed["services"].items():
+            for port in svc.get("ports") or []:
+                self.assertEqual(port["host_ip"], "127.0.0.1", f"{name} publishes {port}")
+
+    def test_the_demo_profile_brings_in_the_demo_service(self):
+        res = self.run_compose("--profile", "demo", "config", "--services")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("demo", res.stdout.split())
+
+
+class EnvExample(unittest.TestCase):
+    def test_a_copied_env_example_loads(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from moneyhub_oss.config import Config
+        values = dict(ln.split("=", 1) for ln in (ROOT / ".env.example").read_text().splitlines() if "=" in ln)
+        with tempfile.TemporaryDirectory() as d:
+            values["MONEYHUB_DATA_DIR"] = d
+            with mock.patch.dict(os.environ, values, clear=True):
+                cfg = Config()
+        self.assertEqual((cfg.port, cfg.receipts_min_free_mb), (8151, 5120))
+
+
+if __name__ == "__main__":
+    unittest.main()

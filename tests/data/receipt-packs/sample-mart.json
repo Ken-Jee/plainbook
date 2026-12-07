@@ -1,0 +1,30 @@
+{
+ "pack": "sample-mart",
+ "version": 1,
+ "fingerprints": {
+  "header": ["SAMPLE MART"],
+  "body": ["ORDER TOTAL", "GRAND TOTAL", "YOU SAVED", "SAVINGS RECAP", "SAMPLE MART CLUB SAVINGS", "SALE PRICE SAVINGS",
+           "BONUS SAVINGS", "YOUR CASHIER:"],
+  "min_body": 2
+ },
+ "words": {
+  "subtotal": ["ORDER TOTAL"],
+  "tax": ["SALES TAX"],
+  "total": ["GRAND TOTAL"],
+  "note": ["SAVINGS RECAP", "MAKER COUPON", "SALE PRICE SAVINGS", "BONUS SAVINGS", "SAMPLE MART CLUB SAVINGS"],
+  "item_discount": ["PRICE CUT"],
+  "receipt_discount": ["CPN "]
+ },
+ "flags": {
+  "letters": ["T", "t", "F", "FT", "TF", "tF"],
+  "before_price": ["F", "FT", "T"],
+  "taxable": ["T"]
+ },
+ "you_saved_is_note": true,
+ "weight_amount": "weight_line",
+ "checksums": [
+  {"name": "savings recap", "total": ["SAMPLE MART CLUB SAVINGS"], "parts": ["SALE PRICE SAVINGS", "MAKER COUPON", "BONUS SAVINGS"]},
+  {"name": "maker coupons", "printed": ["MAKER COUPON"], "equals": "receipt_discounts"},
+  {"name": "sale price savings", "printed": ["SALE PRICE SAVINGS"], "equals": "item_discounts+notes"}
+ ]
+}

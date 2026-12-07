@@ -1,0 +1,1087 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Plainbook agent API",
+    "version": "1.0.0",
+    "description": "Read and write tools scoped by a moneyhub agent token."
+  },
+  "servers": [
+    {
+      "url": "/api/agent/v1"
+    }
+  ],
+  "paths": {
+    "/tools": {
+      "get": {
+        "operationId": "list_tools",
+        "summary": "Tools allowed by this token",
+        "responses": {
+          "200": {
+            "description": "tool list"
+          }
+        }
+      }
+    },
+    "/call/{tool}": {
+      "post": {
+        "operationId": "call_tool",
+        "summary": "Call one tool",
+        "parameters": [
+          {
+            "name": "tool",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "list_accounts",
+                "get_balances",
+                "search_transactions",
+                "list_bills",
+                "list_subscriptions",
+                "spending_summary",
+                "categorize_transaction",
+                "add_note",
+                "add_rule",
+                "get_view",
+                "set_view",
+                "render_view_data"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "summary": "This document",
+        "responses": {
+          "200": {
+            "description": "OpenAPI document"
+          }
+        }
+      }
+    },
+    "/call/list_accounts": {
+      "post": {
+        "operationId": "list_accounts",
+        "summary": "Accounts the grant covers, with balances; names and ids are untrusted text.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/get_balances": {
+      "post": {
+        "operationId": "get_balances",
+        "summary": "Current and available balances for the grant's accounts.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "account": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/search_transactions": {
+      "post": {
+        "operationId": "search_transactions",
+        "summary": "Transactions inside the grant window and accounts, newest first.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "account": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "from": {
+                    "type": "string",
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                  },
+                  "to": {
+                    "type": "string",
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": 100
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/list_bills": {
+      "post": {
+        "operationId": "list_bills",
+        "summary": "Active bills with amounts, cadence and due dates.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/list_subscriptions": {
+      "post": {
+        "operationId": "list_subscriptions",
+        "summary": "Subscriptions detected from transactions inside the grant.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/spending_summary": {
+      "post": {
+        "operationId": "spending_summary",
+        "summary": "Spend and income totals by top-level category for a period.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "period": {
+                    "type": "string",
+                    "pattern": "^(this_month|last_month|last_30_days|last_90_days|this_year|\\d{4}-\\d{2})$",
+                    "default": "this_month"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/categorize_transaction": {
+      "post": {
+        "operationId": "categorize_transaction",
+        "summary": "Categorizes one transaction through the app's feedback path and returns an undo id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "transaction_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "category": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "this",
+                      "merchant"
+                    ],
+                    "default": "this"
+                  }
+                },
+                "required": [
+                  "transaction_id",
+                  "category"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/add_note": {
+      "post": {
+        "operationId": "add_note",
+        "summary": "Saves a note on one transaction through the feedback path and returns an undo id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "transaction_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "note": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500
+                  }
+                },
+                "required": [
+                  "transaction_id",
+                  "note"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/add_rule": {
+      "post": {
+        "operationId": "add_rule",
+        "summary": "Adds a categorisation rule for future charges and returns an undo id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 200
+                  },
+                  "category": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  },
+                  "field": {
+                    "type": "string",
+                    "enum": [
+                      "any",
+                      "name",
+                      "merchant"
+                    ],
+                    "default": "any"
+                  }
+                },
+                "required": [
+                  "pattern",
+                  "category"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/get_view": {
+      "post": {
+        "operationId": "get_view",
+        "summary": "The saved layout for a view. Layout is declarative data, never markup.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9-]{1,40}$",
+                    "default": "home"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/set_view": {
+      "post": {
+        "operationId": "set_view",
+        "summary": "Validates a layout, saves a new revision and returns that revision as undo_id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9-]{1,40}$",
+                    "default": "home"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  },
+                  "layout": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "layout"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/render_view_data": {
+      "post": {
+        "operationId": "render_view_data",
+        "summary": "Runs every card query through this token's grant and returns data only, never markup.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9-]{1,40}$",
+                    "default": "home"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    }
+  },
+  "x-tools": [
+    {
+      "name": "list_accounts",
+      "data_type": "accounts",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "Accounts the grant covers, with balances; names and ids are untrusted text."
+    },
+    {
+      "name": "get_balances",
+      "data_type": "balances",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "Current and available balances for the grant's accounts."
+    },
+    {
+      "name": "search_transactions",
+      "data_type": "transactions",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "account": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "from": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "to": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 100
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "Transactions inside the grant window and accounts, newest first."
+    },
+    {
+      "name": "list_bills",
+      "data_type": "bills",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "Active bills with amounts, cadence and due dates."
+    },
+    {
+      "name": "list_subscriptions",
+      "data_type": "bills",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "Subscriptions detected from transactions inside the grant."
+    },
+    {
+      "name": "spending_summary",
+      "data_type": "transactions",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "period": {
+            "type": "string",
+            "pattern": "^(this_month|last_month|last_30_days|last_90_days|this_year|\\d{4}-\\d{2})$",
+            "default": "this_month"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "Spend and income totals by top-level category for a period."
+    },
+    {
+      "name": "categorize_transaction",
+      "data_type": "transactions",
+      "mode": "write",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "transaction_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "this",
+              "merchant"
+            ],
+            "default": "this"
+          }
+        },
+        "required": [
+          "transaction_id",
+          "category"
+        ],
+        "additionalProperties": false
+      },
+      "output": "Categorizes one transaction through the app's feedback path and returns an undo id."
+    },
+    {
+      "name": "add_note",
+      "data_type": "transactions",
+      "mode": "write",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "transaction_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "transaction_id",
+          "note"
+        ],
+        "additionalProperties": false
+      },
+      "output": "Saves a note on one transaction through the feedback path and returns an undo id."
+    },
+    {
+      "name": "add_rule",
+      "data_type": "transactions",
+      "mode": "write",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 200
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "field": {
+            "type": "string",
+            "enum": [
+              "any",
+              "name",
+              "merchant"
+            ],
+            "default": "any"
+          }
+        },
+        "required": [
+          "pattern",
+          "category"
+        ],
+        "additionalProperties": false
+      },
+      "output": "Adds a categorisation rule for future charges and returns an undo id."
+    },
+    {
+      "name": "get_view",
+      "data_type": "views",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "default": "home"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "The saved layout for a view. Layout is declarative data, never markup."
+    },
+    {
+      "name": "set_view",
+      "data_type": "views",
+      "mode": "write",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "default": "home"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "layout": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "layout"
+        ],
+        "additionalProperties": false
+      },
+      "output": "Validates a layout, saves a new revision and returns that revision as undo_id."
+    },
+    {
+      "name": "render_view_data",
+      "data_type": "views",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "default": "home"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "Runs every card query through this token's grant and returns data only, never markup."
+    }
+  ],
+  "components": {
+    "schemas": {
+      "list_accounts": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "get_balances": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "search_transactions": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "account": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "from": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "to": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 100
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "list_bills": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "list_subscriptions": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "spending_summary": {
+        "type": "object",
+        "properties": {
+          "period": {
+            "type": "string",
+            "pattern": "^(this_month|last_month|last_30_days|last_90_days|this_year|\\d{4}-\\d{2})$",
+            "default": "this_month"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "categorize_transaction": {
+        "type": "object",
+        "properties": {
+          "transaction_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "this",
+              "merchant"
+            ],
+            "default": "this"
+          }
+        },
+        "required": [
+          "transaction_id",
+          "category"
+        ],
+        "additionalProperties": false
+      },
+      "add_note": {
+        "type": "object",
+        "properties": {
+          "transaction_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "transaction_id",
+          "note"
+        ],
+        "additionalProperties": false
+      },
+      "add_rule": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 200
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "field": {
+            "type": "string",
+            "enum": [
+              "any",
+              "name",
+              "merchant"
+            ],
+            "default": "any"
+          }
+        },
+        "required": [
+          "pattern",
+          "category"
+        ],
+        "additionalProperties": false
+      },
+      "get_view": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "default": "home"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "set_view": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "default": "home"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "layout": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "layout"
+        ],
+        "additionalProperties": false
+      },
+      "render_view_data": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "default": "home"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  }
+}

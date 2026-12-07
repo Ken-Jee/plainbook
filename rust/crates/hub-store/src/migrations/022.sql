@@ -1,0 +1,11 @@
+ALTER TABLE feedback ADD COLUMN actor_id TEXT;
+ALTER TABLE feedback ADD COLUMN household_id TEXT;
+ALTER TABLE feedback ADD COLUMN authority TEXT;
+ALTER TABLE feedback ADD COLUMN undone_by TEXT;
+ALTER TABLE agent_audit ADD COLUMN actor_id TEXT;
+ALTER TABLE agent_audit ADD COLUMN household_id TEXT;
+ALTER TABLE agent_audit ADD COLUMN authority TEXT;
+ALTER TABLE views ADD COLUMN updated_actor_id TEXT;
+ALTER TABLE views ADD COLUMN household_id TEXT;
+ALTER TABLE view_revisions ADD COLUMN actor_id TEXT;
+ALTER TABLE view_revisions ADD COLUMN household_id TEXT;

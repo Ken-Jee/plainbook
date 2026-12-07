@@ -1,0 +1,40 @@
+Transaction Date,Clearing Date,Description,Merchant,Category,Type,Amount (USD),Purchased By
+08/03/2026,08/03/2026,Harbor Electric Co,Harbor Electric Co,Other,Purchase,96.40,A. Example
+08/03/2026,08/03/2026,Northwind Grocery,Northwind Grocery,Other,Purchase,82.14,A. Example
+08/05/2026,08/05/2026,Contoso Coffee,Contoso Coffee,Other,Purchase,12.50,A. Example
+08/06/2026,08/06/2026,City Water Utility,City Water Utility,Other,Purchase,54.18,A. Example
+08/06/2026,08/06/2026,Fabrikam Fuel Station,Fabrikam Fuel Station,Other,Purchase,45.02,A. Example
+08/07/2026,08/07/2026,Northwind Traders Payroll,Northwind Traders Payroll,Other,Payment,-2450.00,A. Example
+08/09/2026,08/09/2026,Northwind Mobile,Northwind Mobile,Other,Purchase,58.00,A. Example
+08/09/2026,08/09/2026,Northwind Pharmacy,Northwind Pharmacy,Other,Purchase,23.77,A. Example
+08/11/2026,08/11/2026,Adventure Works Cycles,Adventure Works Cycles,Other,Purchase,119.00,A. Example
+08/12/2026,08/12/2026,Summit Insurance Group,Summit Insurance Group,Other,Purchase,141.25,A. Example
+08/13/2026,08/13/2026,Tailspin Toys,Tailspin Toys,Other,Purchase,34.99,A. Example
+08/15/2026,08/15/2026,BluePeak Internet,BluePeak Internet,Other,Purchase,74.99,A. Example
+08/15/2026,08/15/2026,Northwind Grocery,Northwind Grocery,Other,Purchase,67.43,A. Example
+08/17/2026,08/17/2026,Contoso Books,Contoso Books,Other,Purchase,28.15,A. Example
+08/18/2026,08/18/2026,Metro Rent Payment,Metro Rent Payment,Other,Purchase,725.00,A. Example
+08/19/2026,08/19/2026,Northwind Grocery,Northwind Grocery,Other,Purchase,82.14,A. Example
+08/21/2026,08/21/2026,Northwind Traders Payroll,Northwind Traders Payroll,Other,Payment,-2450.00,A. Example
+08/22/2026,08/22/2026,Contoso Coffee,Contoso Coffee,Other,Purchase,12.50,A. Example
+09/03/2026,09/03/2026,Harbor Electric Co,Harbor Electric Co,Other,Purchase,96.40,A. Example
+09/03/2026,09/03/2026,Fabrikam Fuel Station,Fabrikam Fuel Station,Other,Purchase,45.02,A. Example
+09/04/2026,09/04/2026,Northwind Traders Payroll,Northwind Traders Payroll,Other,Payment,-2450.00,A. Example
+09/05/2026,09/05/2026,Northwind Pharmacy,Northwind Pharmacy,Other,Purchase,23.77,A. Example
+09/06/2026,09/06/2026,City Water Utility,City Water Utility,Other,Purchase,54.18,A. Example
+09/06/2026,09/06/2026,Adventure Works Cycles,Adventure Works Cycles,Other,Purchase,119.00,A. Example
+09/09/2026,09/09/2026,Northwind Mobile,Northwind Mobile,Other,Purchase,58.00,A. Example
+09/09/2026,09/09/2026,Tailspin Toys,Tailspin Toys,Other,Purchase,34.99,A. Example
+09/10/2026,09/10/2026,Northwind Grocery REFUND,Northwind Grocery,Other,Payment,-23.77,A. Example
+09/11/2026,09/11/2026,Northwind Grocery,Northwind Grocery,Other,Purchase,67.43,A. Example
+09/12/2026,09/12/2026,Summit Insurance Group,Summit Insurance Group,Other,Purchase,141.25,A. Example
+09/12/2026,09/12/2026,Transfer to Savings x1234,Transfer to Savings x1234,Other,Purchase,300.00,A. Example
+09/13/2026,09/13/2026,Contoso Books,Contoso Books,Other,Purchase,28.15,A. Example
+09/15/2026,09/15/2026,BluePeak Internet,BluePeak Internet,Other,Purchase,74.99,A. Example
+09/15/2026,09/15/2026,Northwind Grocery,Northwind Grocery,Other,Purchase,82.14,A. Example
+09/17/2026,09/17/2026,Contoso Coffee,Contoso Coffee,Other,Purchase,12.50,A. Example
+09/18/2026,09/18/2026,Northwind Traders Payroll,Northwind Traders Payroll,Other,Payment,-2450.00,A. Example
+09/18/2026,09/18/2026,Metro Rent Payment,Metro Rent Payment,Other,Purchase,725.00,A. Example
+09/19/2026,09/19/2026,Fabrikam Fuel Station,Fabrikam Fuel Station,Other,Purchase,45.02,A. Example
+09/22/2026,09/22/2026,Northwind Pharmacy,Northwind Pharmacy,Other,Purchase,23.77,A. Example
+09/30/2026,09/30/2026,Monthly Service Fee,Monthly Service Fee,Other,Purchase,5.00,A. Example

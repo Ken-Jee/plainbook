@@ -1,0 +1,458 @@
+use crate::db::{self, loads, rows, Row};
+use crate::dt::{self, Dt};
+use crate::py::{truthy, Get};
+use crate::tax::{role_label, Taxonomy, ROLES};
+use crate::{Ctx, Fail, Q, Res};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+fn setting_json(ctx: &Ctx, key: &str) -> Result<Option<Value>, Fail> {
+    Ok(loads(db::get_setting(ctx.hub, key)?.as_deref()))
+}
+
+pub fn money_sync(ctx: &Ctx) -> Result<Value, Fail> {
+    let item = rows(ctx.money, "SELECT institution_name, last_sync_at, last_sync_ok, last_error_code, item_error_code, bank_last_success \
+                                FROM items ORDER BY last_sync_at DESC LIMIT 1", [])?.into_iter().next();
+    let last_ok = ctx.money.query_row("SELECT MAX(finished_at) FROM sync_runs WHERE ok=1", [], |r| Ok(db::value(r.get_ref(0)?)))?;
+    let counts: i64 = ctx.money.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?;
+    let f = |k: &str| item.as_ref().map_or(Value::Null, |i| i.at(k).clone());
+    let ok = item.as_ref().filter(|i| !i.at("last_sync_ok").is_null()).map_or(Value::Null, |i| Value::from(truthy(i.at("last_sync_ok"))));
+    let err = item.as_ref().map_or(Value::Null, |i| crate::py::or(i.at("last_error_code"), i.at("item_error_code")).clone());
+    Ok(json!({"institution": f("institution_name"), "last_sync_at": f("last_sync_at"), "last_sync_ok": ok, "last_ok_at": last_ok,
+              "error_code": err, "transactions": counts}))
+}
+
+fn parse_dt(v: &Value) -> Result<Option<Dt>, Fail> {
+    match v.as_str() {
+        Some(s) => Ok(Dt::parse(s)),
+        None => Err(Fail::Crash("TypeError")),
+    }
+}
+
+pub fn sync_state(ctx: &Ctx) -> Res {
+    let mut st = match db::get_setting(ctx.hub, "sync.state")?.filter(|s| !s.is_empty()) {
+        Some(raw) => serde_json::from_str::<Value>(&raw).map_err(|_| Fail::Crash("JSONDecodeError"))?,
+        None => json!({"state": "idle"}),
+    };
+    let fin = st.at("finished_at").clone();
+    let o = st.as_object_mut().ok_or(Fail::Crash("TypeError"))?;
+    if truthy(&fin) {
+        let f = parse_dt(&fin)?.ok_or(Fail::Crash("ValueError"))?;
+        let until = f.plus(10 * 60 * 1_000_000).ok_or(Fail::Crash("OverflowError"))?;
+        let now = Dt::now_utc().drop_micros();
+        let cool = now.minus(&until).ok_or(Fail::Crash("TypeError"))? < 0;
+        o.insert("cooldown_until".into(), Value::from(until.isoformat()));
+        o.insert("cooldown".into(), Value::from(cool));
+    } else {
+        o.insert("cooldown".into(), Value::from(false));
+    }
+    Ok(st)
+}
+
+pub fn meta(ctx: &Ctx) -> Res {
+    let s = money_sync(ctx)?;
+    let stamp = crate::py::or(s.at("last_ok_at"), s.at("last_sync_at")).clone();
+    let mut stale_h: Option<f64> = None;
+    if truthy(&stamp)
+        && let Some(d) = parse_dt(&stamp)? {
+            let us = Dt::now_utc().minus(&d.with_utc()).unwrap_or(0);
+            stale_h = Some(dt::seconds(us) / 3600.0);
+        }
+    let tax = Taxonomy::load(ctx.hub)?;
+    let last = setting_json(ctx, "reconcile.last")?.filter(truthy).unwrap_or_else(|| json!({}));
+    Ok(json!({"as_of": stamp, "age_hours": stale_h.map(crate::py::round1),
+        "stale": stale_h.is_none_or(|h| h > ctx.cfg.stale_hours), "sync_ok": s.at("last_sync_ok"),
+        "error": s.at("error_code"), "institution": s.at("institution"), "transactions": s.at("transactions"),
+        "today": ctx.today.iso(),
+        "categories": tax.as_list(), "roles": roles(),
+        "sync": sync_state(ctx)?, "checks_ok": last.at("ok"), "checks_at": last.at("at"), "receipts": ctx.cfg.receipts}))
+}
+
+pub fn roles() -> Value {
+    Value::Array(ROLES.iter().map(|r| json!({"id": r, "label": role_label(r)})).collect())
+}
+
+pub fn rules(ctx: &Ctx) -> Res {
+    Ok(Value::Array(rows(ctx.hub, "SELECT * FROM rules ORDER BY id", [])?.into_iter().map(Value::Object).collect()))
+}
+
+pub fn feedback(ctx: &Ctx, q: &Q) -> Res {
+    let limit = q.int("limit", 20)?.clamp(1, 100);
+    let mut items = Vec::new();
+    for mut r in rows(ctx.hub, "SELECT id, created_at, target, target_id, action, payload, summary, undone_at, applied_txns, applied_cents \
+                               FROM feedback ORDER BY id DESC LIMIT ?", [limit])? {
+        let p = r.shift_remove("payload").and_then(|p| loads(p.as_str())).filter(truthy).unwrap_or_else(|| json!({}));
+        if !p.is_object() {
+            return Err(Fail::Crash("AttributeError"));
+        }
+        for k in ["label", "category", "scope"] {
+            r.insert(k.into(), p.at(k).clone());
+        }
+        items.push(Value::Object(r));
+    }
+    Ok(json!({"items": items}))
+}
+
+pub fn sync(ctx: &Ctx) -> Res {
+    let mut st = sync_state(ctx)?;
+    st.as_object_mut().unwrap().insert("bank".into(), money_sync(ctx)?);
+    Ok(st)
+}
+
+pub fn reconcile(ctx: &Ctx) -> Res {
+    Ok(ctx.view()?.d["reconcile"].clone())
+}
+
+pub fn debts_value(ctx: &Ctx) -> Res {
+    let debts = rows(ctx.hub, "SELECT * FROM debts ORDER BY id", [])?;
+    let total: i64 = debts.iter().map(|d| d.i("balance_cents")).sum();
+    Ok(json!({"available": true, "count": debts.len(), "total_cents": total, "rows": debts}))
+}
+
+pub fn logos(ctx: &Ctx) -> Res {
+    let d = ctx.cfg.data_dir.join("logos");
+    let man: Value = std::fs::read(d.join("manifest.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let mut out = Map::new();
+    if let Some(m) = man.as_object() {
+        for (k, v) in m {
+            if let Some(f) = v.at("file").as_str()
+                && logo_name(f) && d.join(f).is_file() {
+                    out.insert(k.clone(), Value::from(format!("/logos/{f}")));
+                }
+        }
+    }
+    Ok(json!({"logos": out}))
+}
+
+pub fn logo_name(f: &str) -> bool {
+    let Some((h, ext)) = f.split_once('.') else { return false };
+    h.len() == 16 && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) && matches!(ext, "png" | "jpg" | "webp")
+}
+
+const TRIAL_ITEMS: i64 = 10;
+const NOT_CONFIRMED: &str = "Cost not confirmed yet: your Plaid plan and how many bank connections it has used are not recorded, so Add a \
+bank stays off. Adding accounts at a bank you already connected is free.";
+
+pub fn opaque(prefix: &str, raw: &str) -> String {
+    let h = Sha256::digest(format!("mh:{raw}").as_bytes());
+    let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}_{}", &hex[..8])
+}
+
+fn money_accounts(ctx: &Ctx) -> Result<Vec<Row>, Fail> {
+    let cols: Vec<String> = ctx.money.prepare("SELECT * FROM accounts LIMIT 0")?.column_names().map(|s| s.to_string()).collect();
+    let mask = if cols.iter().any(|c| c == "mask") { "a.mask" } else { "NULL AS mask" };
+    Ok(rows(ctx.money, &format!("SELECT a.account_id, a.item_id, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask},
+                        b.current_cents, b.available_cents, b.limit_cents, b.currency, b.fetched_at
+                 FROM accounts a
+                 LEFT JOIN items i ON i.item_id = a.item_id
+                 LEFT JOIN balances b ON b.account_id = a.account_id
+                   AND b.fetched_at = (SELECT MAX(fetched_at) FROM balances WHERE account_id = a.account_id)
+                 ORDER BY a.type, a.subtype, a.name"), [])?)
+}
+
+fn age_text(iso: &Value, now: &Dt) -> Result<String, Fail> {
+    if !truthy(iso) {
+        return Ok("Not synced yet".into());
+    }
+    let s = iso.as_str().ok_or(Fail::Crash("AttributeError"))?;
+    let Some(d) = Dt::parse(&s.replace('Z', "+00:00")) else { return Ok("Synced".into()) };
+    let h = dt::seconds(now.minus(&d.with_utc()).unwrap_or(0)) / 3600.0;
+    Ok(if h < 1.0 {
+        "Synced just now".into()
+    } else if h < 48.0 {
+        format!("Synced {h:.0} h ago")
+    } else {
+        format!("Synced {:.0} days ago", h / 24.0)
+    })
+}
+
+fn institutions(items: &[Row], accounts: &[Row], syncing: bool, now: &Dt) -> Result<Vec<Value>, Fail> {
+    let mut out = Vec::new();
+    for it in items {
+        let failed = it.at("last_sync_ok").as_i64() == Some(0) || it.at("last_sync_ok").as_f64() == Some(0.0);
+        let err = if it.is("item_error_code") {
+            it.at("item_error_code").clone()
+        } else if failed {
+            it.at("last_error_code").clone()
+        } else {
+            Value::Null
+        };
+        let as_of = crate::py::or(it.at("bank_last_success"), it.at("last_sync_at")).clone();
+        let login = err.as_str() == Some("ITEM_LOGIN_REQUIRED");
+        let (status, text) = if syncing {
+            ("syncing", "Syncing…".to_string())
+        } else if truthy(&err) {
+            ("needs_attention", if login { "Needs your attention" } else { "Last sync failed" }.to_string())
+        } else {
+            ("ok", age_text(&as_of, now)?)
+        };
+        let accts: Vec<Value> = accounts
+            .iter()
+            .filter(|a| a.at("item_id") == it.at("item_id"))
+            .map(|a| json!({"id": opaque("a", &crate::py::fstr(a.at("account_id"))), "name": a.at("name"), "type": a.at("type"),
+                "subtype": a.at("subtype"), "mask": a.at("mask"), "balance_cents": a.at("current_cents"),
+                "available_cents": a.at("available_cents"), "limit_cents": a.at("limit_cents"), "as_of": a.at("fetched_at")}))
+            .collect();
+        let name = if it.is("institution_name") { it.at("institution_name").clone() } else { Value::from("Your bank") };
+        out.push(json!({"id": opaque("c", &crate::py::fstr(it.at("item_id"))), "name": name, "status": status,
+            "status_text": text, "as_of": as_of, "error_code": err,
+            "actions": [if login { "reconnect" } else { "add_accounts" }], "accounts": accts}));
+    }
+    Ok(out)
+}
+
+fn recorded_plan(ctx: &Ctx) -> Result<Option<Value>, Fail> {
+    let Some(rec) = setting_json(ctx, "plaid.cost")? else { return Ok(None) };
+    let plan_ok = matches!(rec.at("plaid_plan").as_str(), Some("trial") | Some("paid"));
+    if !rec.is_object() || !plan_ok || !rec.at("recorded_at").is_string() {
+        return Ok(None);
+    }
+    let used = rec.at("production_items_used");
+    if !(used.is_i64() || used.is_u64()) || !(0..=1000).contains(&used.as_i64().unwrap_or(-1)) {
+        return Ok(None);
+    }
+    Ok(Some(rec))
+}
+
+pub fn current_cost(ctx: &Ctx, items: &[Row]) -> Res {
+    let rec = recorded_plan(ctx)?;
+    let used = match &rec {
+        Some(r) => {
+            let added: i64 = ctx.hub.query_row(
+                "SELECT count(*) FROM link_requests WHERE mode='add_bank' AND state='done' AND requested_at > ?",
+                [r.s("recorded_at")],
+                |x| x.get(0),
+            )?;
+            let store = items.iter().filter(|it| it.at("env").as_str() == Some("production")).count() as i64;
+            (r.i("production_items_used") + added).max(store)
+        }
+        None => 0,
+    };
+    let add_accounts = json!({"monthly_cents": 0, "available": true, "text": "Free: adds accounts to the bank you already connected (no new connection)."});
+    let mut add_bank = match rec.as_ref().map(|r| r.s("plaid_plan")) {
+        None => json!({"confirmed": false, "available": false, "monthly_cents": null, "plan": null, "items_used": null,
+                       "items_limit": TRIAL_ITEMS, "label": "Cost not confirmed yet", "text": NOT_CONFIRMED}),
+        Some("trial") if used < TRIAL_ITEMS => json!({"confirmed": true, "available": true, "monthly_cents": 0, "plan": "trial",
+            "items_used": used, "items_limit": TRIAL_ITEMS, "label": format!("free on the Trial plan · {used} of {TRIAL_ITEMS} used"),
+            "text": format!("Free on your Plaid Trial plan; uses 1 of {TRIAL_ITEMS} bank connections ({used} used; lifetime, removing one \
+does not free a slot). After that, Plaid's paid plan bills each bank monthly at a price shown only in the Plaid dashboard.")}),
+        Some("trial") => json!({"confirmed": true, "available": false, "monthly_cents": null, "plan": "trial", "items_used": used,
+            "items_limit": TRIAL_ITEMS, "label": format!("all {TRIAL_ITEMS} Trial connections used"),
+            "text": format!("All {TRIAL_ITEMS} Trial connections are used: a new bank needs Plaid's paid plan, billed monthly per bank \
+at a price shown only in the Plaid dashboard. That is your decision, outside this app.")}),
+        Some(_) => json!({"confirmed": true, "available": true, "monthly_cents": null, "plan": "paid", "items_used": used, "items_limit": null,
+            "label": "billed monthly by Plaid",
+            "text": "Plaid bills each bank connection monthly on your paid plan, at the price shown in your Plaid dashboard. This adds one more."}),
+    };
+    let o = add_bank.as_object_mut().unwrap();
+    o.insert("after_trial_monthly_cents".into(), Value::Null);
+    o.insert("recorded_at".into(), rec.as_ref().map_or(Value::Null, |r| r.at("recorded_at").clone()));
+    Ok(json!({"add_accounts": add_accounts, "add_bank": add_bank, "sources": [
+        {"url": "https://plaid.com/docs/account/billing/", "fetched_at": "2026-10-11T04:20:55Z"},
+        {"url": "https://plaid.com/docs/link/update-mode/", "fetched_at": "2026-10-11T04:20:55Z"},
+        {"url": "https://plaid.com/pricing/", "fetched_at": "2026-10-11T04:20:56Z"}]}))
+}
+
+fn link_dir(data_dir: &Path) -> std::path::PathBuf {
+    let d = data_dir.join("link");
+    let _ = std::fs::DirBuilder::new().recursive(true).create(&d);
+    let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+    d
+}
+
+pub fn session(ctx: &Ctx) -> Res {
+    let Some(req) = rows(ctx.hub, "SELECT * FROM link_requests ORDER BY requested_at DESC, id DESC LIMIT 1", [])?.into_iter().next() else {
+        return Ok(json!({"state": "idle"}));
+    };
+    let st: Value = std::fs::read(link_dir(&ctx.cfg.data_dir).join("state.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let result = if req.is("result") {
+        serde_json::from_str(req.s("result")).map_err(|_| Fail::Crash("JSONDecodeError"))?
+    } else {
+        Value::Null
+    };
+    let mut out = json!({"id": req.at("id"), "mode": req.at("mode"), "institution": req.at("institution"), "state": req.at("state"),
+        "message": null, "error": req.at("error"), "result": result, "updated_at": req.at("updated_at")});
+    let o = out.as_object_mut().unwrap();
+    if st.at("id") == req.at("id") {
+        for k in ["state", "message", "error", "result", "expires_at", "updated_at"] {
+            if !st.at(k).is_null() {
+                o.insert(k.into(), st.at(k).clone());
+            }
+        }
+        if o.at("state").as_str() == Some("ready") && st.at("link_token").is_string() {
+            o.insert("link_token".into(), st.at("link_token").clone());
+        }
+    }
+    let now = Dt::now_utc().drop_micros();
+    match o.at("state").as_str() {
+        Some("requested") => {
+            let at = parse_dt(req.at("requested_at"))?.ok_or(Fail::Crash("ValueError"))?;
+            if dt::seconds(now.minus(&at).ok_or(Fail::Crash("TypeError"))?) > 120.0 {
+                o.insert("state".into(), Value::from("failed"));
+                o.insert("error".into(), Value::from("the connection helper did not start"));
+            }
+        }
+        Some("ready") if o.is("expires_at") => {
+            if let Some(exp) = parse_dt(o.at("expires_at"))?
+                && exp.minus(&now).ok_or(Fail::Crash("TypeError"))? < 0 {
+                    o.shift_remove("link_token");
+                    o.insert("state".into(), Value::from("expired"));
+                    o.insert("error".into(), Value::from("the Plaid window closed; start again"));
+                }
+        }
+        _ => {}
+    }
+    if o.at("state").as_str() != Some("ready") {
+        o.shift_remove("link_token");
+    }
+    let done = matches!(o.at("state").as_str(), Some("done" | "failed" | "cancelled" | "expired"));
+    if o.at("state") != req.at("state") && done {
+        let error = if o.is("error") {
+            Some(crate::py::fstr(o.at("error")).chars().take(200).collect::<String>())
+        } else {
+            None
+        };
+        let res = o.at("result").as_object().map(|r| crate::json::dumps_spaced(&Value::Object(r.clone())));
+        ctx.hub.execute(
+            "UPDATE link_requests SET state=?, error=?, result=?, updated_at=? WHERE id=?",
+            rusqlite::params![o.s("state"), error, res, now.isoformat(), crate::db::sql_value(req.at("id"))],
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn connections(ctx: &Ctx) -> Res {
+    let items = rows(ctx.money, "SELECT item_id, env, institution_id, institution_name, last_sync_at, last_sync_ok, last_error_code, \
+                                 item_error_code, bank_last_success FROM items ORDER BY institution_name, item_id", [])?;
+    let link = session(ctx)?;
+    let syncing = link.at("state").as_str() == Some("syncing") || sync_state(ctx)?.at("state").as_str() == Some("syncing");
+    let env = items.first().map_or(Value::Null, |i| i.at("env").clone());
+    let now = Dt::now_utc().drop_micros();
+    Ok(json!({"env": env, "institutions": institutions(&items, &money_accounts(ctx)?, syncing, &now)?, "link": link,
+        "cost": current_cost(ctx, &items)?, "helper": {"installed": ctx.cfg.link_helper}}))
+}
+
+#[repr(C)]
+struct Tm {
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+    gmtoff: i64,
+    zone: *const i8,
+}
+
+unsafe extern "C" {
+    fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    fn mktime(tm: *mut Tm) -> i64;
+}
+
+fn local_midnight() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    unsafe {
+        let mut tm: Tm = std::mem::zeroed();
+        localtime_r(&now, &mut tm);
+        tm.sec = 0;
+        tm.min = 0;
+        tm.hour = 0;
+        tm.isdst = -1;
+        mktime(&mut tm)
+    }
+}
+
+fn utc_stamp(unix: i64) -> String {
+    let d = Dt { ord: 719_163 + unix.div_euclid(86_400), us: unix.rem_euclid(86_400) * 1_000_000, off: Some(0) };
+    d.isoformat()
+}
+
+fn valid_public_key(s: &str) -> bool {
+    if s.is_empty() || s.chars().count() > 2048 {
+        return false;
+    }
+    let s = crate::unicode::strip(s);
+    let mut bits: u32 = 0;
+    let mut n = 0;
+    let mut out = Vec::new();
+    for c in s.chars() {
+        let v = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32 + 26,
+            '0'..='9' => c as u32 - '0' as u32 + 52,
+            '-' | '+' => 62,
+            '_' | '/' => 63,
+            '=' => break,
+            _ => continue,
+        };
+        bits = (bits << 6) | v;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+            bits &= (1 << n) - 1;
+        }
+    }
+    n < 6 && out.len() == 65 && out[0] == 4
+}
+
+fn hostname(url: &str) -> String {
+    let rest = url.split_once("://").map_or("", |(_, r)| r);
+    let net = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = net.rsplit_once('@').map_or(net, |(_, h)| h);
+    let host = if let Some(h) = host.strip_prefix('[') { h.split(']').next().unwrap_or("") } else { host.split(':').next().unwrap_or("") };
+    host.to_lowercase()
+}
+
+pub fn push(ctx: &Ctx) -> Res {
+    let pub_key = std::fs::read(ctx.cfg.data_dir.join("vapid-public.txt"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| crate::unicode::strip(&s).to_string())
+        .filter(|s| valid_public_key(s));
+    let last = setting_json(ctx, "push.last_run")?;
+    let mut devices = rows(ctx.hub, "SELECT endpoint, device, created_at, last_ok_at, last_status FROM push_subscriptions ORDER BY id", [])?;
+    for dev in devices.iter_mut() {
+        let host = hostname(dev.s("endpoint"));
+        dev.insert("service".into(), Value::from(host));
+    }
+    let prefs = notification_prefs(ctx.hub)?;
+    let mut delivered = rows(ctx.hub, "SELECT title, sent_at, CASE kind WHEN 'low_balance' THEN '#/accounts' WHEN 'high_credit' THEN '#/accounts' WHEN 'budget' THEN '#/plan' WHEN 'large_charge' THEN '#/activity' ELSE '#/home' END AS url FROM push_events WHERE state='sent' AND kind != 'test' ORDER BY sent_at DESC, rowid DESC LIMIT 30", [])?;
+    for event in &mut delivered {
+        event.insert("body".into(), json!("A money alert is ready. Open Plainbook to review it."));
+        if !prefs.get("names").is_some_and(truthy) {
+            event.insert("body".into(), json!("A money update is ready. Open Plainbook to review it."));
+            event.insert("url".into(), json!("#/home"));
+        }
+    }
+    let now = utc_stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0));
+    let queued: i64 = ctx.hub.query_row("SELECT count(*) FROM push_events WHERE state='queued' AND expires_at > ?", [&now], |r| r.get(0))?;
+    let sent: i64 = ctx.hub.query_row("SELECT count(*) FROM push_events WHERE state='sent' AND kind != 'test' AND sent_at >= ?",
+                                      [utc_stamp(local_midnight())], |r| r.get(0))?;
+    let ready = pub_key.is_some();
+    Ok(json!({"ready": ready, "public_key": pub_key,
+        "reason": if ready { Value::Null } else { Value::from("The server has no push key yet: run `moneyhub push-key --write-public` once, with MONEYHUB_VAPID_KEY set.") },
+        "prefs": prefs, "delivered": delivered, "stale_hours": ctx.cfg.stale_hours, "devices": devices, "last_run": last, "queued": queued, "sent_today": sent, "cap": 3, "quiet": "22:00–07:00",
+        "test_requested": ctx.cfg.data_dir.join("push-request").exists()}))
+}
+
+pub const NOTIFICATION_KEYS: [&str; 10] = ["bill", "unusual", "recap", "amounts", "names", "low_balance", "high_credit", "large_charge", "budget", "safe"];
+
+pub fn notification_prefs(conn: &rusqlite::Connection) -> rusqlite::Result<Map<String, Value>> {
+    let stored = crate::db::get_setting(conn, "push.prefs")?.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let mut out: Map<String, Value> = NOTIFICATION_KEYS.iter().map(|k| (k.to_string(), Value::Bool(stored.as_ref().and_then(|s| s.get(*k)).map(truthy).unwrap_or(matches!(*k, "bill" | "unusual" | "recap" | "amounts" | "names"))))).collect();
+    for (k, default) in [("accounts", json!({})), ("large_charge_cents", json!(50000)), ("safe_cents", json!(10000)), ("budget_percent", json!(80))] {
+        out.insert(k.into(), stored.as_ref().and_then(|s| s.get(k)).cloned().unwrap_or(default));
+    }
+    Ok(out)
+}

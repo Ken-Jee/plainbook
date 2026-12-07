@@ -1,0 +1,47 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The web server and command line: sign-in incl. passkeys, config, store, writes and routing."
+
+[[bin]]
+name = "moneyhub"
+path = "src/main.rs"
+
+[features]
+test-clock = []
+
+[dependencies]
+money-core.workspace = true
+hub-data.workspace = true
+rebuild.workspace = true
+views.workspace = true
+receipts.workspace = true
+hub-store = { path = "../hub-store" }
+workers = { path = "../workers" }
+platform = { path = "../platform" }
+ipnet = "2"
+rusqlite.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+indexmap.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "time", "io-util", "fs"] }
+http-body-util = "0.1"
+bytes = "1"
+libc = "0.2"
+sha2 = "0.11"
+hmac = "0.13"
+getrandom = "0.3"
+flate2 = "1"
+percent-encoding = "2"
+webauthn-rs = "0.5.5"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+regex = "1"
+
+base64 = "0.23"
