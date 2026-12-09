@@ -40,6 +40,8 @@
                 "list_bills",
                 "list_subscriptions",
                 "spending_summary",
+                "safe_to_spend",
+                "paycheck_plan",
                 "categorize_transaction",
                 "add_note",
                 "add_rule",
@@ -212,7 +214,7 @@
     "/call/list_bills": {
       "post": {
         "operationId": "list_bills",
-        "summary": "Active bills with amounts, cadence and due dates.",
+        "summary": "The bills the app counts: seen in the bank plus your list, with amounts, cadence, next dates and a monthly total.",
         "requestBody": {
           "required": false,
           "content": {
@@ -292,6 +294,72 @@
                     "default": "this_month"
                   }
                 },
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/safe_to_spend": {
+      "post": {
+        "operationId": "safe_to_spend",
+        "summary": "What is safe to spend until the next payday: available on checking minus the bills due before it, the same figure as the app's This paycheck card. Needs balances and bills read on every account.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "tool result"
+          },
+          "401": {
+            "description": "missing or invalid token"
+          },
+          "403": {
+            "description": "outside the token grant"
+          },
+          "429": {
+            "description": "rate limited"
+          }
+        }
+      }
+    },
+    "/call/paycheck_plan": {
+      "post": {
+        "operationId": "paycheck_plan",
+        "summary": "This paycheck and the coming paydays: pay, the bills each one covers and what is left, as on the app's Paychecks tab. Needs balances and bills read on every account.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
                 "required": [],
                 "additionalProperties": false
               }
@@ -683,7 +751,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "Active bills with amounts, cadence and due dates."
+      "output": "The bills the app counts: seen in the bank plus your list, with amounts, cadence, next dates and a monthly total."
     },
     {
       "name": "list_subscriptions",
@@ -716,6 +784,38 @@
         "additionalProperties": false
       },
       "output": "Spend and income totals by top-level category for a period."
+    },
+    {
+      "name": "safe_to_spend",
+      "data_type": "bills",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "What is safe to spend until the next payday: available on checking minus the bills due before it, the same figure as the app's This paycheck card. Needs balances and bills read on every account.",
+      "also": [
+        "balances"
+      ]
+    },
+    {
+      "name": "paycheck_plan",
+      "data_type": "bills",
+      "mode": "read",
+      "stub": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": "This paycheck and the coming paydays: pay, the bills each one covers and what is left, as on the app's Paychecks tab. Needs balances and bills read on every account.",
+      "also": [
+        "balances"
+      ]
     },
     {
       "name": "categorize_transaction",
@@ -956,6 +1056,18 @@
             "default": "this_month"
           }
         },
+        "required": [],
+        "additionalProperties": false
+      },
+      "safe_to_spend": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "paycheck_plan": {
+        "type": "object",
+        "properties": {},
         "required": [],
         "additionalProperties": false
       },

@@ -74,6 +74,7 @@ class ServerCase(unittest.TestCase):
         root = Path(cls.tmp.name)
         cls.money_db = root / "money.sqlite"
         fixture.build(cls.money_db, AS_OF)
+        cls.edit_bank(cls.money_db)
         os.environ["MONEYHUB_TODAY"] = AS_OF.isoformat()
         cfg = Config(bank_db=cls.money_db, data_dir=root / "hub", pin=None if cls.no_auth else cls.pin,
                      no_auth=cls.no_auth, bind="127.0.0.1", port=0, bank_source="demo")
@@ -83,6 +84,10 @@ class ServerCase(unittest.TestCase):
         cls.thread.start()
         cls.money_sha = cls.money_db.read_bytes()
         cls.cookie = None
+
+    @classmethod
+    def edit_bank(cls, path):
+        pass
 
     @classmethod
     def tearDownClass(cls):
@@ -131,6 +136,17 @@ class ReadApi(ServerCase):
         self.assertTrue(d["safe"]["payday_known"])
         self.assertLessEqual(len(d["upcoming"]), 4)
         self.assertEqual(d["month"]["day"], AS_OF.day)
+
+    def test_insights_have_short_titles_and_match_the_reference_engine(self):
+        st, ins, _ = self.req("GET", "/api/insights")
+        self.assertEqual(st, 200)
+        self.assertEqual(ins, self.srv.app.hub.handle("GET", "/api/insights", {}, None)[1], "same insights as the Python engine")
+        self.assertTrue(ins)
+        for i in ins:
+            self.assertTrue(i["title"] and i["text"] and i["basis"] and i["figures"] and i["link"].startswith("#/"), i)
+            self.assertLessEqual(len(i["title"]), 40, i["title"])
+        st, sp, _ = self.req("GET", "/api/spend")
+        self.assertIn("counts once", sp["basis"]["projection"])
 
     def test_transactions_search_filters_and_paging(self):
         st, d, _ = self.req("GET", "/api/transactions?limit=10")
@@ -446,8 +462,7 @@ class ConfigGuards(unittest.TestCase):
             Config(data_dir=Path("relative/dir"), pin="1", no_auth=False).validate()
         with self.assertRaises(SystemExit):
             Config(data_dir=Path(tempfile.gettempdir()) / "mh-cfg", no_auth=True, bind="192.0.2.10", pin=None).validate()
-        with self.assertRaises(SystemExit):
-            Config(data_dir=Path(tempfile.gettempdir()) / "mh-cfg", no_auth=False, pin=None).validate()
+        # No credential at all is allowed now: the first visitor makes one with the setup code (test_first_run).
 
 
 if __name__ == "__main__":

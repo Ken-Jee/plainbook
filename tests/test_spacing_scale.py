@@ -100,7 +100,7 @@ class SpacingScale(unittest.TestCase):
             self.assertIn(t[k]["value"], SCALE, k)
 
 
-SCRIPTS = ("app.js", "charts.js", "catsearch.js", "connect.js")
+SCRIPTS = ("app.js", "charts.js", "catsearch.js", "seal.js", "connect.js")
 SIZE_KEYWORDS = {"xx-small", "x-small", "small", "smaller"}
 
 

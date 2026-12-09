@@ -40,7 +40,8 @@ class Installation:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('MONEYHUB_')}
         self.env.update(MONEYHUB_DATA_DIR=str(root/'data'), MONEYHUB_BANK_DB=str(root/'bank.sqlite'),
                         MONEYHUB_PASSWORD=PASSWORD, MONEYHUB_NOTIFIER='none', MONEYHUB_TODAY='2030-06-15',
-                        MONEYHUB_RECEIPTS='1', MONEYHUB_RECEIPTS_MIN_FREE_MB='0', MONEYHUB_AGENT_RATE='10000')
+                        MONEYHUB_RECEIPTS='1', MONEYHUB_RECEIPTS_MIN_FREE_MB='0', MONEYHUB_AGENT_RATE='10000',
+                        MONEYHUB_HELPER_DIR=str(root/'helper'))
         if no_auth:
             self.env['MONEYHUB_NO_AUTH'] = '1'
         subprocess.run([self.binary, 'fixture', self.env['MONEYHUB_BANK_DB'], '--as-of', '2030-06-15'], env=self.env, check=True, stdout=subprocess.DEVNULL)

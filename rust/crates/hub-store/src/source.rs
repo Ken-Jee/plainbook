@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 
 fn ro_authorizer(ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
-        // The encrypted bank token is for the sync process only; read-only readers never see it.
-        AuthAction::Read { table_name: "items", column_name: "token_item" } => Authorization::Deny,
+        // Encrypted bank tokens and saved bank settings are for the sync process only; read-only readers never see them.
+        AuthAction::Read { table_name: "items", column_name: "token_item" }
+        | AuthAction::Read { table_name: "source_settings", column_name: "secret" }
+        | AuthAction::Read { table_name: "key_copies", column_name: "blob" } => Authorization::Deny,
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. } => Authorization::Allow,
         _ => Authorization::Deny,
     }
@@ -69,6 +71,15 @@ mod tests {
         assert!(ro.query_row("SELECT token_item FROM items", [], |r| r.get::<_, String>(0)).is_err());
         assert!(ro.prepare("SELECT * FROM items").is_err());
         assert!(ro.execute("UPDATE items SET env='x'", []).is_err());
+        drop(ro);
+        let rw = rusqlite::Connection::open(&path).unwrap();
+        rw.execute("INSERT INTO source_settings VALUES('simplefin','simplefin','fernet:1:secret','2026-12-07T00:00:00+00:00')", []).unwrap();
+        drop(rw);
+        let ro = super::connect_ro(&path).unwrap();
+        let kind: String = ro.query_row("SELECT kind FROM source_settings", [], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "simplefin");
+        assert!(ro.query_row("SELECT secret FROM source_settings", [], |r| r.get::<_, String>(0)).is_err());
+        assert!(ro.prepare("SELECT * FROM source_settings").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

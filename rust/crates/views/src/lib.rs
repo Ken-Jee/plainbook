@@ -176,6 +176,7 @@ fn segment<'p>(path: &'p str, prefix: &str) -> Option<&'p str> {
 }
 
 pub use trials::fmt_day;
+pub use recurring::{pay_suggestions, pick_paychecks};
 
 pub fn unusual(v: &View, since: &str) -> Vec<Value> {
     home::unusual_charges(v, since)
@@ -222,6 +223,7 @@ pub enum Route<'a> {
     Entries,
     Recurring,
     Planner,
+    PayPicks,
     Checks,
     Feedback,
     Sync,
@@ -259,6 +261,7 @@ pub fn select(path: &str) -> Option<Route<'_>> {
         "/api/entries" => return Some(Route::Entries),
         "/api/recurring" => return Some(Route::Recurring),
         "/api/planner" => return Some(Route::Planner),
+        "/api/pay-picks" => return Some(Route::PayPicks),
         "/api/checks" => return Some(Route::Checks),
         "/api/feedback" => return Some(Route::Feedback),
         "/api/sync" => return Some(Route::Sync),
@@ -309,6 +312,7 @@ fn route(ctx: &Ctx, path: &str, q: &Q) -> Res {
         Some(Route::Entries) => recurring::entries(ctx),
         Some(Route::Recurring) => recurring::recurring(ctx),
         Some(Route::Planner) => recurring::planner(ctx),
+        Some(Route::PayPicks) => recurring::pay_picks(ctx, q),
         Some(Route::Checks) => checks::checks(ctx),
         Some(Route::Feedback) => status::feedback(ctx, q),
         Some(Route::Sync) => status::sync(ctx),

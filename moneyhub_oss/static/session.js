@@ -1,6 +1,6 @@
 (() => {
 "use strict";
-const publicPosts = new Set(["/api/login", "/api/passkeys/login/start", "/api/passkeys/login/finish"]);
+const publicPosts = new Set(["/api/login", "/api/setup", "/api/passkeys/login/start", "/api/passkeys/login/finish"]);
 const invalidSession = () => {
   const error = new Error("That action wasn't completed. Reload this page and try again.");
   error.name = "SessionRequestError";

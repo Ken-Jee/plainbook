@@ -54,6 +54,26 @@ def bill_series(recurring: list[dict], listed: list[dict], as_of: date) -> list[
     return out
 
 
+DEPOSIT_WORDS = {"deposit", "deposits", "dep", "dir", "direct", "ach", "ppd"}
+
+
+def pay_label(label: str | None, t: dict | None) -> str | None:
+    """A payer's name read like a merchant: the bank's "Deposit - BRAMBLE BRAMBLE DEPOSIT" reads "Bramble".
+
+    Only the name made from the bank's text is tidied; one the user typed (a rename or an edit) stays as typed."""
+    if not label or not t or label != engine.clean_merchant(t.get("name"), t.get("merchant_name")):
+        return label
+    words: list[str] = []
+    for w in label.split(" "):
+        if w.lower() not in DEPOSIT_WORDS and not (words and words[-1].lower() == w.lower()):
+            words.append(w)
+    while words and words[0].lower() in engine._SMALL:
+        words.pop(0)
+    while words and words[-1].lower() in engine._SMALL:
+        words.pop()
+    return " ".join(words) or label
+
+
 def _deposits(txns: list[dict], key: str) -> list[dict]:
     rows = [t for t in txns if t["merchant_key"] == key and t["amount_cents"] > 0 and not t.get("pending") and not t.get("split_of")]
     return sorted(rows, key=lambda t: t["date"])
@@ -123,7 +143,7 @@ def pay_series(recurring: list[dict], txns: list[dict], rows: list[dict], hint: 
         amts = [t["amount_cents"] for t in deps[-8:]] or [r["typical_cents"]]
         typical = int(statistics.median(amts))
         approx = len(amts) < 2 or abs(amts[-1] - amts[-2]) > 100
-        found.append({"key": r["series_key"], "label": r["merchant"], "kind": "pay", "cadence": _cadence_text(cad, days), "next": nxt.isoformat(),
+        found.append({"key": r["series_key"], "label": pay_label(r["merchant"], deps[-1] if deps else None), "kind": "pay", "cadence": _cadence_text(cad, days), "next": nxt.isoformat(),
                       "last": last.isoformat(), "amount_cents": typical, "approx": approx, "source": "detected", "active": on,
                       "default": r is main, "deposits": len(deps), "pay_id": word["id"] if word else None,
                       "basis": f"{len(deps)} deposits, {cad}, last {last.isoformat()}" + ("; amounts vary, shown ≈" if approx else "")})

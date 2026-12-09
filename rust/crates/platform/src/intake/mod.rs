@@ -5,3 +5,4 @@ pub mod ocr;
 pub mod orders;
 pub mod pipeline;
 pub mod watch;
+pub mod uploads;

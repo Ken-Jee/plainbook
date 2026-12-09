@@ -32,6 +32,16 @@ def mask_account(value: str | None) -> str | None:
     return ("****" + value[-4:]) if len(value) > 4 else "****"
 
 
+def alias_account(value: str | None, known) -> str | None:
+    """The masked id an agent sees: the last four characters, plus -2, -3... when other accounts share them,
+    numbered in account id order. It never reveals more than the last four characters."""
+    masked = mask_account(value)
+    peers = sorted(a for a in known if mask_account(a) == masked)
+    if value not in peers or len(peers) < 2 or peers.index(value) == 0:
+        return masked
+    return f"{masked}-{peers.index(value) + 1}"
+
+
 def _day(value, field: str) -> str | None:
     if value is None:
         return None
@@ -63,6 +73,29 @@ def _merge_window(date_from: str | None, date_to: str | None, lo: str | None, hi
     return start, end, True
 
 
+def bill_sort_key(item: dict, date_key: str = "next_date") -> tuple:
+    """Date, then list bills by number, then bank bills by key."""
+    i = item["id"]
+    return (item.get(date_key) or "9999-12-31", i if isinstance(i, int) else 0, i if isinstance(i, str) else "")
+
+
+def _label(value) -> dict:
+    return {"label": value} if value else {}
+
+
+def _due(b: dict) -> dict:
+    """One bill inside safe to spend; its name came from a bank or the user, so it stays untrusted."""
+    return {"date": b["date"], "amount_cents": b.get("amount_cents"), "bill_cents": b.get("bill_cents"),
+            "covered_cents": b.get("covered_cents") or 0, "late": bool(b.get("late")), "estimate": bool(b.get("estimate")),
+            "untrusted": _label(b.get("merchant"))}
+
+
+def _planned(r: dict) -> dict:
+    return {"date": r["date"], "amount_cents": r.get("amount_cents"), "kind": r.get("kind"), "category": r.get("category"),
+            "late": bool(r.get("late")), "estimate": bool(r.get("estimate") or r.get("uncertain")),
+            "untrusted": _label(r.get("label"))}
+
+
 class Query:
     def __init__(self, hub, grant):
         self.hub = hub
@@ -85,6 +118,11 @@ class Query:
 
     def _known_accounts(self) -> set[str]:
         return {r[0] for r in self.hub.money.conn.execute("SELECT account_id FROM accounts")}
+
+    def masked_id(self, account: str | None) -> str | None:
+        if not hasattr(self, "_ids"):
+            self._ids = self._known_accounts()
+        return alias_account(account, self._ids)
 
     def _receipt_cats(self) -> dict[str, str]:
         side = self.hub._receipt_side()
@@ -163,7 +201,7 @@ class Query:
             except AgentDenied:
                 continue
             out.append({
-                "account_id": item["account_id"] if redaction == "full" else mask_account(item["account_id"]),
+                "account_id": item["account_id"] if redaction == "full" else self.masked_id(item["account_id"]),
                 "mask": item["mask"] if redaction == "full" else mask_account(item["mask"]),
                 "type": item["type"], "subtype": item["subtype"],
                 "current_cents": item["current_cents"], "available_cents": item["available_cents"],
@@ -317,7 +355,7 @@ class Query:
         redaction = self._redaction(scopes, row.get("account_id"), row.get("date"))
         account = row.get("account_id")
         return {
-            "id": row["transaction_id"], "account_id": account if redaction == "full" else mask_account(account),
+            "id": row["transaction_id"], "account_id": account if redaction == "full" else self.masked_id(account),
             "date": row["date"], "amount_cents": row["amount_cents"], "currency": row.get("currency"),
             "category": row.get("category"), "category_path": self.tax.path(row.get("category")) if row.get("category") in self.tax.nodes else row.get("category"),
             "role": row.get("role"), "pending": bool(row.get("pending")), "confirmed": bool(row.get("confirmed")),
@@ -382,41 +420,60 @@ class Query:
         return self._scopes("bills")
 
     def list_bills(self) -> dict:
+        """The bills the app counts: bills and debt payments seen in the bank, plus bills on your list the bank
+        doesn't show. A bill on your list that the bank shows appears once, as the bank's."""
+        from .. import bills as billsmod
         scopes = self._bill_scopes()
         if not scopes:
             raise AgentDenied("no bills read grant")
-        clauses, params = [], []
-        for s in scopes:
-            if s.accounts:
-                continue
-            parts, p = [], []
-            if s.date_from:
-                parts.append("coalesce(next_date, substr(created_at,1,10))>=?")
-                p.append(s.date_from)
-            if s.date_to:
-                parts.append("coalesce(next_date, substr(created_at,1,10))<=?")
-                p.append(s.date_to)
-            clauses.append("(" + (" AND ".join(parts) if parts else "1=1") + ")")
-            params.extend(p)
-        if not clauses:
-            return {"bills": [], "count": 0}
-        where = " AND (" + " OR ".join(clauses) + ")"
-        rows = [dict(r) for r in self.hub.hub.execute(
-            "SELECT * FROM bills WHERE active=1" + where + " ORDER BY due_day, id", tuple(params))]
-        items = []
-        for r in rows:
+        now = today()
+        floor = (now - timedelta(days=800)).isoformat()
+        start = max(s.date_from or floor for s in scopes)
+        end = min(s.date_to or now.isoformat() for s in scopes)
+        txns = []
+        for r in self._rows(None, start, end, None, None, "bills"):
             try:
-                redaction = self._redaction(scopes, None, r.get("next_date") or (r.get("created_at") or "")[:10] or None)
+                self._redaction(scopes, r.get("account_id"), r.get("date"))
             except AgentDenied:
                 continue
+            txns.append(r)
+        marks = {r["series_key"]: r for r in hubdb.rows(self.hub.hub, "SELECT * FROM recurring_marks")}
+        bill_rows = hubdb.rows(self.hub.hub, "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id")
+        recurring, recon = billsmod.project(txns, marks, bill_rows, now)
+        items, bank, added = [], [], []
+        for r in recurring:
+            if not billsmod.bank_bill(r):
+                continue
+            try:
+                redaction = self._redaction(scopes, r.get("account_id"), r.get("last_seen"))
+            except AgentDenied:
+                continue
+            bank.append(r)
             items.append({
-                "id": r["id"], "due_day": r["due_day"], "amount_cents": r["amount_cents"], "variable": bool(r["variable"]),
-                "category": r.get("category"), "paid_from": r.get("paid_from"), "kind": r.get("kind"),
-                "cadence": r.get("cadence"), "next_date": r.get("next_date"), "ends_on": r.get("ends_on"),
-                "active": bool(r["active"]), "redaction": redaction,
-                "untrusted": {k: r.get(k) for k in ("label", "note", "source") if r.get(k)},
+                "id": r["series_key"], "origin": "bank", "kind": r["kind"], "cadence": r["cadence"],
+                "amount_cents": r["typical_cents"], "variable": bool(r.get("variable")), "due_day": r.get("due_day"),
+                "next_date": r.get("next_expected"), "category": r.get("category"), "paid_from": None, "ends_on": None,
+                "active": True, "redaction": redaction,
+                "untrusted": {"label": r["merchant"]} if r.get("merchant") else {},
             })
-        return {"bills": items, "count": len(items)}
+        for b in recon["bills"]:
+            if not billsmod.added_bill(b, now.isoformat()):
+                continue
+            try:
+                redaction = self._redaction(scopes, None, b.get("next_date") or (b.get("created_at") or "")[:10] or None)
+            except AgentDenied:
+                continue
+            added.append(b)
+            next_date = b.get("next_date") or (engine.next_due(int(b["due_day"]), now).isoformat() if b.get("due_day") else None)
+            items.append({
+                "id": b["id"], "origin": "list", "kind": b.get("kind") or "bill", "cadence": b.get("cadence") or "monthly",
+                "amount_cents": b.get("amount_cents"), "variable": bool(b.get("variable")), "due_day": b.get("due_day"),
+                "next_date": next_date, "category": b.get("category"), "paid_from": b.get("paid_from"),
+                "ends_on": b.get("ends_on"), "active": True, "redaction": redaction,
+                "untrusted": {k: b.get(k) for k in ("label", "note", "source") if b.get(k)},
+            })
+        items.sort(key=bill_sort_key)
+        return {"bills": items, "count": len(items), "monthly_cents": billsmod.bills_total(bank, added)["monthly_cents"]}
 
     def list_subscriptions(self) -> dict:
         scopes = self._bill_scopes()
@@ -456,6 +513,52 @@ class Query:
         return {"subscriptions": items, "count": len(items),
                 "monthly_cents": sum((i["yearly_cents"] or 0) for i in items) // 12,
                 "yearly_cents": sum((i["yearly_cents"] or 0) for i in items)}
+
+    def _whole_household(self) -> None:
+        """Safe to spend and the paycheck plan add up every checking account and every bill, so they need balances
+        and bills read with no account or date limits: a narrower key would learn totals from outside its grant."""
+        for kind in ("balances", "bills"):
+            found = self._scopes(kind)
+            if not found:
+                raise AgentDenied(f"no {kind} read grant")
+            if not any(not s.accounts and not s.date_from and not s.date_to for s in found):
+                raise AgentDenied("safe to spend counts every account and bill, and this token sees only some")
+
+    def safe_to_spend(self) -> dict:
+        """Home's This paycheck card: available on checking minus the bills due before the next payday."""
+        self._whole_household()
+        s = self.hub.data()["safe"]
+        complete = s.get("complete", True) is not False
+        return {
+            "safe_cents": s.get("safe_cents") if complete else None, "complete": complete,
+            "available_cents": s["available_cents"], "bills_cents": s["bills_cents"], "bills_count": s["bills_count"],
+            "unknown_bills_count": s.get("unknown_bills_count", 0), "estimates": s.get("estimates", 0),
+            "until": s["until"], "payday_known": bool(s["payday_known"]), "payday_source": s.get("payday_source"),
+            "bills": [_due(b) for b in s["bills"]], "basis": s["basis"],
+        }
+
+    def paycheck_plan(self) -> dict:
+        """The Paychecks tab: this paycheck, then each coming payday's pay, bills and what is left."""
+        self._whole_household()
+        p = self.hub.data()["planner"]
+        cur = p["current"]
+        complete = cur.get("complete", True) is not False
+        return {
+            "as_of": p["as_of"], "needs_pay": bool(p["needs_pay"]), "carry": bool(p["carry"]),
+            "this_paycheck": {
+                "from": cur.get("from"), "until": cur["until"], "now_cents": cur["now_cents"],
+                "bills_cents": cur["bills_cents"], "safe_cents": cur["safe_cents"] if complete else None,
+                "state": cur["state"], "complete": complete, "estimate": bool(cur["estimate"]),
+                "bills": [_planned(r) for r in cur["bills"]],
+            },
+            "paychecks": [{
+                **{k: c.get(k) for k in ("payday", "next_payday", "pay_cents", "carry_in_cents", "start_cents",
+                                         "bills_cents", "left_cents", "short_cents", "state")},
+                "pay_known": bool(c["pay_known"]), "complete": c.get("complete", True) is not False,
+                "estimate": bool(c["estimate"]), "bills": [_planned(r) for r in c["bills"]],
+            } for c in p["columns"]],
+            "short": p["short"], "basis": p["basis"],
+        }
 
     def _period(self, period: str | None) -> tuple[str, str, str]:
         now = today()

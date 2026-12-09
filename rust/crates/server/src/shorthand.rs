@@ -269,7 +269,10 @@ pub fn run(argv: &[String]) -> i32 {
                         items.push(bill);
                     }
                 }
-                items.sort_by(|a, b| (a.s("due_on"), a.i("id")).cmp(&(b.s("due_on"), b.i("id"))));
+                items.sort_by(|a, b| {
+                    platform::query::bill_sort_key(a, "due_on")
+                        .cmp(&platform::query::bill_sort_key(b, "due_on"))
+                });
                 Ok(
                     json!({"count":items.len(),"bills":items,"days":days,"from":today.iso(),"to":end.iso()}),
                 )

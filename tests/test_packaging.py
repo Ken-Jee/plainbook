@@ -71,11 +71,11 @@ class Compose(unittest.TestCase):
     def test_the_workers_run_the_expected_commands(self):
         self.assertEqual(COMPOSE["services"]["sync"]["command"], ["moneyhub", "sync", "--watch"])
         self.assertEqual(COMPOSE["services"]["jobs"]["command"],
-                         ["moneyhub", "schedule", "--jobs", "push,receipts,backup,audit"])
+                         ["moneyhub", "schedule", "--jobs", "push,receipts,backup,audit,uploads"])
 
     def test_only_the_sync_service_syncs(self):
         jobs = COMPOSE["services"]["jobs"]["command"]
-        self.assertEqual(jobs[-2:], ["--jobs", "push,receipts,backup,audit"])
+        self.assertEqual(jobs[-2:], ["--jobs", "push,receipts,backup,audit,uploads"])
         self.assertNotIn("sync", jobs[-1].split(","))
         self.assertIn("sync", COMPOSE["services"]["sync"]["command"])
 
@@ -109,6 +109,22 @@ class Compose(unittest.TestCase):
         self.assertEqual(sync["environment"]["MONEYHUB_BANK_KEY_FILE"], "/run/secrets/moneyhub_bank_key")
         self.assertEqual(secret_mode(sync["secrets"][0]), 0o400)
         self.assertEqual(extra["secrets"]["moneyhub_bank_key"]["file"], "./secrets/moneyhub_bank_key")
+
+    def test_only_the_sync_worker_mounts_the_bank_key_volume(self):
+        self.assertEqual(COMPOSE["services"]["sync"]["environment"]["MONEYHUB_BANK_KEY_FILE"], "/bank-key/bank.key")
+        self.assertIn("bank-key:/bank-key", COMPOSE["services"]["sync"]["volumes"])
+        for name, svc in COMPOSE["services"].items():
+            if name != "sync":
+                self.assertFalse(any("bank-key" in v for v in svc.get("volumes", [])), name)
+        self.assertEqual(COMPOSE["services"]["sync"]["environment"]["MONEYHUB_SYNC_STATE_DIR"], "/bank-key")
+        self.assertIn("chown moneyhub /data /bank-key /helper && chmod 700 /bank-key /helper", (ROOT / "Dockerfile").read_text())
+
+    def test_only_the_sync_worker_can_write_the_helper_volume(self):
+        mounts = {name: [v for v in svc.get("volumes", []) if v.split(":")[0] == "helper"]
+                  for name, svc in COMPOSE["services"].items()}
+        self.assertEqual({n: m for n, m in mounts.items() if m}, {"sync": ["helper:/helper"], "app": ["helper:/helper:ro"]})
+        for name in ("sync", "app"):
+            self.assertEqual(COMPOSE["services"][name]["environment"]["MONEYHUB_HELPER_DIR"], "/helper")
 
     def test_plugins_are_never_loaded_in_the_sync_worker(self):
         plugins = yaml.safe_load((ROOT / "compose.plugins.yaml").read_text())
@@ -188,7 +204,7 @@ class EnvExample(unittest.TestCase):
             values["MONEYHUB_DATA_DIR"] = d
             with mock.patch.dict(os.environ, values, clear=True):
                 cfg = Config()
-        self.assertEqual((cfg.port, cfg.receipts_min_free_mb), (8151, 5120))
+        self.assertEqual((cfg.port, cfg.receipts_min_free_mb, cfg.receipts), (8151, 5120, True))
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ class Plaid:
 
     def link_session(self, client_user_id: str, access_token: str | None = None,
                      account_selection: bool = False, redirect_uri: str | None = None,
-                     client_name: str = "moneyhub-oss") -> dict:
+                     client_name: str = "Plainbook") -> dict:
         body = {"client_name": client_name, "language": "en", "country_codes": ["US"],
                 "user": {"client_user_id": client_user_id}}
         if redirect_uri:

@@ -19,7 +19,7 @@ class PlaidSourceCase(unittest.TestCase):
         self.fake = fakeplaid.FakePlaid().start()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.env = mock.patch.dict(os.environ, {net.TEST_URL_ENV: self.fake.url, "HOME": self.tmp.name})
+        self.env = mock.patch.dict(os.environ, {net.LOOPBACK_TEST_FLAG: "1", net.TEST_URL_ENV: self.fake.url, "HOME": self.tmp.name})
         self.env.start()
         self.cipher = crypto.TokenCipher(KEY)
         self.client = plaid.Plaid("sandbox", fakeplaid.CLIENT_ID, fakeplaid.SECRET)

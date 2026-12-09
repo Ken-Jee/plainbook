@@ -90,7 +90,7 @@ class LinkWorker:
 
     def _run(self, req: dict, poll: float) -> str:
         rid, mode = req["id"], req["mode"]
-        client, cipher = self._source.client(), self._source.cipher()
+        client, cipher = self._source.client(self.cfg), self._source.cipher()
         store = self._source.open_store(self.cfg)
         try:
             self._state(rid, "preparing", message="Preparing Plaid")
@@ -131,6 +131,8 @@ class LinkWorker:
 
     def _redirect(self) -> str | None:
         from . import plaidconfig
+        if getattr(self._source, "redirect_uri", None):
+            return self._source.redirect_uri
         try:
             return plaidconfig.from_env().redirect_uri or None
         except plaidconfig.ConfigError:

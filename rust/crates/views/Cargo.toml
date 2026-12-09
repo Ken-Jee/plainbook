@@ -16,3 +16,4 @@ serde_json.workspace = true
 serde.workspace = true
 indexmap.workspace = true
 sha2 = "0.11"
+libc = "0.2"

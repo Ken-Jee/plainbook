@@ -6,8 +6,23 @@ pub struct Client {
     pub env: String,
     client: String,
     secret: String,
+    pub redirect: Option<String>,
 }
 impl Client {
+    /// The sync process's own Plaid settings, else the ones saved in the app.
+    pub fn configured(path: &Path) -> Result<Self> {
+        if crate::setup::env_kind("plaid") || !crate::setup::stored_kinds(path).iter().any(|k| k == "plaid") {
+            return Self::from_env();
+        }
+        let saved = crate::setup::load(&Store::open(path)?, &TokenCipher::from_env()?, "plaid")?;
+        let Some(saved) = saved else { return Self::from_env() };
+        Ok(Self {
+            env: saved.s("env").to_string(),
+            client: saved.s("client_id").to_string(),
+            secret: saved.s("secret").to_string(),
+            redirect: saved.at("redirect_uri").as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        })
+    }
     pub fn from_env() -> Result<Self> {
         let env = std::env::var("PLAID_ENV")
             .ok()
@@ -24,7 +39,8 @@ impl Client {
                     .into(),
             );
         }
-        if let Ok(redirect) = std::env::var("PLAID_REDIRECT_URI") {
+        let redirect = std::env::var("PLAID_REDIRECT_URI").ok().filter(|s| !s.is_empty());
+        if let Some(redirect) = &redirect {
             if !redirect.is_empty()
                 && !regex::Regex::new(r"\Ahttps://[a-z0-9.-]+(:[0-9]{2,5})?/[A-Za-z0-9/_.-]*\z")
                     .unwrap()
@@ -39,6 +55,7 @@ impl Client {
             env,
             client,
             secret,
+            redirect,
         })
     }
     pub fn post(&self, path: &str, body: &Value) -> net::Result<Value> {
@@ -51,7 +68,7 @@ impl Client {
         selection: bool,
         redirect: Option<&str>,
     ) -> net::Result<Value> {
-        let mut body = json!({"client_name":"moneyhub-oss","language":"en","country_codes":["US"],"user":{"client_user_id":user}});
+        let mut body = json!({"client_name":"Plainbook","language":"en","country_codes":["US"],"user":{"client_user_id":user}});
         if let Some(redirect) = redirect.filter(|s| !s.is_empty()) {
             body["redirect_uri"] = json!(redirect);
         }
@@ -227,7 +244,7 @@ fn save_failure(
     writeln!(file, "{raw}").map_err(|e| e.to_string())
 }
 pub fn sync(path: &Path) -> Result<Value> {
-    let client = Client::from_env()?;
+    let client = Client::configured(path)?;
     let cipher = TokenCipher::from_env()?;
     let store = Store::open(path)?;
     let items = views::db::rows(

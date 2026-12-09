@@ -150,7 +150,7 @@ class _Spending:
             ctx.close(); b.close()
         self.assertEqual(errors, [])
 
-    def test_ring_takes_the_teal_ramp_by_rank_and_month_tiles_fit_a_phone(self):
+    def test_each_ring_segment_takes_its_rows_icon_colour_and_month_tiles_fit_a_phone(self):
         cents = {x["id"]: x["cents"] for x in self.api("GET", "/api/periods", query={"kind": "month"})["buckets"]}
         with sync_playwright() as p:
             b, ctx, page, errors = self.page(p, self.engine)
@@ -158,13 +158,15 @@ class _Spending:
             self.go(page, "#/spending?period=month")
             ids = page.evaluate("() => [...document.querySelectorAll('.sp-row.cat')].map((r) => r.dataset.teachId)")
             ranked = sorted((i for i in ids if cents[i] > 0), key=lambda i: -cents[i])
-            want = [f"var(--chart-{n + 1})" for n in range(min(6, len(ranked)))] + (["var(--other)"] if len(ranked) > 6 else [])
             self.assertGreaterEqual(len(ranked), 3)
-            self.assertEqual(page.eval_on_selector_all(".sp-ring svg circle", "els => els.map((e) => e.getAttribute('stroke')).filter(Boolean)"), want)
-            sw = dict(page.evaluate("() => [...document.querySelectorAll('.sp-row.cat')].map((r) => [r.dataset.teachId, r.querySelector('.sw').style.background])"))
-            self.assertEqual([sw[i] for i in ranked[:6]], want[:6], "each row swatch matches its ring segment")
-            self.assertTrue(all(sw[i] == "var(--other)" for i in ranked[6:]))
-            self.assertEqual(page.evaluate("() => getComputedStyle(document.querySelector('.sp-ring svg circle')).stroke"), "rgb(11, 79, 74)", "the largest segment is the darkest teal")
+            rows = dict(page.evaluate("() => [...document.querySelectorAll('.sp-row.cat')].map((r) => [r.dataset.teachId, "
+                                      "[r.querySelector('.tile').style.getPropertyValue('--c').trim(), r.querySelector('.sw').style.background]])"))
+            want = [rows[i][0] for i in ranked[:6]] + (["var(--other)"] if len(ranked) > 6 else [])
+            self.assertEqual(page.eval_on_selector_all(".sp-ring svg circle", "els => els.map((e) => e.getAttribute('stroke')).filter(Boolean)"), want,
+                             "largest first, each segment in its row's icon colour")
+            self.assertEqual(len(set(want[:6])), len(want[:6]), "the top segments are told apart by colour")
+            self.assertEqual([rows[i][1] for i in ranked[:6]], want[:6], "each row swatch matches its ring segment")
+            self.assertTrue(all(rows[i][1] == "var(--other)" for i in ranked[6:]))
             labels = page.eval_on_selector_all(".sp-summary .sp-row .t, .sp-legend span, .sp-plan .t", "els => els.map((e) => e.textContent.trim())")
             self.assertIn("Total spend", labels)
             self.assertEqual([t for t in labels if any(w[:1].isupper() for w in t.split()[1:])], [], "labels are in sentence case")
@@ -214,11 +216,11 @@ class _Spending:
             page.locator(".sp-break .list .sp-row").first.click(); page.wait_for_selector(".sheet")
             page.keyboard.press("Escape")
             self.go(page, "#/spending?period=month")
-            page.click(".sp-tabs [data-tab=folders]"); page.wait_for_timeout(400)
-            names = page.locator(".sp-break a.sp-row .t").all_inner_texts()
+            page.click("#view .band [role=tab]:has-text('Folders')"); page.wait_for_selector("[data-k=folder]")
+            names = page.locator("a[data-k=folder] .t").all_inner_texts()
             self.assertTrue(names)
-            self.assertEqual(page.locator(".sp-break [data-act=f-new]").count(), 1)
-            page.click(".sp-tabs [data-tab=cats]"); page.wait_for_timeout(300)
+            self.assertEqual(page.locator(".card [data-act=f-new]").count(), 1)
+            self.go(page, "#/spending?period=month")
             self.assertEqual(page.locator(".sp-plan").count(), 0)
             self.api("POST", "/api/plan/suggest", {})
             try:

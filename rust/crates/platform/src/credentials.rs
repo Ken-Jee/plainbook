@@ -5,13 +5,13 @@ use rusqlite::{Connection, params};
 use std::time::{SystemTime,UNIX_EPOCH};
 use views::dt::Dt;
 
-fn mac(key:&[u8],data:&[u8])->Result<Vec<u8>>{let key=PKey::hmac(key).map_err(|e|e.to_string())?;let mut s=Signer::new(MessageDigest::sha256(),&key).map_err(|e|e.to_string())?;s.update(data).map_err(|e|e.to_string())?;s.sign_to_vec().map_err(|e|e.to_string())}
-fn same(a:&[u8],b:&[u8])->bool{if a.len()!=b.len(){return false;}a.iter().zip(b).fold(0u8,|n,(a,b)|n|(a^b))==0}
+pub(crate) fn mac(key:&[u8],data:&[u8])->Result<Vec<u8>>{let key=PKey::hmac(key).map_err(|e|e.to_string())?;let mut s=Signer::new(MessageDigest::sha256(),&key).map_err(|e|e.to_string())?;s.update(data).map_err(|e|e.to_string())?;s.sign_to_vec().map_err(|e|e.to_string())}
+pub(crate) fn same(a:&[u8],b:&[u8])->bool{if a.len()!=b.len(){return false;}a.iter().zip(b).fold(0u8,|n,(a,b)|n|(a^b))==0}
 
 pub struct TokenCipher([u8;32]);
 impl TokenCipher{
     pub fn new(raw:&str)->Result<Self>{let bytes=URL_SAFE.decode(raw).map_err(|_|"the bank key must be a 32-byte url-safe base64 Fernet key")?;Ok(Self(bytes.try_into().map_err(|_|"the bank key must be a 32-byte url-safe base64 Fernet key")?))}
-    pub fn from_env()->Result<Self>{crate::bank_key::check_key_file_env()?;let key=crate::secret("MONEYHUB_BANK_KEY")?.ok_or("MONEYHUB_BANK_KEY (or MONEYHUB_BANK_KEY_FILE) is not set: the bank credential key belongs to the sync process only")?;Self::new(&key)}
+    pub fn from_env()->Result<Self>{let key=crate::bank_key::load()?.ok_or("no bank key: set MONEYHUB_BANK_KEY or MONEYHUB_BANK_KEY_FILE, or start `moneyhub sync --watch` once to make one; it belongs to the sync process only")?;Self::new(&key)}
     pub fn encrypt(&self,plain:&str)->Result<String>{
         if plain.is_empty(){return Err("nothing to encrypt".into());}
         let mut iv=[0;16];getrandom::fill(&mut iv).map_err(|_|"random source unavailable")?;

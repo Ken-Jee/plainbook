@@ -14,6 +14,8 @@ pub enum Operation {
     ListBills,
     ListSubscriptions,
     SpendingSummary,
+    SafeToSpend,
+    PaycheckPlan,
     CategorizeTransaction,
     AddNote,
     AddRule,
@@ -30,6 +32,8 @@ pub fn operation(tool: &Value) -> Option<Operation> {
         "list_bills" => (Operation::ListBills, "bills", "read"),
         "list_subscriptions" => (Operation::ListSubscriptions, "bills", "read"),
         "spending_summary" => (Operation::SpendingSummary, "transactions", "read"),
+        "safe_to_spend" => (Operation::SafeToSpend, "bills", "read"),
+        "paycheck_plan" => (Operation::PaycheckPlan, "bills", "read"),
         "categorize_transaction" => (Operation::CategorizeTransaction, "transactions", "write"),
         "add_note" => (Operation::AddNote, "transactions", "write"),
         "add_rule" => (Operation::AddRule, "transactions", "write"),
@@ -50,9 +54,10 @@ pub fn allowed(grant: &Value, tool: &Value) -> bool {
     operation(tool).is_some()
         && !tool.at("stub").as_bool().unwrap_or(false)
         && agents::scopes(grant).is_ok_and(|scopes| {
-            scopes
-                .iter()
-                .any(|s| s.data_type == tool.s("data_type") && s.mode == tool.s("mode"))
+            let has = |kind: &str, mode: &str| scopes.iter().any(|s| s.data_type == kind && s.mode == mode);
+            // `also`: more data types the grant must read too (safe to spend needs balances besides bills).
+            has(tool.s("data_type"), tool.s("mode"))
+                && tool.at("also").as_array().into_iter().flatten().all(|k| has(k.as_str().unwrap_or(""), "read"))
         })
 }
 pub fn listed(grant: &Value) -> Vec<Value> {
@@ -62,6 +67,7 @@ pub fn listed(grant: &Value) -> Vec<Value> {
         .map(|t| {
             let mut t = t.as_object().unwrap().clone();
             t.remove("stub");
+            t.remove("also");
             Value::Object(t)
         })
         .collect()

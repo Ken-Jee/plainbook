@@ -41,6 +41,10 @@ pub fn sync(path: &Path) -> Result<Value> {
     }
     let store = Store::open(path)?;
     let cipher = TokenCipher::from_env()?;
+    let direct = match direct {
+        None if setup.is_none() => crate::setup::load(&store, &cipher, "simplefin")?.map(|s| s.s("access_url").to_string()),
+        direct => direct,
+    };
     let row: Option<(String, String)> = store
         .db
         .query_row(

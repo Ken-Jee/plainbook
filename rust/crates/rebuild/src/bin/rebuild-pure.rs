@@ -48,6 +48,7 @@ fn call(fun: &str, a: &[Value]) -> Result<Value, Error> {
         "hub.typed" => hub_typed(text(arg(0))?, day(arg(1))?)?,
         "engine.clean_merchant" => json!(engine::clean_merchant(arg(0).as_str(), arg(1).as_str())),
         "engine.merchant_key" => json!(engine::merchant_key(arg(0).as_str(), arg(1).as_str())),
+        "engine.builtin_category" => json!(engine::builtin_category(arg(0).as_str(), arg(1).as_str(), arg(2).as_bool().unwrap_or(false), engine::default_tax())),
         "engine.next_due" => json!(engine::next_due(arg(0).as_i64().ok_or(Error::Py("TypeError"))?, day(arg(1))?)?.iso()),
         "engine.step" => json!(engine::step(day(arg(0))?, text(arg(1))?)?.iso()),
         "engine.prior_business_day" => json!(engine::prior_business_day(day(arg(0))?)?.iso()),

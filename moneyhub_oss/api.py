@@ -10,14 +10,14 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import bills as billsmod, catbars, connections as conns, engine, entries as entriesmod, folders as foldersmod, hubdb, notify, periods as periodsmod, planner as plannermod, plugins as pluginmod, statements, syncer, trials as trialsmod, webpush
+from . import bills as billsmod, catbars, connections as conns, engine, entries as entriesmod, folders as foldersmod, hubdb, notify, paysuggest, periods as periodsmod, planner as plannermod, plugins as pluginmod, statements, syncer, trials as trialsmod, webpush
 from .agents import audit as agent_audit, scopes as agent_scopes, tokens as agent_tokens
 from .config import Config
 from .receipts import categorize as rcat, match as rmatch, store as rstore, upload as rupload
 from .source import MoneySource
 from .taxonomy import OUTFLOW_ROLES, PLAID_MAP, ROLES, ROLE_LABEL, slug
 
-SERIES_KINDS = ("bill", "subscription", "debt_payment")
+SERIES_KINDS = billsmod.SERIES_KINDS
 FOLDER_KEYS = {"name", "slug", "kind", "ref", "mode", "slugs"}
 FB_KEYS = {"target", "id", "action", "scope", "category", "parts", "check_key", "bill_id", "note", "pattern", "field"} | FOLDER_KEYS
 FB_ACTIONS = {
@@ -278,26 +278,9 @@ class Hub:
             del raw
             accounts = self.money.accounts()
             as_of = _today()
-            recurring = engine.detect_recurring(txns, as_of)
             marks = {r["series_key"]: r for r in hubdb.rows(self.hub, "SELECT * FROM recurring_marks")}
-            for r in recurring:
-                m = marks.get(r["series_key"])
-                r["status"] = (m["status"] or None) if m else None
-                r["note"] = m["note"] if m else None
-                r["cancelled_at"] = (m.get("cancelled_on") or m["updated_at"][:10]) if m and m["status"] == "cancelled" else None
-                r["charged_after_cancel"] = bool(r["cancelled_at"] and r["last_seen"] > r["cancelled_at"][:10])
-                if m and m.get("kind") in SERIES_KINDS:
-                    r["detected_kind"], r["kind"] = r["kind"], m["kind"]
-                r["counted"] = engine.counts_as_due(r)
-            recurring = [r for r in recurring if r["status"] != "dismiss"]
-            merchant_text = {}
-            for t in txns:
-                merchant_text.setdefault(t["merchant_key"], f"{t['merchant']} {t.get('name') or ''} {t.get('merchant_name') or ''}")
             bill_rows = hubdb.rows(self.hub, "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id")
-            recon_bills = billsmod.reconcile_bills(bill_rows, recurring, merchant_text)
-            billsmod.apply_keyed(recon_bills, recurring, txns, merchant_text, as_of)
-            for r in recurring:
-                r["counted"] = engine.counts_as_due(r)
+            recurring, recon_bills = billsmod.project(txns, marks, bill_rows, as_of)
             stmt_rows = statements.load(self.hub)
             statements.attach(recon_bills["bills"], stmt_rows)
             stmt_nt = statements.not_tracked(self.hub)
@@ -1174,6 +1157,8 @@ class Hub:
         keyed = self._keyed_views(d)
         ksubs = [k for k in keyed if k["kind"] == "subscription" and not k["ended"]]
         trial = self._trial_notes()
+        today = d["as_of"].isoformat()
+        total = billsmod.bills_total([r for r in rec if billsmod.bank_bill(r)], [b for b in listed if billsmod.added_bill(b, today)])
         return {
             "series": rec,
             "upcoming": self._recurring_upcoming(d, rec, keyed, manual, trial),
@@ -1195,6 +1180,8 @@ class Hub:
                 "listed": len(listed), "matched": sum(1 for b in listed if b["matched"]), "manual": len(manual),
                 "manual_monthly_cents": sum(b.get("amount_cents") or 0 for b in manual),
                 "unlisted": len(d["bills"]["unlisted_series"]),
+                "unknown_bills_count": total["unknown_count"],
+                "bills_total": total,
             },
         }
 
@@ -1496,7 +1483,15 @@ class Hub:
         d = self.data()
         out = dict(d["planner"])
         out["sync"] = d["sync"]
+        found = self._pay_suggestions(d, answered=True) if out["needs_pay"] else []
+        out["pay_suggestion"] = found[0] if found else None
         return out
+
+    def _pay_suggestions(self, d: dict, answered: bool) -> list[dict]:
+        skip = {p["key"] for p in d["pay"]["series"]}
+        if answered:
+            skip |= {r["series_key"] for r in hubdb.rows(self.hub, "SELECT series_key FROM pay_series WHERE source='detected' AND series_key IS NOT NULL")}
+        return paysuggest.suggest(d["txns"], d["as_of"], skip)
 
     def _known_keys(self, d: dict) -> set[str]:
         return ({r["series_key"] for r in d["recurring"]} | {f"bill:{b['id']}" for b in d["bills"]["bills"] if b.get("id") is not None}
@@ -1662,7 +1657,22 @@ class Hub:
         d = self.data()
         key = _str(body, "series_key", 200)
         stamp = hubdb.now()
-        if key:
+        match = _str(body, "match_key", 200)
+        if match and "picks" in body:
+            row = self._save_picks(d, match, body, stamp)
+        elif match:
+            sug = next((p for p in self._pay_suggestions(d, answered=False) if p["merchant_key"] == match), None)
+            if sug is None:
+                raise ApiError(404, "no such paycheck to confirm")
+            on = 1 if body.get("active", True) else 0
+            if on:
+                self.patch_merchant(sug["series_key"], {"category": paysuggest.INCOME_CATEGORY})
+            self.hub.execute("INSERT INTO pay_series(label, cadence, amount_cents, source, active, series_key, created_at, updated_at) "
+                             "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(series_key) WHERE series_key IS NOT NULL DO UPDATE SET active=excluded.active, "
+                             "updated_at=excluded.updated_at", (sug["label"], sug["cadence"].split(":")[0], sug["amount_cents"], "detected", on,
+                                                                 sug["series_key"], stamp, stamp))
+            row = self.hub.execute("SELECT * FROM pay_series WHERE series_key=?", (sug["series_key"],)).fetchone()
+        elif key:
             det = next((p for p in d["pay"]["series"] if p["key"] == key and p["source"] == "detected"), None)
             if det is None:
                 raise ApiError(404, "no such deposit series")
@@ -1678,6 +1688,39 @@ class Hub:
             row = self.hub.execute("SELECT * FROM pay_series WHERE id=?", (cur.lastrowid,)).fetchone()
         self._bump()
         return {"pay_series": dict(row), "needs_pay": self.data()["planner"]["needs_pay"]}
+
+    def pay_picks(self, query: dict) -> dict:
+        d = self.data()
+        ids = [x for x in (query.get("ids") or "").split(",") if x][:200]
+        return paysuggest.picks(d["txns"], d["as_of"], ids, query.get("cadence") or None)
+
+    def _save_picks(self, d: dict, match: str, body: dict, stamp: str):
+        """The paycheck from the deposits the user ticked. Like Yes on a suggestion, every deposit from that payer, past and
+        future, counts as pay; when the planner sees no rhythm in them, the one from the picks is kept as a paycheck by hand."""
+        ids = body.get("picks")
+        if not isinstance(ids, list) or not 0 < len(ids) <= 200 or not all(isinstance(x, str) for x in ids):
+            raise ApiError(400, "picks: the ids of the deposits that are pay")
+        pick = paysuggest.picks(d["txns"], d["as_of"], ids, _str(body, "cadence", 20))["pick"]
+        if pick is None or pick["payers"] != 1:
+            raise ApiError(400, "picks: deposits from one payer")
+        o = pick["offer"]
+        if o is None:
+            raise ApiError(400, f"cadence: {', '.join(paysuggest.PICK_CADENCES)}")
+        if o["merchant_key"] != match:
+            raise ApiError(400, "match_key: the payer of the picks")
+        self.patch_merchant(o["series_key"], {"category": paysuggest.INCOME_CATEGORY})
+        cad = o["cadence"].split(":")[0]
+        self.hub.execute("INSERT INTO pay_series(label, cadence, amount_cents, source, active, series_key, created_at, updated_at) "
+                         "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(series_key) WHERE series_key IS NOT NULL DO UPDATE SET active=excluded.active, "
+                         "updated_at=excluded.updated_at", (o["label"], cad, o["amount_cents"], "detected", 1, o["series_key"], stamp, stamp))
+        self._bump()
+        if any(p["key"] == o["series_key"] and p["active"] for p in self.data()["pay"]["series"]):
+            return self.hub.execute("SELECT * FROM pay_series WHERE series_key=?", (o["series_key"],)).fetchone()
+        self.hub.execute("UPDATE pay_series SET active=0 WHERE series_key=?", (o["series_key"],))
+        days = o["cadence"].split(":")[1] if cad == "semimonthly" else None
+        cur = self.hub.execute("INSERT INTO pay_series(label, cadence, anchor_date, amount_cents, source, active, days, created_at, updated_at) "
+                               "VALUES(?,?,?,?,'hand',1,?,?,?)", (o["label"], cad, None if days else o["last"], o["amount_cents"], days, stamp, stamp))
+        return self.hub.execute("SELECT * FROM pay_series WHERE id=?", (cur.lastrowid,)).fetchone()
 
     def patch_pay_series(self, pid: int, body: dict) -> dict:
         row = self.hub.execute("SELECT * FROM pay_series WHERE id=?", (pid,)).fetchone()
@@ -2034,7 +2077,7 @@ class Hub:
             raise ApiError(400, "note required")
         d0 = self.data()
         t, orig = self._fb_txn(d0, ident)
-        payload = {"note": note}
+        payload = {"note": note, "label": t.get("merchant")}
         self.hub.execute("BEGIN IMMEDIATE")
         try:
             entries = self._snap([("txn_overrides", orig)])
@@ -2952,7 +2995,7 @@ class Hub:
         env = items[0]["env"] if items else None
         return {"env": env, "institutions": conns.institutions(items, self.money.accounts(), syncing), "link": link,
                 "cost": conns.current_cost(self.hub, items),
-                "helper": {"installed": self.cfg.link_helper}}
+                "helper": conns.helper(self.hub, self.cfg.data_dir, self.cfg.link_helper)}
 
     def _link(self, fn, *args) -> dict:
         try:
@@ -2964,6 +3007,20 @@ class Hub:
 
     def link_request(self, body: dict) -> dict:
         return self._link(conns.request, self.money.items(), body, self.cfg.link_helper)
+
+    def connection_setup(self, body: dict) -> dict:
+        return self._link(conns.setup, body, self.cfg.link_helper)
+
+    def bank_key_saved(self, body: dict) -> dict:
+        return self._link(conns.bank_key_saved, body, self.cfg.link_helper)
+
+    def save_plan(self, body: dict) -> dict:
+        try:
+            out = conns.save_plan(self.hub, self.money.items(), body)
+        except conns.LinkError as e:
+            raise ApiError(e.status, e.message)
+        self._bump()
+        return out
 
     def link_result(self, rid: str, body: dict) -> dict:
         return self._link(conns.result, rid, body)
@@ -3403,6 +3460,21 @@ class Hub:
                 return 200, self.connections()
             if path == "/api/connections/link" and m == "POST":
                 return 202, self.link_request(body)
+            if path == "/api/connections/plan" and m == "POST":
+                return 200, self.save_plan(body)
+            if path == "/api/connections/setup" and m == "POST":
+                return 202, self.connection_setup(body)
+            if path == "/api/connections/setup" and m == "GET":
+                try:
+                    return 200, conns.setup_status(self.cfg.data_dir, query.get("id"))
+                except conns.LinkError as e:
+                    raise ApiError(e.status, e.message) from None
+            if path == "/api/connections/bank-key" and m == "POST":
+                return 200, self.bank_key_saved(body)
+            if path == "/api/files/upload" and m == "GET":
+                from .intake import uploads
+                got = uploads.status(self.cfg.data_dir, query.get("id"))
+                return (200, got) if got else (404, {"error": "no such upload"})
             r = re.fullmatch(r"/api/connections/link/([^/]+)/(result|exit)", path)
             if r and m == "POST":
                 return 200, (self.link_result if r.group(2) == "result" else self.link_exit)(r.group(1), body)
@@ -3488,6 +3560,8 @@ class Hub:
                 return 200, self.mark_recurring(r.group(1), body)
             if path == "/api/planner" and m == "GET":
                 return 200, self.planner_view()
+            if path == "/api/pay-picks" and m == "GET":
+                return 200, self.pay_picks(query)
             if path == "/api/planner/carry" and m == "POST":
                 return 200, self.set_planner_carry(body)
             if path == "/api/series-rules" and m == "POST":

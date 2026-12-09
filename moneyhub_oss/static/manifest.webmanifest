@@ -2,7 +2,7 @@
   "name": "Plainbook",
   "short_name": "Plainbook",
   "description": "A self-hosted personal finance hub",
-  "start_url": "/#/home",
+  "start_url": "/#/dashboard",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",

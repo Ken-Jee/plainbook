@@ -2,47 +2,85 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Agent access</title>
+<title>AI assistants</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#111111" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="/tokens.css?v=__VERSION__">
 <link rel="stylesheet" href="/app.css?v=__VERSION__">
 <style>
-.scopes { border: 0; padding: 0; margin: 16px 0; }
-.scopes legend { font-size: var(--t-small); font-weight: 600; color: var(--ink2); padding: 0; }
-.scope-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; border-top: 1px solid var(--line); }
-.scope-row:first-of-type { border-top: 0; }
-.scope-name { font-size: var(--t-body); }
-.scope-mode { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 8px; font-size: var(--t-small); color: var(--ink2); }
-.scope-mode input { width: 20px; height: 20px; accent-color: var(--accent); }
-.token-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 14px 0; }
-.token-row:first-child { border-top: 0; }
-.token-main { min-width: 0; }
-.token-actions { flex: none; }
-.secret { display: block; overflow-wrap: anywhere; background: var(--card2); border-radius: var(--r-ctl); padding: 14px; font-family: var(--font-mono, monospace); font-size: var(--t-small); }
-.audit-wrap { overflow-x: auto; margin-top: 12px; }
-.audit { width: 100%; border-collapse: collapse; font-size: var(--t-small); white-space: nowrap; }
-.audit th, .audit td { text-align: left; padding: 8px 10px 8px 0; border-top: 1px solid var(--line); }
-.audit th { color: var(--ink2); font-weight: 600; }
-.audit td.num { text-align: right; font-variant-numeric: tabular-nums; padding-right: 0; }
-.neg { color: var(--rose); }
+.agents .card > h2.t-title { margin: 0 0 var(--sp-1); }
+.agents .card.list > h2.t-title { padding-top: var(--pad); }
+.agents .tile { color: var(--ink); background: var(--fill); }
+.lead { font-size: var(--t-body); line-height: var(--lh-body); margin: 0; }
+.safe-note { display: flex; align-items: flex-start; gap: var(--row-gap); margin-top: var(--sp-4); padding-top: var(--sp-4); border-top: 1px solid var(--line); }
+.safe-note .t { font-weight: 600; }
+.safe-note .s { font-size: var(--t-small); color: var(--ink2); line-height: var(--lh-caption); margin-top: var(--sp-1); }
+.presets { border: 0; padding: 0; margin: var(--sp-4) 0; min-width: 0; }
+.presets legend, .perm-head { font-size: var(--t-small); font-weight: 600; color: var(--ink2); padding: 0; margin-bottom: var(--sp-1); }
+.preset { display: flex; align-items: center; gap: var(--row-gap); min-height: var(--row); padding: var(--sp-3) 0; cursor: pointer; }
+.preset + .preset { border-top: 1px solid var(--line); }
+.preset .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.preset .t { font-size: var(--t-body); font-weight: 600; }
+.preset .s { font-size: var(--t-small); color: var(--ink2); line-height: var(--lh-caption); margin-top: 2px; }
+.preset input { flex: none; width: 24px; height: 24px; margin: 0; accent-color: var(--accent); }
+#custom { margin: calc(-1 * var(--sp-2)) 0 var(--sp-4); padding-left: var(--sp-4); border-left: 2px solid var(--line); }
+.fresh-warn { margin: 0 0 var(--sp-4); }
+#fresh { scroll-margin-top: calc(var(--sp-8) * 2 + env(safe-area-inset-top)); }
+.secret, .code { display: block; margin: var(--sp-3) 0 0; background: var(--card2); border-radius: var(--r-ctl); padding: var(--sp-3) var(--sp-4);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--t-small); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
+.code { user-select: text; -webkit-user-select: text; max-height: 22rem; overflow: auto; }
+.connect-head { margin-top: var(--sp-6) !important; }
+.agents .seg { margin-top: var(--sp-2); }
+.snip-help { margin: var(--sp-3) 0 0; }
+.docs-link { margin: var(--sp-4) 0 0; }
+.docs-link b { color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
+.key-row, .log-row { align-items: flex-start; }
+.key-row .t .tag, .log-row .t .tag { margin-left: var(--sp-2); }
+.key-row.off .main { opacity: 0.6; }
+.key-row .btn, .log-row .btn { margin-top: 2px; }
+.agents .list .empty { padding: var(--sp-5) 0 var(--sp-6); text-align: left; }
+.log-foot { padding-bottom: var(--sp-4); }
+.log-foot .btn-row { margin-top: var(--sp-2); }
+.err { color: var(--rose); margin: var(--sp-2) 0 0; }
+.err:empty { display: none; }
+.agents [hidden] { display: none !important; }
 </style>
 </head>
 <body>
-<div class="app">
-  <header class="top"><div class="top-row"><a class="back" href="/#/more">‹ More</a></div></header>
+<div class="app agents">
+  <header class="top"><div class="top-row"><div class="brand"><span class="brand-t">plainbook</span></div></div></header>
   <main class="view" id="view">
+    <section class="band">
+      <a class="back" href="/#/more">‹ More</a>
+      <h1 class="band-title">AI assistants</h1>
+    </section>
+
     <section class="card">
-      <h1 class="title">Agent access</h1>
-      <p class="sub">Tokens let another program read or write through the agent API. Each token carries its own scopes and expiry. The raw token is shown once, when you create it.</p>
-      <form id="issue-form">
+      <p class="lead">Let an AI assistant you already use, like Claude or ChatGPT, see your money and answer questions about it.</p>
+      <div class="safe-note">
+        <span class="tile" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 19.5 6v5.5c0 4.5-3.2 8-7.5 9.5-4.3-1.5-7.5-5-7.5-9.5V6z"/><path d="m8.8 12 2.3 2.3 4.2-4.6"/></svg></span>
+        <div><div class="t">Assistants can't move money</div>
+        <div class="s">No key can pay, transfer, or see your bank password. Everything it does is logged, and you can turn a key off at any time.</div></div>
+      </div>
+    </section>
+
+    <section class="card" id="new-key">
+      <h2 class="t-title">New key</h2>
+      <form id="issue-form" novalidate>
         <div class="field">
-          <label for="label">Label</label>
-          <input id="label" name="label" maxlength="40" autocomplete="off" required>
+          <label for="label">Name</label>
+          <input id="label" name="label" maxlength="40" autocomplete="off" placeholder="Claude on my laptop" required>
         </div>
+        <fieldset class="presets">
+          <legend>What can it do?</legend>
+          <label class="preset"><span class="main"><span class="t">Read only</span><span class="s">Can see balances, spending and bills</span></span><input type="radio" name="preset" value="read" checked></label>
+          <label class="preset"><span class="main"><span class="t">Can sort and add notes</span><span class="s">Also changes categories and adds notes and sorting rules. You can undo each change.</span></span><input type="radio" name="preset" value="sort"></label>
+          <label class="preset"><span class="main"><span class="t">Custom</span><span class="s">Pick each permission</span></span><input type="radio" name="preset" value="custom"></label>
+        </fieldset>
+        <div id="custom" hidden></div>
         <div class="field">
-          <label for="ttl">Expires</label>
+          <label for="ttl">Stops working after</label>
           <select id="ttl" name="ttl">
             <option value="7">7 days</option>
             <option value="30" selected>30 days</option>
@@ -51,37 +89,46 @@
             <option value="never">Never</option>
           </select>
         </div>
-        <fieldset class="scopes">
-          <legend>Scopes</legend>
-          <div id="scopes"></div>
-        </fieldset>
-        <div class="btn-row"><button class="btn primary" type="submit">Create token</button></div>
+        <button class="btn primary block" type="submit">Create key</button>
+        <p id="issue-err" class="cap err" role="alert"></p>
       </form>
-      <p id="issue-err" class="sub neg" role="alert"></p>
-      <div id="fresh" hidden>
-        <p class="sub">Copy this token now. It cannot be shown again.</p>
-        <code class="secret" id="raw"></code>
-        <div class="btn-row"><button class="btn" type="button" id="copy">Copy token</button></div>
-      </div>
     </section>
 
-    <section class="card">
-      <h2 class="section">Tokens</h2>
+    <section class="card" id="fresh" hidden aria-labelledby="fresh-title">
+      <div class="banner fresh-warn" role="status">Save it now. You won't see this key again.</div>
+      <h2 class="t-title" id="fresh-title">Your new key</h2>
+      <code class="secret" id="raw"></code>
+      <div class="btn-row"><button class="btn primary" type="button" id="copy">Copy key</button></div>
+
+      <h2 class="t-title connect-head">Connect your assistant</h2>
+      <div class="seg" role="tablist" aria-label="How your assistant connects" id="snip-tabs">
+        <button type="button" role="tab" id="tab-http" aria-controls="snip-panel" aria-selected="true" class="on" data-snip="http">Most apps</button>
+        <button type="button" role="tab" id="tab-local" aria-controls="snip-panel" aria-selected="false" data-snip="local">Local app</button>
+        <button type="button" role="tab" id="tab-curl" aria-controls="snip-panel" aria-selected="false" data-snip="curl">curl</button>
+      </div>
+      <div id="snip-panel" role="tabpanel" aria-labelledby="tab-http">
+        <p class="cap snip-help" id="snip-help"></p>
+        <pre class="code" id="snip"></pre>
+        <div class="btn-row"><button class="btn" type="button" id="copy-snip">Copy</button></div>
+      </div>
+      <p class="cap docs-link" id="docs">Step by step, with more apps: <b>docs/ai-agents.md</b> in Plainbook's source.</p>
+      <div class="btn-row"><button class="btn quiet" type="button" id="done">Done, I saved it</button></div>
+    </section>
+
+    <section class="card list">
+      <h2 class="t-title">Keys</h2>
       <div id="tokens" class="list"></div>
-      <p id="token-err" class="sub neg" role="alert"></p>
+      <p id="token-err" class="cap err" role="alert"></p>
     </section>
 
-    <section class="card">
-      <h2 class="section">Audit log <span id="chain" class="tag grey">checking</span></h2>
-      <p class="sub">Newest first. The chain check covers the rows still stored.</p>
-      <div class="audit-wrap">
-        <table class="audit">
-          <thead><tr><th>Time</th><th>Token</th><th>Tool</th><th>Type</th><th>Mode</th><th>Allowed</th><th class="num">Rows</th><th>Undo</th></tr></thead>
-          <tbody id="audit"></tbody>
-        </table>
+    <section class="card list">
+      <h2 class="t-title">Activity <span id="chain" class="tag grey">checking</span></h2>
+      <p class="cap">Everything a key asked for, newest first.</p>
+      <div id="audit" class="list"></div>
+      <div class="log-foot">
+        <div class="btn-row"><button class="btn" type="button" id="older" hidden>Show older</button></div>
+        <p id="audit-err" class="cap err" role="alert"></p>
       </div>
-      <div class="btn-row"><button class="btn" type="button" id="older" disabled>Load older</button></div>
-      <p id="audit-err" class="sub neg" role="alert"></p>
     </section>
   </main>
 </div>

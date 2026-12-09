@@ -91,7 +91,7 @@ class SimpleFinCase(unittest.TestCase):
         self.cfg = Config(bank_db=self.root / "bank" / bankstore.DB_NAME, data_dir=self.root / "data",
                           pin=None, no_auth=True)
         self.token = base64.urlsafe_b64encode(f"{self.bridge.url}/simplefin/claim/demo".encode()).decode().rstrip("=")
-        self.env = mock.patch.dict(os.environ, {crypto.KEY_NAME: KEY,
+        self.env = mock.patch.dict(os.environ, {crypto.KEY_NAME: KEY, net.LOOPBACK_TEST_FLAG: "1",
                                                 simplefin.SETUP_NAME: self.token,
                                                 "HOME": self.tmp.name})
         self.env.start()
@@ -264,6 +264,16 @@ class Guards(unittest.TestCase):
     def test_only_the_accounts_path_leaves_the_process(self):
         with self.assertRaises(net.Refused):
             net.simplefin_get(f"https://{'u:p@'}bridge.example.com/simplefin/x", "/transactions")
+
+    def test_plain_http_to_loopback_needs_the_test_flag(self):
+        with mock.patch.dict(os.environ, {net.LOOPBACK_TEST_FLAG: "", net.TEST_URL_ENV: "http://127.0.0.1:9"}):
+            for call in (lambda: net.simplefin_parts("http://u:p@127.0.0.1:9/simplefin"),
+                         lambda: net.simplefin_claim("http://127.0.0.1:9/simplefin/claim/x"),
+                         lambda: net.plaid_base("sandbox")):
+                with self.assertRaises(net.Refused):
+                    call()
+        with mock.patch.dict(os.environ, {net.LOOPBACK_TEST_FLAG: "1"}):
+            self.assertEqual(net.simplefin_parts("http://u:p@127.0.0.1:9/simplefin")[0], "http://127.0.0.1:9/simplefin")
 
     def test_no_setup_token_and_no_stored_url_is_a_config_error(self):
         with tempfile.TemporaryDirectory() as t:

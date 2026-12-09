@@ -10,9 +10,9 @@ except ImportError:  # pragma: no cover
     sync_playwright = None
 
 MORE = ".sheet summary:has-text('More actions')"
-FOLDER_SCREENS = ["#/spending", "#/spending?view=plan", "#/folder?id=ai", "#/folder?id=house", "#/folder?id=ai&month=2030-05", "#/folder?id=trips",
+FOLDER_SCREENS = ["#/spending", "#/spending?view=plan", "#/spending?view=folders", "#/folder?id=ai", "#/folder?id=house", "#/folder?id=ai&month=2030-05", "#/folder?id=trips",
                   "#/folder?id=pets", "#/transactions?folder=ai&month=2030-05"]
-FOLDER_SHEETS = [("#/folder?id=ai", ".fhero .info"), ("#/spending?view=plan", ".lens-new"), ("#/folder?id=trips", ".action[data-act=f-add-cat]"),
+FOLDER_SHEETS = [("#/folder?id=ai", ".fhero .info"), ("#/spending?view=folders", ".f-chips [data-act=f-new]"), ("#/folder?id=trips", ".action[data-act=f-add-cat]"),
                  ("#/transactions", (".row[data-sheet=txn]", MORE, ".sheet [data-act=f-pick]")), ("#/folder?id=pets", "[data-act=f-rename]"),
                  ("#/folder?id=ai", ".row[data-sheet=txn]")]
 # Chips use the chip radius and buttons the button radius (or are full pills); everything else sits on the radius scale.
@@ -125,7 +125,7 @@ class _Folders:
         page.wait_for_function(UNDONE, arg=NOTICE)
 
     def lens(self, page):
-        return page.eval_on_selector_all(".lens-in > a, .lens-in > button", "els => els.map((e) => [e.getAttribute('aria-label') || e.textContent.trim(), e.getAttribute('href'), e.classList.contains('on'), e.getBoundingClientRect().height, parseFloat(getComputedStyle(e).fontSize)])")
+        return page.eval_on_selector_all(".f-chips > a, .f-chips > button", "els => els.map((e) => [e.getAttribute('aria-label') || e.textContent.trim(), e.getAttribute('href'), e.classList.contains('on'), e.getBoundingClientRect().height, parseFloat(getComputedStyle(e).fontSize)])")
 
     def test_lens_row_order_targets_shape_and_one_tap_switch(self):
         lst = self.api("GET", "/api/folders")["folders"]
@@ -133,26 +133,26 @@ class _Folders:
         with sync_playwright() as p:
             for scheme in ("light", "dark"):
                 b, ctx, page = self.page(p, scheme=scheme)
-                self.go(page, "#/spending?view=plan", ".lens")
+                self.go(page, "#/spending?view=folders", ".f-chips")
                 lens = self.lens(page)
                 self.assertEqual([x[0] for x in lens], ["All"] + [f["name"] for f in lst] + ["New folder"])
                 self.assertEqual([x[1] for x in lens[1:-1]], [f"#/folder?id={f['slug']}" for f in lst])
-                self.assertTrue(lens[0][2], "All is on: today's Spend")
+                self.assertTrue(lens[0][2], "All is on: the folder list")
                 for name, _, _, h, px in lens:
                     self.assertGreaterEqual(h, 44, name); self.assertGreaterEqual(px, 14, name)
                 self.assertEqual(page.evaluate(SHAPES), [], scheme)
-                self.assertTrue(page.query_selector(".band .seg button[data-q-view=plan]"), "Truly spend | Plan stays under the lenses")
-                self.assertTrue(page.evaluate("(() => { const l = document.querySelector('.lens'); return l.scrollWidth > l.clientWidth; })()"))
+                self.assertEqual(page.inner_text(".band [role=tab][aria-selected=true]"), "Folders", "the one picker sits under the Folders tab")
+                self.assertTrue(page.evaluate("(() => { const l = document.querySelector('.f-chips'); return l.scrollWidth > l.clientWidth; })()"))
                 self.assertFalse(page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth + 1"))
-                page.click(".lens-in a[href='#/folder?id=ai']"); page.wait_for_selector(".fhero .hero")
-                page.click(".lens-in a[href='#/folder?id=house']")
-                page.wait_for_function("() => location.hash === '#/folder?id=house' && document.querySelector('.lens-in .on').textContent === 'House' && !!document.querySelector('.fhero .hero')")
+                page.click(".f-chips a[href='#/folder?id=ai']"); page.wait_for_selector(".fhero .hero")
+                page.click(".f-chips a[href='#/folder?id=house']")
+                page.wait_for_function("() => location.hash === '#/folder?id=house' && document.querySelector('.f-chips .on').textContent === 'House' && !!document.querySelector('.fhero .hero')")
                 page.wait_for_timeout(200)
                 house = self.api("GET", "/api/folders/house")
                 self.assertEqual(page.inner_text(".fhero .hero").strip(), money0(house["spend_cents"]))
-                self.assertEqual(page.evaluate("document.querySelector('.band .lens').getBoundingClientRect().top < document.querySelector('.fhero').getBoundingClientRect().top"), True)
+                self.assertEqual(page.evaluate("document.querySelector('.f-chips').getBoundingClientRect().top < document.querySelector('.fhero').getBoundingClientRect().top"), True)
                 self.assertEqual(page.evaluate(SHAPES), [], scheme)
-                page.click(".lens-in a[href='#/spending']"); page.wait_for_selector(".sp-summary")
+                page.click(".f-chips a[href='#/spending?view=folders']"); page.wait_for_selector("[data-k=folder]")
                 ctx.close(); b.close()
         self.assertEqual(self.errors, [])
 
@@ -164,8 +164,10 @@ class _Folders:
                 self.go(page, f"#/folder?id={slug}", ".fhero .hero")
                 self.assertEqual(page.inner_text(".fhero .hero").strip(), money0(d["spend_cents"]))
                 self.assertIn("as of", page.inner_text(".fhero .asof-chip"))
-                dc = d["delta_cents"]
+                due = next(f for f in self.api("GET", "/api/category-bars", query={"period": "month"})["folders"] if f["slug"] == slug)["due_cents"]
+                dc = d["delta_cents"] + due  # this month: spent plus still due, vs typical
                 self.assertEqual(page.inner_text(".fhero .delta").strip(), ("▲ " if dc > 0 else "▼ " if dc < 0 else "= ") + money0(abs(dc)))
+                self.assertEqual(page.locator(".fhero [data-k=due]").count(), 1 if due else 0)
                 v, mx = page.evaluate("(() => { const m = document.querySelector('.fhero .meter'); return [+m.dataset.v, +m.dataset.max]; })()")
                 self.assertEqual((v, mx), (d["spend_cents"], max(d["spend_cents"], d["typical_cents"])))
                 self.assertIn(f"typical {money0(d['typical_cents'])}", page.inner_text(".fhero .meter-ends").replace("\n", " "))
@@ -280,16 +282,15 @@ class _Folders:
                 page.fill(".sheet .cs-q", "Gifts"); page.click(".sheet [data-cs-create]")
                 page.wait_for_selector(f"{NOTICE} .toast-undo")
                 self.assertEqual(self.members("gifts"), [("txn", t["id"], "in")])
-                self.go(page, "#/spending", ".sp-tabs")
-                page.click(".sp-tabs [data-tab=folders]"); page.wait_for_selector(".sp-break [data-act=f-new]")
-                page.click(".sp-break [data-act=f-new]"); page.wait_for_selector("#f-new-form input[name=name]")
+                self.go(page, "#/spending?view=folders", "[data-k=folder]")
+                page.click(".card [data-act=f-new]"); page.wait_for_selector("#f-new-form input[name=name]")
                 page.fill("#f-new-form input[name=name]", "Coffee runs"); page.click("#f-new-form button[type=submit]")
                 page.wait_for_selector(".sheet .cs-q"); page.wait_for_function("() => location.hash === '#/folder?id=coffee-runs'")
                 self.assertEqual(page.inner_text(".sheet .sheet-head .title"), "Add to Coffee runs")
                 page.fill(".sheet .cs-q", "coffee"); page.wait_for_selector(".sheet .cs-row[data-cat='dining.coffee']")
                 page.click(".sheet .cs-row[data-cat='dining.coffee']"); page.wait_for_selector(".fhero .hero")
                 self.assertEqual(self.members("coffee-runs"), [("category", "dining.coffee", "in")])
-                self.assertEqual(page.inner_text(".lens-in .on"), "Coffee runs")
+                self.assertEqual(page.inner_text(".f-chips .on"), "Coffee runs")
                 self.assertEqual(page.inner_text(".fhero .hero").strip(), money0(self.api("GET", "/api/folders/coffee-runs")["spend_cents"]))
                 ctx.close(); b.close()
         finally:

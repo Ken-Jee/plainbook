@@ -39,9 +39,9 @@ def run(reference,binary):
         with sqlite3.connect(data/'hub.sqlite') as connection:
             assert connection.execute('SELECT * FROM bills ORDER BY id').fetchall() == before_trials
         checks.append('trial-dry-run-does-not-change-bills')
-        assert 'nothing to schedule' in cli('schedule','--once','--jobs','sync,receipts');checks.append('skip-disabled-jobs')
+        assert 'nothing to schedule' in cli('schedule','--once','--jobs','sync,receipts',extra={'MONEYHUB_RECEIPTS':'0'});checks.append('skip-disabled-jobs')
         result=rows(cli('schedule','--dry-run'))
-        assert set(result)=={'push','backup','audit'} and all(r=={'state':'due'} for r in result.values())
+        assert set(result)=={'push','receipts','backup','audit','uploads'} and all(r=={'state':'due'} for r in result.values())
         assert not (data/'schedule.json').exists();checks.append('dry-run-no-job-or-state-write')
         cli('schedule','--once','--jobs','nope',ok=False);checks.append('unknown-job-refused')
         first=rows(cli('schedule','--once','--jobs','push,audit'))
@@ -54,7 +54,7 @@ def run(reference,binary):
         result=rows(cli('schedule','--once','--jobs','sync',extra={'MONEYHUB_BANK_SOURCE':'demo'}))
         assert result['sync']['state']=='ok' and result['sync']['added']>0;checks.append('demo-sync-job')
         assert rows(cli('schedule','--once','--jobs','push','--interval','-1'))['push']['state']=='ok';checks.append('interval-override')
-        proc=subprocess.Popen([str(binary),'schedule','--jobs','sync,receipts'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        proc=subprocess.Popen([str(binary),'schedule','--jobs','sync,receipts'],env=env|{'MONEYHUB_RECEIPTS':'0'},stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             time.sleep(.2);assert proc.poll() is None;proc.send_signal(signal.SIGINT);out,err=proc.communicate(timeout=5);assert proc.returncode==0,(out,err)
         finally:

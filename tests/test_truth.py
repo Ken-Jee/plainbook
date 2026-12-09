@@ -69,7 +69,7 @@ class Connections(ServerCase):
         self.assertEqual(c["link"], {"state": "idle"})
         self.assertEqual(c["cost"]["add_accounts"]["monthly_cents"], 0)
         self.assertEqual((c["cost"]["add_bank"]["confirmed"], c["cost"]["add_bank"]["available"], c["cost"]["add_bank"]["label"]),
-                         (False, False, "Cost not confirmed yet"))
+                         (False, False, "Choose your Plaid plan"))
         self.assertNotIn("Free", c["cost"]["add_bank"]["text"])
         self.assertTrue(all(s["url"].startswith("https://plaid.com/") and s["fetched_at"] for s in c["cost"]["sources"]))
 
@@ -127,7 +127,7 @@ class Connections(ServerCase):
         self.assertEqual((c["confirmed"], c["available"], c["plan"], c["monthly_cents"]), (False, False, None, None))
         for text in (c["text"], "Free on your Plaid Trial plan; uses 1 of 10 bank connections (1 used)", "x"):
             st, body, _ = self.req("POST", "/api/connections/link", {"mode": "add_bank", "confirm_cost": True, "cost_text": text})
-            self.assertEqual((st, body["error"]), (409, "the cost of a new bank is not confirmed yet"))
+            self.assertEqual((st, body["error"]), (409, "choose your Plaid plan first"))
         self.assertIsNone(self.srv.app.hub.hub.execute("SELECT 1 FROM link_requests").fetchone())
         self.assertFalse((conns.link_dir(self.cfg.data_dir) / "request.json").exists())
         self.assertEqual(self.req("POST", "/api/connections/link", {"mode": "add_accounts"})[0], 202)
@@ -159,6 +159,60 @@ class Connections(ServerCase):
         self.assertEqual((c["plan"], c["monthly_cents"], c["available"]), ("paid", None, True))
         self.assertNotIn("Free", c["text"])
         self.assertIn("bills each bank connection monthly", c["text"])
+
+    def test_picking_a_plan_on_the_screen_records_it_and_answers_with_the_cost(self):
+        paid = "Plaid bills each bank connection monthly on your paid plan, at the price shown in your Plaid dashboard. This adds one more."
+        for plan, body, want in [
+            ("trial", {"items_used": 3}, ("trial", "trial", True, True, "free on the Trial plan · 3 of 10 used")),
+            ("pay-as-you-go", {}, ("paid", "pay-as-you-go", True, True, "billed monthly by Plaid")),
+            ("growth", {"items_used": None}, ("paid", "growth", True, True, "billed monthly by Plaid")),
+            ("custom", {"items_used": 7}, ("paid", "custom", True, True, "billed monthly by Plaid")),
+            ("unknown", {}, ("unknown", "unknown", False, True, "plan not known · cost can't be estimated")),
+        ]:
+            with self.subTest(plan=plan):
+                st, cost, _ = self.req("POST", "/api/connections/plan", {"plan": plan, **body})
+                self.assertEqual(st, 200, cost)
+                c = cost["add_bank"]
+                self.assertEqual((c["plan"], c["plan_name"], c["confirmed"], c["available"], c["label"]), want)
+                self.assertEqual(self.served(), c, "the answer is what the Connections screen serves next")
+                if plan == "trial":
+                    self.assertTrue(c["text"].startswith("Free on your Plaid Trial plan") and "(3 used;" in c["text"], c["text"])
+                elif plan == "unknown":
+                    self.assertEqual(c["text"], "We can't estimate what Plaid will charge for another bank because your plan isn't known. "
+                                                "Check your Plaid dashboard for the price.")
+                else:
+                    self.assertEqual(c["text"], paid)
+        self.assertEqual(json.loads(hubdb.get_setting(self.srv.app.hub.hub, conns.COST_SETTING))["plaid_plan"], "unknown")
+
+    def test_a_bad_plan_or_count_is_refused_and_keeps_the_old_plan(self):
+        self.record_plan("trial", 2)
+        before = self.served()
+        for body in ({}, {"plan": "free"}, {"plan": "paid"}, {"plan": "Growth"}, {"plan": ["trial"]}, {"plan": None},
+                     {"plan": "trial"}, {"plan": "trial", "items_used": None}, {"plan": "trial", "items_used": -1},
+                     {"plan": "trial", "items_used": 1001}, {"plan": "trial", "items_used": "3"}, {"plan": "trial", "items_used": 2.5},
+                     {"plan": "trial", "items_used": True}, {"plan": "growth", "items_used": -4}):
+            with self.subTest(body=body):
+                st, out, _ = self.req("POST", "/api/connections/plan", body)
+                self.assertEqual(st, 400, out)
+                self.assertTrue(out["error"].startswith("plan must be" if "items_used" not in out["error"] else "items_used:"), out)
+        self.assertEqual(self.served(), before)
+
+    def test_plan_changes_are_refused_cross_site(self):
+        st, _, _ = self.req("POST", "/api/connections/plan", {"plan": "unknown"}, headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st, 403)
+        self.assertIsNone(conns.recorded_plan(self.srv.app.hub.hub))
+
+    def test_an_unknown_plan_still_adds_a_bank_with_the_warning_ticked(self):
+        self.assertEqual(self.req("POST", "/api/connections/plan", {"plan": "unknown"})[0], 200)
+        text = self.served()["text"]
+        st, body, _ = self.req("POST", "/api/connections/link", {"mode": "add_bank", "confirm_cost": True, "cost_text": text + "x"})
+        self.assertEqual((st, body["error"]), (409, "the cost changed; read it again"))
+        self.assertEqual(self.req("POST", "/api/connections/link", {"mode": "add_bank", "cost_text": text})[0], 400)
+        st, link, _ = self.req("POST", "/api/connections/link", {"mode": "add_bank", "confirm_cost": True, "cost_text": text})
+        self.assertEqual(st, 202, link)
+        row = self.srv.app.hub.hub.execute("SELECT cost_confirmed_at, cost_text FROM link_requests WHERE id=?", (link["id"],)).fetchone()
+        self.assertTrue(row["cost_confirmed_at"])
+        self.assertEqual(row["cost_text"], text)
 
     def test_trial_cap_counts_banks_added_here_since_the_record_and_turns_add_a_bank_off(self):
         self.record_plan("trial", 9, at="2020-01-01T00:00:00+00:00")
@@ -200,6 +254,18 @@ class Connections(ServerCase):
                 self.assertEqual(cli.main(["plaid-cost", "--plan", "trial", "--items-used", "2"]), 0)
             self.assertIn("Add a bank on: Free on your Plaid Trial plan", out.getvalue())
             self.assertEqual(conns.recorded_plan(self.srv.app.hub.hub)["production_items_used"], 2)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["plaid-cost", "--plan", "growth"]), 0)
+            self.assertIn("Add a bank on: Plaid bills each bank connection monthly", out.getvalue())
+            self.assertEqual(conns.recorded_plan(self.srv.app.hub.hub)["plan_name"], "growth")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["plaid-cost", "--plan", "unknown"]), 0)
+            self.assertIn("Add a bank on: We can't estimate what Plaid will charge", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["plaid-cost", "--plan", "paid", "--items-used", "4"]), 0)
+            self.assertEqual(self.served()["plan"], "paid")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(["plaid-cost", "--clear"]), 0)
             self.assertIsNone(conns.recorded_plan(self.srv.app.hub.hub))
@@ -235,6 +301,15 @@ class Connections(ServerCase):
             st, _, _ = self.req(method, path, body)
             self.assertIn(st, (200, 202, 404, 409))
             self.assertEqual(self.money_db.read_bytes(), sha, f"{method} {path} touched the bank data")
+
+
+class PlanNeedsSignIn(ServerCase):
+    no_auth = False
+
+    def test_saving_a_plan_needs_a_signed_in_owner(self):
+        st, body, _ = self.req("POST", "/api/connections/plan", {"plan": "unknown"})
+        self.assertEqual((st, body["error"]), (401, "sign in"))
+        self.assertIsNone(conns.recorded_plan(self.srv.app.hub.hub))
 
 
 class ConnectPage(ServerCase):

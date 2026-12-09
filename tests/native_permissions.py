@@ -215,6 +215,7 @@ def register(registry):
             arguments = {
                 'list_accounts': {}, 'get_balances': {}, 'search_transactions': {'limit': 2},
                 'list_bills': {}, 'list_subscriptions': {}, 'spending_summary': {'period': 'this_month'},
+                'safe_to_spend': {}, 'paycheck_plan': {},
                 'categorize_transaction': {'transaction_id': txn, 'category': 'fun', 'scope': 'this'},
                 'add_note': {'transaction_id': txn, 'note': 'Synthetic note'},
                 'add_rule': {'pattern': 'synthetic permission rule', 'category': 'fun'},
@@ -250,7 +251,7 @@ def register(registry):
                         self.assertEqual(reply['tool'], name)
                         self.assertGreater(reply['audit_id'], 0)
             rows = app.sql('SELECT actor_id,household_id,authority FROM agent_audit')
-            self.assertEqual(len(rows), 36)
+            self.assertEqual(len(rows), 3 * len(arguments))
             self.assertEqual(set(rows), {(owner['actor_id'], owner['household_id'], 'agent')})
             self.assertEqual(app.api('GET', '/api/views/permission-view', cookie=cookie)['updated_by'], f'token:{grant["id"]}')
             expected = [(owner['actor_id'], owner['household_id'])]
@@ -419,6 +420,8 @@ def register(registry):
                 api('POST', '/api/push/unsubscribe', {'endpoint': endpoint})
                 self.assertEqual(app.sql('SELECT count(*) FROM push_subscriptions'), [(0,)])
             with self.subTest(family='connection-intent-without-external-transport'):
+                self.assertEqual(api('POST', '/api/connections/plan', {'plan': 'unknown'})['add_bank']['plan'], 'unknown')
+                self.assertEqual(api('POST', '/api/connections/plan', {'plan': 'trial'}, 400)['error'][:11], 'items_used:')
                 request = api('POST', '/api/connections/link', {'mode': 'add_accounts'}, 202)
                 rid = request['id']
                 app.sql("UPDATE link_requests SET state='ready' WHERE id=?", (rid,))

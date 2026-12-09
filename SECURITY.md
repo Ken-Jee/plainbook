@@ -30,7 +30,10 @@ reference the tests compare against and the host for optional plugins; don't run
   when you change the password, or when you choose **Sign out everywhere**.
 - **Changes must come from the app's own page**, with a per-session request token, so another
   website can't act for you.
-- **Bank keys stay with the sync worker.** The web app refuses to start if it is given them.
+- **Bank keys stay with the sync helper.** The web app refuses to start if it is given them and never
+  stores bank keys you type in the app. When your browser locks them first, they can't leak from the
+  web process by accident (files, logs, backups, the other containers). That doesn't hold against a web
+  process or plugin that sets out to get them: see [known limits](#known-limits).
 - **Plugins are fully trusted code.** They are not sandboxed and can read the app's secrets.
 - **AI assistants get their own keys**, limited to what you allow, logged and undoable.
 - **Files you add are checked** before they are opened.
@@ -40,7 +43,8 @@ The details follow, then a list of [known limits](#known-limits).
 
 ## Sign-in
 
-`moneyhub serve` refuses to start without a credential. Three modes exist, chosen in this order:
+With no credential in its settings, `moneyhub serve` starts in **first-run** mode (below). Otherwise
+three modes exist, chosen in this order:
 
 - **off**: `MONEYHUB_NO_AUTH=1`. Allowed only when the app listens on loopback (`127.0.0.1`, `::1`
   or `localhost`). Wins over any password that is also set.
@@ -52,7 +56,35 @@ The details follow, then a list of [known limits](#known-limits).
   local-only (see below).
 
 `MONEYHUB_PASSWORD`, `MONEYHUB_PASSWORD_HASH` and `MONEYHUB_PIN` each also have a `_FILE` form. The
-file must not be readable by group or others (`chmod 600`).
+file must not be readable by group or others (`chmod 600`). An empty file counts as unset, so the
+shipped Compose file can mount one before a password exists.
+
+### First run: a password made in the app
+
+With none of the settings above, the app asks its first visitor to create a password. To keep someone
+else who reaches a fresh server first from claiming it, creating one also needs a **setup code**:
+
+- The server makes the code at start and prints it to its own log; `moneyhub setup-code` (run where the
+  server runs) makes a new one, which replaces the old. The code is 12 characters from a 32-symbol set
+  (60 bits). Only a SHA-256 of it is kept, in `setup-code.json` in the data folder (`0600`).
+- `POST /api/setup` takes the code and the new password (8 characters or more). Wrong codes are only
+  paced: 10 a minute per address, none from this computer, and no lock, so nobody can keep the owner
+  from setting up a fresh server (60 bits can't be guessed at that pace). Behind a proxy without
+  `MONEYHUB_TRUSTED_PROXY`, every visitor shares the proxy's address and its pace; if that gets in the
+  way, set `MONEYHUB_PASSWORD` in the settings instead. The code is compared in constant time (ASCII
+  letters and digits only) and works once: it is deleted when the password is made, and a lock makes two
+  simultaneous tries settle on one password.
+- Only a scrypt hash of the password is stored, in `hub.sqlite` (`auth.app_password`), with the same
+  parameters as `moneyhub passwd-hash`. Every other sign-in is ended (the Python reference replaces
+  `session.key`; the native server revokes every session and known device). Then the
+  page offers to turn on Face ID or a passkey.
+- **Settings always win.** Once any of `MONEYHUB_NO_AUTH`, `_PASSWORD`, `_PASSWORD_HASH` or `_PIN`
+  is set, the password made in the app is ignored and no setup code is made. `moneyhub settings import`
+  never brings in `auth.` values.
+
+Until a password exists, the code sits in the server log (`docker compose logs app`). Anyone who can
+read that log can claim a fresh server, and anyone who can read it can already reach the host. The
+first-run window ends with the first password.
 
 New password hashes use scrypt (`N=2^17`, `r=8`, `p=1`) with a random 16-byte salt, and the check
 takes the same time whether it is right or wrong. A supplied hash must use at least `N=2^14`, a salt
@@ -210,8 +242,9 @@ They use `webauthn-rs`.
 - The device must verify you (fingerprint, face or device PIN).
 - Each challenge is used once, expires after 2 minutes and is kept only in memory.
 - Starting a passkey sign-in needs no sign-in, so it is limited to 10 a minute per address.
-- They are stored in `passkeys.sqlite`, and listed, added and revoked through `/api/passkeys`. The
-  page shipped in this repository has no passkey screens yet, so passkeys are server-side only for now.
+- They are stored in `passkeys.sqlite`, and listed, added and revoked through `/api/passkeys`. The page
+  offers to add one after the password is made and shows **Sign in with Face ID** once one exists.
+  Removing one is through the API for now.
 
 Starting a passkey sign-in sends the ids of every registered passkey to the browser, to anyone who
 asks. Passkeys here don't have to be stored on the device as discoverable, so the browser needs the
@@ -246,7 +279,7 @@ separate containers. All of them mount the same data volume read-write.
 A backup is one `.tar.gz` file with a list of every file, its size and its SHA-256. It holds
 `hub.sqlite` (including the sign-in and agent-key records, all stored hashed, and a scrypt verifier of
 the sign-in password or PIN), `bank.sqlite` (bank
-tokens stay encrypted), `passkeys.sqlite`, `session.key`, bill statements, receipt photos, added files
+tokens and bank keys saved in the app stay encrypted), `passkeys.sqlite`, `session.key`, bill statements, receipt photos, added files
 and the logo cache. It does not hold the bank key or your settings files.
 
 Because the sign-in records and `session.key` are both in it, a restore brings back the sign-ins and
@@ -272,9 +305,21 @@ The checksums catch a damaged archive, not a deliberately altered one; only rest
 
 ## Bank keys
 
-Bank tokens are stored in `bank.sqlite`, always encrypted with a Fernet key. A token stored without
-encryption is refused; there is no plain-text fallback. Only the sync side (`sync`, `link`,
-`schedule --jobs sync` and `bank-token`) loads the key or the Plaid and SimpleFIN secrets.
+Bank tokens, and SimpleFIN or Plaid keys saved in the app, are stored in `bank.sqlite`, always
+encrypted with a Fernet key, the **bank key**. A token stored without encryption is refused; there is
+no plain-text fallback. Only the sync side (`sync`, `link`, `schedule --jobs sync` and `bank-token`)
+loads the bank key or the Plaid and SimpleFIN secrets.
+
+If no bank key is given (`MONEYHUB_BANK_KEY` or `MONEYHUB_BANK_KEY_FILE`), `moneyhub sync --watch` makes
+one on first start, `0600`, in `~/.config/plainbook/bank.key`; the shipped Compose file points it at a
+`bank-key` volume that only the sync service mounts. It refuses a path inside the data folder. The app
+asks you to save a copy, either as a [copy locked by a recovery code](#copies-of-the-bank-key)
+or with the command that prints it (`moneyhub bank-key --show`, run on the server); the key itself never
+passes through the web process. The sync helper's heartbeat file
+(`helper.json`, below) carries a 12-character fingerprint of the key (a SHA-256 prefix) so the app can
+tell you which key you saved. If the key is missing but `bank.sqlite` already holds connections locked
+with one, the sync helper doesn't make a new key that could not open them: it waits for a saved copy to
+be brought back (below) or the key file to be put back, and refuses every other request meanwhile.
 
 The separation is enforced, not just advised:
 
@@ -284,13 +329,110 @@ The separation is enforced, not just advised:
 - `bank-key --out` and `MONEYHUB_BANK_KEY_FILE` refuse a path inside the data folder, after resolving
   links, so the key can't land on the volume the web app shares.
 - The web process opens `bank.sqlite` read-only, through a SQLite authorizer that allows only reads
-  and denies the encrypted token column.
+  and denies the encrypted token column and the saved bank keys.
 
 Under Docker, put bank settings in `.env.sync`, which only the sync service reads, never in `.env`,
 which every service reads. Better, give the key to the sync service as a file: `compose.bank-key.yaml`
 mounts `secrets/moneyhub_bank_key` into the sync service only (see
 [docs/bank-and-files.md](docs/bank-and-files.md)). `bank-token` reads a token from stdin and never
 echoes it.
+
+### Copies of the bank key
+
+So a reinstall that loses the bank key doesn't lose the bank connections, the owner can save a copy locked
+by a recovery code. Face ID and passkeys only sign in; they never lock or open a copy.
+
+- **The code.** The page makes 28 characters from a 32-symbol set (140 bits) with
+  `crypto.getRandomValues`, shows it with a Copy button, and sends it only after the owner ticks
+  **I saved this code**. It is never stored. One code at a time; a new one replaces the old in the app, but the old one still opens older backups.
+- **How it reaches the helper.** The page seals `{secret, nonce, ...}` to the helper's public key with
+  the same ECDH P-256 + HKDF-SHA256 + AES-256-GCM channel as [bank keys typed in the app](#bank-keys-typed-in-the-app).
+  The web process only relays the sealed request and refuses it unsealed. The nonce works once.
+- **The pairing code.** Anything that can write the data folder's `link/` can seal a request, so the
+  first code needs the pairing code the helper prints to its own log (`docker compose logs sync`), never
+  to the web side: 12 characters (60 bits), only its SHA-256 kept in the helper's own folder
+  (`MONEYHUB_SYNC_STATE_DIR`), good for 15 minutes, used once. A missing or expired one is replaced.
+- **Replacing the code** needs the current code, or the pairing code if it was lost. Whether a code
+  exists is decided by the helper's own record, not the bank data: `pairing.json` in its own folder,
+  outside the data volume, holding a hash of the copy it made, with an HMAC under the bank key. The current
+  code must open that copy. Only that copy is listed in the app and counts as saved.
+- **How the copy is made.** HKDF-SHA256 from the code (a random 32-byte salt per copy), then AES-256-GCM
+  bound to the key's fingerprint. Only the sealed copy is stored, in `bank.sqlite` (`key_copies`), so it
+  goes with backups. The web process's read-only view of `bank.sqlite` is denied the sealed column.
+- **Bringing it back** works only while the helper has no bank key and the bank data needs one. With the
+  helper's record still there, the code alone does it, and the key must be the one the record was
+  written under, so a key planted in the bank data is never adopted. With the record lost too (under
+  Docker, when the `bank-key` volume is gone), the pairing code is needed as well. The helper checks the
+  key has the stored fingerprint and opens the connections, writes its record, then the key file (`0600`,
+  new file only, outside the data folder). If anything fails after that, it exits with status 3 and starts
+  again clean. It prints the fingerprint to its log, and the app shows it, to compare with the one shown
+  when the code was saved.
+- **Wrong tries.** Every failed copy or restore request counts: 5 in 15 minutes, then the helper refuses
+  them until the window passes. The count is kept in memory, so a restart resets it.
+
+What it doesn't protect against:
+
+- **A leaked code.** The code plus a backup opens the bank connections. Keep it in a password manager,
+  not with backups.
+- **A web server that has been taken over** sees any recovery code or pairing code this page shows or
+  takes, including a new code the page makes for you. With either it can open the bank key, since it
+  already has the bank data, and it can save a code of its own in place of yours, so the code you wrote
+  down opens nothing while the app says "saved".
+- **A replaced code.** A new code doesn't make the old one harmless: the old code still opens older
+  backups and older copies of the bank data. If a code leaked, make a new bank key.
+- **Anyone who can write `link/` or the data volume** can use up the wrong tries, or delete the copy
+  (a denial of service, not a way in).
+- **Whoever can write the helper's own folder** (under Docker, only the sync service; without Docker, the
+  same user as the web app) can change its record. The HMAC under the bank key catches that while the key
+  is present.
+
+### Bank keys typed in the app
+
+**Connections** lets you enter a SimpleFIN setup token or Plaid keys. They go to the sync helper, never
+into the web process's storage:
+
+- The sync helper keeps a P-256 key pair, stored encrypted with the bank key. Every 30 seconds it
+  publishes the public half, a fresh nonce and a heartbeat in `helper.json`, in `MONEYHUB_HELPER_DIR`.
+  Under Compose that is the `helper` volume, mounted read-write only in the sync service and read-only in
+  the app, so no other service can put a key of its own there. Without Docker it is
+  `~/.config/plainbook/helper`, outside the data folder; see [known limits](#known-limits). Each time the
+  helper looks for setup requests it checks that the file still carries its own key; if not, it refuses
+  every waiting request and publishes its key again. The app offers key entry only while the heartbeat
+  is under 90 seconds old.
+- The app takes nothing else in that file on trust. The command it shows for printing the bank key is
+  one of two fixed strings (the helper only says whether it runs under Docker), and the fingerprint must
+  be 12 hex characters.
+- On a secure page (HTTPS, or `localhost`) the browser fetches the current public key and nonce, then
+  locks the keys and the nonce before sending them: a fresh ECDH P-256 key, HKDF-SHA256 salted with both
+  public keys, and AES-256-GCM, through WebCrypto. The web process checks the shape and size of the
+  locked blob (4 KB of keys at most) and writes it to `link/setup-<id>.json` (owner-only) for the sync
+  helper. It has no key that opens it.
+- On a plain `http://` page browsers don't offer WebCrypto, so the app asks first. If you choose to send
+  the keys to the server, the web process locks them the same way the moment they arrive, writes only
+  the locked blob, and keeps no copy; the keys are in its memory for that one request. The other choice
+  is to set them up from the command line.
+- The sync helper opens the blob and requires a nonce it published in the last 10 minutes and that
+  hasn't been used, so a copied blob can't be sent again. It checks the keys (it claims a SimpleFIN setup
+  token right away) and stores them encrypted in `source_settings`. Each record names its own row inside
+  the encryption, so a record copied over another one is refused. Only the outcome comes back, in
+  `link/setup-<id>.result.json`, which is deleted once the app reads it, or after 10 minutes. Keys never
+  come back.
+- The helper answers at most 4 requests at a time, and the web process refuses new ones while 8 are
+  waiting. Both read request and result files only if they are regular files of at most 64 KB, without
+  following links or waiting on a pipe.
+- Replacing saved keys needs the current ones too, so someone in a signed-in browser can't quietly point
+  a source you set up at their own Plaid account. The record of which sources were set up in the app,
+  with an HMAC of the current SimpleFIN token or Plaid secret keyed with the bank key, is kept in
+  `sources.json` beside the bank key (`MONEYHUB_SYNC_STATE_DIR`: the `bank-key` volume under Compose,
+  `~/.config/plainbook` otherwise), not in `bank.sqlite`. Deleting the saved keys from the bank data
+  doesn't remove it. `moneyhub bank-settings --forget` on the server, in the sync container under
+  Docker, clears both when the current keys are lost.
+- Keys in the sync helper's own settings always win: while `MONEYHUB_BANK_SOURCE` names a source, or its
+  keys are in the environment, the app shows it as **Set by server settings** and refuses to change it.
+- Key entry follows the same rules as every other change: signed in, the request token, the origin
+  check, and a 64 KB request limit.
+
+### Linking a bank with Plaid
 
 Linking a bank with Plaid passes some short-lived values through your browser and the web process.
 The web process writes the link request; the sync worker asks Plaid for a link token, which the
@@ -393,6 +535,10 @@ with 403, there is no wildcard scope, and a token can never hold a scope over th
 grants or the audit log. Account ids come back masked (`****last4`) unless every matching scope
 says `full`, and a masked grant cannot filter by account id at all.
 
+Tools that add up the whole household (`safe_to_spend`, `paycheck_plan`) need balances and bills
+read with no account or date limits. A narrower grant gets 403, because a total across every account
+would show money the grant can't see.
+
 Text that came from a merchant, a note or a label comes back in an `untrusted` field and never in a
 structured field, so an agent that copies it into a structured field is the one at fault.
 
@@ -437,6 +583,38 @@ Things a self-hoster should know, stated plainly:
   setups, not all of them.
 - **The web container can write the bank store's file.** The web process opens `bank.sqlite`
   read-only, but its container mounts the data volume read-write, as every service does.
+- **A source not yet set up can be set up by someone else first.** The helper's public key and nonce
+  are public by design, so a hijacked signed-in browser, or anything that can write the data folder's
+  `link/` (the web, jobs and photo-reader services, and plugins), can set up a source you haven't set up
+  yet, for example with their own Plaid keys. They could then read the one-time token of the next bank
+  you link through Plaid, which passes through the web process, and exchange it with their own keys.
+  Once a source is set up, replacing it needs its current keys. Set up the sources you use, or name them
+  in the sync helper's settings.
+- **Locking keys in the browser guards against leaks, not against the web process itself.** The
+  browser gets the helper's public key from the web process and runs the page that process serves. So
+  locking keys keeps them out of what the web process writes or lets slip: the `link/` files, its logs,
+  backups, and the jobs and photo-reader containers that share the data folder. A web process, or a
+  plugin in the app container, that is actively malicious can serve a page that sends it the keys before
+  they are locked, or hand the page a key of its own. Plugins are fully trusted for this reason.
+- **The setup code sits in the server log until a password exists.** Anyone who can read the log of a
+  fresh server can create its password. Make the password soon after the first start, or set one in the
+  settings.
+- **The bank-key copy's restore limit resets when the helper restarts.** It is kept in memory. The
+  codes are long enough that this doesn't make guessing practical. Anyone who can write `link/` can
+  also use the tries up and keep restores refused for a while.
+- **The pairing code sits in the sync helper's log.** Each one works for 15 minutes, and the helper prints
+  a fresh one whenever a request arrives with an expired code, so anyone who can read that log and write
+  `link/` can always get a live one and make a recovery code, the same as the owner.
+- **The browser trusts the key in `helper.json`.** Under Compose only the sync service can write it.
+  Whoever does manage to replace it gets the keys locked to it from then on: the helper notices on its
+  next check and refuses the waiting requests, but by then the keys have been exposed.
+- **Without Docker, the web app and the sync helper run as the same user.** The web process, and the
+  plugins it runs, can then read `~/.config/plainbook/bank.key` and change `helper.json` and
+  `sources.json`. Keeping those outside the data folder protects them from the photo reader and from
+  mistakes, not from code running as your user. Docker is the supported way to keep them apart.
+- **Bank keys sent from a plain `http://` page pass through the web process once**, in memory, and
+  travel the network unencrypted unless something else protects that link. Use HTTPS, `localhost` or
+  the command line to avoid both.
 - **Plaid's one-time link values pass through your browser and the web process.** The long-lived
   access token does not.
 - **Without `MONEYHUB_ORIGINS`, a password-protected install answers any host name.** Sign-in, the

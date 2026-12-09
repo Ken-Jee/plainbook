@@ -242,7 +242,7 @@ class ViewsStatic(ViewsFixture):
         self.assertNotIn("<script", html)
         self.assertIn("&lt;img", html)
         self.assertIn("Current total incomplete", html)
-        self.assertEqual(re.findall(r'href="([^"]+)"', html), ["#/more"])
+        self.assertEqual(re.findall(r'href="([^"]+)"', html), ["#/networth?at=accounts"])
 
     def test_a_card_error_renders_into_an_empty_box(self):
         _, block = self.block()
@@ -260,7 +260,7 @@ class ViewsStatic(ViewsFixture):
 
     def test_the_views_page_is_linked_and_actions_are_wired(self):
         js, block = self.block()
-        self.assertIn(f'data-href="#/views/{VIEW}"', js)
+        self.assertIn(f'"#/views/{VIEW}"', js)
         self.assertIn('state.route.tab.startsWith("views/")', js)
         self.assertIn('data-act="view-undo"', block)
         self.assertIn('data-act="view-reset"', block)

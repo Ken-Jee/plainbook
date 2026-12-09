@@ -1,6 +1,30 @@
 use serde_json::Value;
 use std::fmt::Write;
 
+/// The largest small state file (`link/`, `helper.json`) read, in bytes.
+pub const MAX_STATE_FILE: u64 = 64 * 1024;
+
+/// Reads a small JSON object written by another process: a regular file (links refused, a FIFO never
+/// waited on) of at most `MAX_STATE_FILE` bytes. Anything else reads as missing.
+pub fn read_state(path: &std::path::Path) -> Option<Value> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_STATE_FILE + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_STATE_FILE {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&raw).ok().filter(Value::is_object)
+}
+
 pub fn dumps(v: &Value) -> Vec<u8> {
     let mut out = String::with_capacity(4096);
     write(&mut out, v, (",", ":"));

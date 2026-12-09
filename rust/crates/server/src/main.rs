@@ -2,6 +2,7 @@ mod agent;
 mod widgets;
 mod assets;
 mod auth;
+mod first_run;
 mod identity;
 mod permission;
 mod cli;
@@ -17,6 +18,7 @@ mod shorthand;
 mod passkey;
 mod receipts;
 mod upload;
+mod file_upload;
 mod writes;
 
 use hub_store::config::Config;
@@ -66,10 +68,15 @@ are answered. Set MONEYHUB_PASSWORD to reach Plainbook from another device or th
     }
     let key = auth::load_key(&cfg.session_key()).map_err(|e| e.to_string())?;
     let assets = assets::Assets::load(&assets::dir()).map_err(|e| format!("static files: {e}"))?;
+    let sessions = auth::Sessions::new(key, &cfg, hub.identity.clone())?;
+    if sessions.mode() != "setup" {
+        first_run::clear_code(&cfg.data_dir);
+    }
     let app = Arc::new(http::App {
-        sessions: auth::Sessions::new(key, &cfg, hub.identity.clone())?,
+        sessions,
         limiter: auth::Limiter::new(6, 60.0),
         agent_limiter: auth::Limiter::new(cfg.agent_rate, 60.0),
+        setup_limiter: auth::Limiter::new(10, 60.0),
         passkeys: passkey::Passkeys::new(&cfg)?,
         hub: Mutex::new(hub),
         assets,
@@ -91,8 +98,11 @@ are answered. Set MONEYHUB_PASSWORD to reach Plainbook from another device or th
         let local = listener.local_addr().map_err(|e| e.to_string())?;
         println!(
             "Plainbook listening on http://{local} (assets v{}, auth={})",
-            app.assets.version, app.sessions.mode
+            app.assets.version, app.sessions.mode()
         );
+        if app.sessions.mode() == "setup" {
+            println!("{}", first_run::banner(&first_run::make_code(&app.cfg.data_dir)?));
+        }
         let router = axum::Router::new().fallback(http::handle).with_state(app);
         axum::serve(
             listener,

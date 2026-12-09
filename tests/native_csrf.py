@@ -61,9 +61,10 @@ class SessionRequests(unittest.TestCase):
                     ('/api/agents/tokens', {'label': 'Synthetic reader', 'scopes': [{'data_type': 'accounts', 'mode': 'read'}]}),
                     ('/api/receipts/tokens', {'label': 'Synthetic upload'}),
                     ('/api/passkeys/pin', {'pin': identity.PASSWORD}),
+                    ('/api/connections/plan', {'plan': 'unknown'}),
                 ):
                     before = {route: app.api('GET', route, cookie=cookie)
-                              for route in ('/api/agents/tokens', '/api/receipts/tokens', '/api/passkeys')}
+                              for route in ('/api/agents/tokens', '/api/receipts/tokens', '/api/passkeys', '/api/connections')}
                     self.assertEqual(request(app, 'POST', path, cookie, body)[0], 403)
                     self.assertEqual({route: app.api('GET', route, cookie=cookie) for route in before}, before)
                 upload_token = app.receipt(cookie)

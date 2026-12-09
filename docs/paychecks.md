@@ -20,8 +20,19 @@ pay. It adds the bills you entered yourself, then projects every future bill and
 dashboard, the calendar and the plan always show the same dates and amounts.
 
 Your paycheck is the largest regular deposit. You can also turn on another income, or enter one by
-hand. A twice-a-month or monthly payday that lands on a weekend moves to the Friday before. Bank
+hand.
+
+Some banks report pay as a transfer. Then Home, and **Bills › Paychecks**, ask **Is this your paycheck?** about a
+deposit from one payer that arrives on a regular payday in a steady amount. Choose **Yes** and those
+deposits count as your pay and income. Choose **No** and it isn't asked again. Transfers between your
+accounts, Zelle and the like, card payments, refunds and one-offs are never suggested. A twice-a-month or monthly payday that lands on a weekend moves to the Friday before. Bank
 holidays aren't taken into account.
+
+If none is found, or you choose **Pick them myself**, tick your pay deposits in **Pick your paychecks**.
+The app works out the payer, how often, the usual amount and the next payday from them, and **Save**
+counts every deposit from that payer as pay, past and future. If the ticks show no clear rhythm, you
+choose how often. **Enter it by hand** is there as a last resort. Home shows **Add your paycheck**
+until one is set.
 
 ## Change anything
 
@@ -41,4 +52,8 @@ or **Short**.
 
 The plan is one projection behind these endpoints: `GET /api/planner`, `POST /api/series-rules`,
 `POST /api/series-rules/{id}/undo|redo`, `POST /api/pay-series`, `PATCH /api/pay-series/{id}` and
-`POST /api/planner/carry`. When two changes overlap, the newest wins.
+`POST /api/planner/carry`. When two changes overlap, the newest wins. With no paycheck set,
+`GET /api/planner` carries `pay_suggestion`; `POST /api/pay-series` with its `match_key` confirms it, or
+with `"active": false` records No. `GET /api/pay-picks?ids=…&cadence=…` lists recent deposits and what the
+ticked ones add up to; `POST /api/pay-series` with `match_key`, `picks` (and `cadence` when they show no
+rhythm) saves it.

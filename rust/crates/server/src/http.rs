@@ -39,6 +39,9 @@ pub struct App {
     pub sessions: Sessions,
     pub limiter: Limiter,
     pub agent_limiter: Limiter,
+    /// Wrong first-run setup codes are only slowed down, per address and never from this computer: a 60-bit code
+    /// can't be guessed at that pace, and a lock would let anyone keep the owner from setting up a fresh server.
+    pub setup_limiter: Limiter,
     pub assets: Assets,
     pub passkeys: crate::passkey::Passkeys,
     pub log: bool,
@@ -251,6 +254,10 @@ pub async fn handle(
         let out = crate::upload::route(&app, &parts, &query, body).await;
         return finish(out, head, accept_gzip, hsts);
     }
+    if path == platform::intake::uploads::PATH && parts.method == Method::POST {
+        let out = crate::file_upload::route(&app, &parts, &query, body).await;
+        return finish(out, head, accept_gzip, hsts);
+    }
     let body = if !is_write(&parts.method) {
         BodyIn::None
     } else {
@@ -349,10 +356,14 @@ fn dispatch(app: &App, r: &Req) -> Out {
         return Out::json(200, &json!({"ok": true, "version": app.assets.version}));
     }
     if path == "/api/login" && r.method == Method::GET {
-        return Out::json(200, &json!({"auth": app.sessions.mode, "min_length": 8}));
+        let signed_in = app.sessions.valid(r.token().as_deref());
+        return Out::json(200, &json!({"auth": app.sessions.mode(), "min_length": 8, "signed_in": signed_in}));
     }
     if path == "/api/login" && r.method == Method::POST {
         return login(app, r);
+    }
+    if path == "/api/setup" && r.method == Method::POST {
+        return first_run(app, r);
     }
     if path == "/api/logout" && r.method == Method::POST {
         let _publication = match app.sessions.identity.publication_fence() {
@@ -470,6 +481,11 @@ fn too_many(wait: i64) -> Out {
 /// per-address lockout and the install-wide limit. A browser with a valid known-device cookie skips
 /// the install-wide limit but not its address's lock. The app lock is not held while hashing.
 pub fn password_attempt(app: &App, r: &Req, value: &str) -> Attempt {
+    attempt(app, r, || app.sessions.check_pin(value), "wrong password")
+}
+
+/// One password guess under the lockout rules above.
+fn attempt(app: &App, r: &Req, right: impl FnOnce() -> bool, wrong: &str) -> Attempt {
     let _one = crate::auth::lock(&app.sessions.hashing);
     let Ok(c) = app.sessions.identity.connection() else { return Attempt::Refused(Out::crash("OperationalError")) };
     app.sessions.prune(&c);
@@ -483,7 +499,7 @@ pub fn password_attempt(app: &App, r: &Req, value: &str) -> Attempt {
     if !app.limiter.allow(&r.ip) {
         return Attempt::Refused(Out::error(429, "too many attempts; wait a minute").with("retry-after", "60".into()));
     }
-    if app.sessions.check_pin(value) {
+    if right() {
         return match platform::credentials::clear(&c, &r.ip) {
             Ok(()) => Attempt::Right,
             Err(_) => Attempt::Refused(Out::crash("OperationalError")),
@@ -493,52 +509,76 @@ pub fn password_attempt(app: &App, r: &Req, value: &str) -> Attempt {
         .map(|wait| if known { platform::credentials::address_wait(&c, &r.ip) } else { wait });
     match failed {
         Ok(wait) if wait > 0 => {
-            eprintln!("Plainbook: wrong password from {}; password attempts from there wait {wait}s", r.ip);
+            eprintln!("Plainbook: {wrong} from {}; password attempts from there wait {wait}s", r.ip);
             Attempt::Refused(too_many(wait))
         }
         Err(_) => Attempt::Refused(Out::crash("OperationalError")),
         _ => {
-            eprintln!("Plainbook: wrong password from {}", r.ip);
+            eprintln!("Plainbook: {wrong} from {}", r.ip);
             Attempt::Wrong
         }
     }
 }
 
-fn login(app: &App, r: &Req) -> Out {
+/// The sign-in and first-run posts: same-site JSON only.
+fn public_post(r: &Req) -> Result<Map<String, Value>, Out> {
     if r.header("sec-fetch-site")
         .is_some_and(|s| !matches!(s.trim().to_lowercase().as_str(), "same-origin" | "none"))
     {
-        return Out::error(403, "cross-site request refused");
+        return Err(Out::error(403, "cross-site request refused"));
     }
     if !r
         .header("content-type")
         .unwrap_or("")
         .starts_with("application/json")
     {
-        return Out::error(415, "json only");
+        return Err(Out::error(415, "json only"));
     }
-    let value = match parse_body(&r.body) {
-        Err(e) => return Out::error(400, &e),
-        Ok(b) => match b.get("password").or_else(|| b.get("pin")) {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(_) => return Out::error(400, "the password must be a string"),
-        },
+    parse_body(&r.body).map_err(|e| Out::error(400, &e))
+}
+
+/// First run: the setup code proves the visitor can see the server; the password is kept only as a hash.
+fn first_run(app: &App, r: &Req) -> Out {
+    let body = match public_post(r) {
+        Ok(body) => body,
+        Err(out) => return out,
     };
-    if !app.sessions.no_auth {
-        match password_attempt(app, r, &value) {
-            Attempt::Right => {}
-            Attempt::Refused(out) => return out,
-            Attempt::Wrong => {
-                return Out::error(401, if app.sessions.mode == "password" { "wrong password" } else { "wrong PIN" });
-            }
-        }
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    if password.chars().count() < 8 {
+        return Out::error(400, "use at least 8 characters");
     }
+    if password.len() > 1024 {
+        return Out::error(400, "that password is too long");
+    }
+    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+    let _one = crate::auth::lock(&app.sessions.setting_up);
+    if app.sessions.mode() != "setup" {
+        return Out::error(409, "a password is set already; sign in");
+    }
+    let local = r.ip.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !local && !app.setup_limiter.allow(&r.ip) {
+        return Out::error(429, "too many attempts; wait a minute").with("retry-after", "60".into());
+    }
+    if !crate::first_run::check_code(&app.cfg.data_dir, code) {
+        eprintln!("Plainbook: wrong setup code from {}", r.ip);
+        return Out::error(401, "wrong setup code");
+    }
+    let made = platform::credentials::verifier(password).and_then(|hash| app.sessions.create_password(&app.cfg, hash));
+    if made.is_err() {
+        return Out::crash("OperationalError");
+    }
+    crate::first_run::clear_code(&app.cfg.data_dir);
+    eprintln!("Plainbook: a password was created in the app; first-run setup is closed");
+    signed_in(app, r, json!({"ok": true, "auth": "password"}))
+}
+
+/// A sign-in answer: the known-device cookie, then the session cookie.
+fn signed_in(app: &App, r: &Req, body: Value) -> Out {
     let _publication = match app.sessions.identity.publication_fence() {
         Ok(held) => held,
         Err(_) => return Out::crash("OperationalError"),
     };
-    let mut out = Out::json(200, &json!({"ok": true, "auth": app.sessions.mode}));
+    let mut out = Out::json(200, &body);
     if !app.sessions.no_auth {
         // Before the session cookie, so clients that keep only one Set-Cookie keep the session.
         match app.sessions.identity.connection().and_then(|c| app.sessions.device_token(&c)) {
@@ -550,6 +590,31 @@ fn login(app: &App, r: &Req) -> Out {
         Ok(token) => out.with("set-cookie", r.cookie(&token, false)),
         Err(_) => Out::crash("OperationalError"),
     }
+}
+
+fn login(app: &App, r: &Req) -> Out {
+    let body = match public_post(r) {
+        Ok(body) => body,
+        Err(out) => return out,
+    };
+    if app.sessions.mode() == "setup" {
+        return Out::error(409, "no password yet; create one first");
+    }
+    let value = match body.get("password").or_else(|| body.get("pin")) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Out::error(400, "the password must be a string"),
+    };
+    if !app.sessions.no_auth {
+        match password_attempt(app, r, &value) {
+            Attempt::Right => {}
+            Attempt::Refused(out) => return out,
+            Attempt::Wrong => {
+                return Out::error(401, if app.sessions.mode() == "password" { "wrong password" } else { "wrong PIN" });
+            }
+        }
+    }
+    signed_in(app, r, json!({"ok": true, "auth": app.sessions.mode()}))
 }
 
 fn write_body(app: &App, r: &Req) -> Result<Map<String, Value>, Out> {
@@ -702,6 +767,19 @@ fn route(app: &App, hub: &mut Hub, r: &Req, body: &Map<String, Value>, access: &
         })
         .run(hub, access);
     }
+    if m == "GET" && path == platform::intake::uploads::PATH {
+        return Protected::new(Some(Operation::Connections), |_, _| crate::file_upload::status(app, &r.query))
+            .run(hub, access);
+    }
+    if m == "GET" && path == "/api/connections/setup" {
+        return Protected::new(Some(Operation::Connections), |hub, _| {
+            let id = r.query.iter().find(|(k, _)| k == "id").map_or("", |(_, v)| v.as_str());
+            crate::hub::today_fail()
+                .and_then(|today| crate::connections::setup_status(&hub.ctx(today), id))
+                .map_or_else(fail, |(status, value)| Out::json(status, &value))
+        })
+        .run(hub, access);
+    }
     if let Some(handler) = crate::connections::select(m, path, body) {
         return handler.run(hub, access);
     }
@@ -716,6 +794,7 @@ pub fn route_template(path: &str) -> String {
     let id = |s: &&str| !s.is_empty();
     match segs.as_slice() {
         ["", "api", "receipts", w @ ("upload" | "tokens")] => return format!("/api/receipts/{w}"),
+        ["", "api", "files", "upload"] => return "/api/files/upload".into(),
         ["", "api", "receipts", "tokens", t, "revoke"] if id(t) => {
             return "/api/receipts/tokens/:id/revoke".into();
         }

@@ -18,7 +18,7 @@ impl From<String> for JobError {
         }
     }
 }
-fn epoch(value: &str) -> Option<f64> {
+pub(crate) fn epoch(value: &str) -> Option<f64> {
     let dt = views::dt::Dt::parse(value)?;
     let origin = views::dt::Dt::parse("1970-01-01T00:00:00+00:00")?;
     Some(dt.minus(&origin)? as f64 / 1_000_000.0)

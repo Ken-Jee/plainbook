@@ -90,8 +90,7 @@ class Modes(unittest.TestCase):
             self.cfg(password="seven77").validate()
         with self.assertRaises(SystemExit):
             self.cfg(password_hash="nonsense").validate()
-        with self.assertRaises(SystemExit):
-            self.cfg().validate()
+        self.assertTrue(self.cfg().validate(), "no password set: the first visit creates one")
         self.assertTrue(self.cfg(password=PW).validate())
         self.assertTrue(self.cfg(pin="4242").validate())
         self.assertTrue(self.cfg(no_auth=True).validate())

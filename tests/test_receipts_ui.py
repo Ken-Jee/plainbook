@@ -120,6 +120,33 @@ class FlagOn(_Demo):
         self.assertNotIn(self.ids["waiting"], [x["id"] for x in self.get("/api/receipts")["items"]])
 
 
+class DefaultOn(unittest.TestCase):
+    """A fresh install shows Receipts; MONEYHUB_RECEIPTS=0 (or false/no/off) hides it."""
+
+    def meta(self, env):
+        before = os.environ.pop("MONEYHUB_RECEIPTS", None)
+        try:
+            if env is not None:
+                os.environ["MONEYHUB_RECEIPTS"] = env
+            with tempfile.TemporaryDirectory() as d:
+                cfg = Config(bank_db=Path(d) / "money.sqlite", data_dir=Path(d) / "hub", pin=None, no_auth=True, bind="127.0.0.1", port=0)
+                h = Hub(cfg)
+                try:
+                    return h.handle("GET", "/api/meta", {}, None)[1]["receipts"], h.handle("GET", "/api/receipts", {}, None)[0]
+                finally:
+                    h.close()
+        finally:
+            os.environ.pop("MONEYHUB_RECEIPTS", None)
+            if before is not None:
+                os.environ["MONEYHUB_RECEIPTS"] = before
+
+    def test_receipts_are_on_unless_the_env_turns_them_off(self):
+        for env in (None, "", "1", "yes"):
+            self.assertEqual(self.meta(env), (True, 200), env)
+        for env in ("0", "false", "OFF", " no "):
+            self.assertEqual(self.meta(env), (False, 404), env)
+
+
 class FlagOff(_Demo):
     receipts = False
 

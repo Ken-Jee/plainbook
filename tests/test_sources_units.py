@@ -154,7 +154,7 @@ class SyncLogic(unittest.TestCase):
     def setUp(self):
         self.fake = fakeplaid.FakePlaid().start()
         self.tmp = tempfile.TemporaryDirectory()
-        self.env = mock.patch.dict(os.environ, {net.TEST_URL_ENV: self.fake.url, "HOME": self.tmp.name})
+        self.env = mock.patch.dict(os.environ, {net.LOOPBACK_TEST_FLAG: "1", net.TEST_URL_ENV: self.fake.url, "HOME": self.tmp.name})
         self.env.start()
         self.client = plaid.Plaid("sandbox", fakeplaid.CLIENT_ID, fakeplaid.SECRET)
         pub = self.client.sandbox_public_token("ins_109508")

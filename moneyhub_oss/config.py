@@ -21,6 +21,11 @@ def _networks(raw: str | None) -> tuple[str, ...]:
     return items or ("127.0.0.1/32", "::1/128")
 
 
+def receipts_on(raw: str | None) -> bool:
+    """Receipts are on unless MONEYHUB_RECEIPTS says off (0, false, no or off)."""
+    return (raw or "").strip().lower() not in ("0", "false", "no", "off")
+
+
 def _int_env(name: str, default: int, minimum: int) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
@@ -54,7 +59,7 @@ class Config:
     bind: str = field(default_factory=lambda: os.environ.get("MONEYHUB_BIND", "127.0.0.1"))
     port: int = field(default_factory=lambda: _int_env("MONEYHUB_PORT", 8151, 1))
     link_helper_env: str | None = field(default_factory=lambda: os.environ.get("MONEYHUB_LINK_HELPER") or None)
-    receipts: bool = field(default_factory=lambda: os.environ.get("MONEYHUB_RECEIPTS") == "1")
+    receipts: bool = field(default_factory=lambda: receipts_on(os.environ.get("MONEYHUB_RECEIPTS")))
     receipts_min_free_mb: int = field(default_factory=lambda: _int_env("MONEYHUB_RECEIPTS_MIN_FREE_MB", 5120, 0))
     statements: Path | None = None
     bank_source: str | None = field(default_factory=lambda: os.environ.get("MONEYHUB_BANK_SOURCE") or None)
@@ -98,6 +103,5 @@ class Config:
                 auth.parse_verifier(self.password_hash)
             except ValueError as e:
                 raise SystemExit(f"MONEYHUB_PASSWORD_HASH is not usable: {e}") from None
-        if not (self.pin or self.password or self.password_hash):
-            raise SystemExit("set MONEYHUB_PASSWORD (or _FILE), MONEYHUB_PIN, or MONEYHUB_NO_AUTH=1 on loopback")
+        # With none of these set, the first visit asks for a password (with a setup code from the server's log).
         return self

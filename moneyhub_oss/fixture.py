@@ -307,7 +307,7 @@ def fake_classifier(clusters: list[dict]) -> list[dict]:
         k = c["key"]
         base = k[:-3] if k.endswith("|in") else k
         cat, conf, what, kind = FAKE_CALLS.get(base, ("other", 0.3, "unknown merchant", "spend"))
-        items.append({"key": k, "category": cat, "confidence": conf, "what": what, "reason": "fixture", "kind": kind})
+        items.append({"key": k, "category": cat, "confidence": conf, "what": what, "reason": "", "kind": kind})
     return items
 
 

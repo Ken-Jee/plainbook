@@ -174,7 +174,10 @@ class Filters(AgentCase):
         self.assertEqual(st, 200)
         self.assertGreater(body["result"]["count"], 0)
         self.assertTrue(all(start <= i["date"] <= end for i in body["result"]["items"]))
-        self.assertTrue(all(i["account_id"] == query_mod.mask_account(fixture.CHK) for i in body["result"]["items"]))
+        with sqlite3.connect(self.money_db) as bank:
+            chk = query_mod.alias_account(fixture.CHK, {r[0] for r in bank.execute("SELECT account_id FROM accounts")})
+        self.assertEqual(chk, "****etic-2", "three synthetic accounts end in 'etic'; the checking account sorts second")
+        self.assertTrue(all(i["account_id"] == chk for i in body["result"]["items"]))
         st, body, _ = self.call(tok["token"], "search_transactions", {"query": "' OR 1=1 --"})
         self.assertEqual((st, body["result"]["count"]), (200, 0))
         st, _, _ = self.call(tok["token"], "search_transactions", {"from": "2030-06-01' OR '1'='1"})
@@ -189,6 +192,12 @@ class Filters(AgentCase):
         ids = [a["account_id"] for a in body["result"]["accounts"]]
         self.assertNotIn(fixture.CHK, ids)
         self.assertTrue(all(i.startswith("****") for i in ids))
+        self.assertEqual(len(set(ids)), len(ids), "each account gets its own masked id")
+        st, again, _ = self.call(masked["token"], "list_accounts")
+        self.assertEqual([a["account_id"] for a in again["result"]["accounts"]], ids, "masked ids are stable")
+        txns = self.issue("masked txns", [("transactions", "read")])
+        st, found, _ = self.call(txns["token"], "search_transactions", {"limit": 500})
+        self.assertTrue({i["account_id"] for i in found["result"]["items"]} <= set(ids), "transactions use the same masked ids")
         self.assertTrue(all(a["redaction"] == "masked" for a in body["result"]["accounts"]))
         full = self.issue("full", [("accounts", "read", (), None, None, "full")])
         st, body, _ = self.call(full["token"], "list_accounts")
@@ -253,6 +262,75 @@ class ReadTools(AgentCase):
                                 {"from": "2030-05-01", "to": "2030-05-31", "limit": 5})
         self.assertEqual(st, 200)
         self.assertTrue(all("2030-05-01" <= i["date"] <= "2030-05-31" for i in body["result"]["items"]))
+
+
+class PaycheckTools(AgentCase):
+    HOUSEHOLD = [("balances", "read"), ("bills", "read")]
+
+    def test_safe_to_spend_is_the_same_number_as_home(self):
+        tok = self.issue("safe", self.HOUSEHOLD)
+        st, body, _ = self.call(tok["token"], "safe_to_spend")
+        self.assertEqual(st, 200, body)
+        got = body["result"]
+        st, home, _ = self.req("GET", "/api/home")
+        self.assertEqual(st, 200)
+        safe = home["safe"]
+        self.assertIsNotNone(got["safe_cents"])
+        self.assertEqual((got["safe_cents"], got["available_cents"], got["bills_cents"], got["bills_count"], got["until"]),
+                         (safe["safe_cents"], safe["available_cents"], safe["bills_cents"], safe["bills_count"], safe["until"]))
+        self.assertEqual(got["safe_cents"], got["available_cents"] - got["bills_cents"])
+        self.assertEqual(len(got["bills"]), got["bills_count"])
+        self.assertEqual([b["untrusted"].get("label") for b in got["bills"]], [b["merchant"] for b in safe["bills"]])
+        for bill in got["bills"]:
+            self.assertEqual(set(bill), {"date", "amount_cents", "bill_cents", "covered_cents", "late", "estimate", "untrusted"})
+
+    def test_paycheck_plan_matches_the_paychecks_tab(self):
+        tok = self.issue("plan", self.HOUSEHOLD)
+        st, body, _ = self.call(tok["token"], "paycheck_plan")
+        self.assertEqual(st, 200, body)
+        got = body["result"]
+        st, plan, _ = self.req("GET", "/api/planner")
+        self.assertEqual(st, 200)
+        self.assertTrue(got["paychecks"], "the synthetic data has paydays")
+        self.assertEqual([(c["payday"], c["pay_cents"], c["bills_cents"], c["left_cents"], c["state"]) for c in got["paychecks"]],
+                         [(c["payday"], c["pay_cents"], c["bills_cents"], c["left_cents"], c["state"]) for c in plan["columns"]])
+        cur = got["this_paycheck"]
+        self.assertEqual((cur["until"], cur["now_cents"], cur["bills_cents"], cur["safe_cents"]),
+                         (plan["current"]["until"], plan["current"]["now_cents"], plan["current"]["bills_cents"],
+                          plan["current"]["safe_cents"]))
+        st, safe, _ = self.call(tok["token"], "safe_to_spend")
+        self.assertEqual(cur["safe_cents"], safe["result"]["safe_cents"])
+        for column in [cur, *got["paychecks"]]:
+            for bill in column["bills"]:
+                self.assertEqual(set(bill), {"date", "amount_cents", "kind", "category", "late", "estimate", "untrusted"})
+
+    def test_both_need_balances_and_bills_on_every_account_and_date(self):
+        order = ["safe_to_spend", "paycheck_plan"]
+        names = set(order)
+        narrow = {
+            "bills only": [("bills", "read")],
+            "balances only": [("balances", "read")],
+            "one account": [scopes.Scope("balances", "read", accounts=(fixture.CHK,)), scopes.Scope("bills", "read")],
+            "dated bills": [scopes.Scope("balances", "read"), scopes.Scope("bills", "read", date_from="2030-01-01")],
+        }
+        for label, specs in narrow.items():
+            with self.subTest(label):
+                tok = self.issue(label, specs)
+                st, listed, _ = self.req("GET", "/api/agent/v1/tools", headers=self.bearer(tok["token"]))
+                self.assertEqual(st, 200)
+                listed_names = {t["name"] for t in listed["tools"]}
+                for name in order:
+                    st, body, _ = self.call(tok["token"], name)
+                    self.assertEqual(st, 403, body)
+                    self.assertNotIn("result", body)
+                rows = self.audit_rows(tok["id"])
+                self.assertEqual([(r["tool"], r["allowed"]) for r in rows], [("safe_to_spend", 0), ("paycheck_plan", 0)])
+                if label in ("bills only", "balances only"):
+                    self.assertFalse(listed_names & names)
+        tok = self.issue("household", self.HOUSEHOLD)
+        st, listed, _ = self.req("GET", "/api/agent/v1/tools", headers=self.bearer(tok["token"]))
+        self.assertTrue(names <= {t["name"] for t in listed["tools"]})
+        self.assertEqual({t["mode"] for t in listed["tools"] if t["name"] in names}, {"read"})
 
 
 class OwnerStateReads(AgentCase):
@@ -359,7 +437,9 @@ class PartialScopes(AgentCase):
         self.assertEqual([b["id"] for b in body["result"]["bills"]], [ids[0]])
         only = self.issue("account bills", [scopes.Scope("bills", "read", accounts=(fixture.CHK,))])
         st, body, _ = self.call(only["token"], "list_bills")
-        self.assertEqual((st, body["result"]["bills"], body["result"]["count"]), (200, [], 0))
+        self.assertEqual(st, 200)
+        self.assertNotIn(ids[0], [b["id"] for b in body["result"]["bills"]])
+        self.assertEqual({b["origin"] for b in body["result"]["bills"]}, {"bank"})
 
 
 class Writes(AgentCase):
@@ -594,6 +674,16 @@ class Limits(AgentCase):
             self.assertEqual(entry["output"], tools.get(entry["name"]).output)
         for path in ("/tools", "/call/{tool}", "/openapi.json"):
             self.assertIn(path, body["paths"])
+
+
+class Registry(unittest.TestCase):
+    def test_the_rust_tool_files_are_the_python_registry(self):
+        root = Path(__file__).resolve().parents[1] / "rust/crates/platform/src"
+        self.assertEqual(json.loads((root / "openapi.json").read_text()), tools.openapi())
+        self.assertEqual(json.loads((root / "tools.json").read_text()),
+                         [{"name": t.name, "data_type": t.data_type, "mode": t.mode, "input_schema": t.input_schema,
+                           "output": t.output, "stub": t.stub, **({"also": list(t.also)} if t.also else {})}
+                          for t in tools.TOOLS.values()])
 
 
 class OpaqueToolNames(AgentCase):

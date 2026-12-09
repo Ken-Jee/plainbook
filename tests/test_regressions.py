@@ -47,8 +47,9 @@ class InsightsTellTheTruth(unittest.TestCase):
         tx = self.dataset()
         as_of = date(2030, 6, 15)
         ts = engine.true_spend(tx, TAX, as_of)
-        self.assertEqual(ts["totals"]["projection_parts"], {"bills_cents": 100000, "flexible_cents": int(20000 * 30 / 15)})
-        self.assertEqual(ts["totals"]["projection_cents"], 100000 + 40000)
+        # the one $200 shop is the whole of a typical month's flexible spending: a one-off, counted once, not doubled
+        self.assertEqual(ts["totals"]["projection_parts"], {"bills_cents": 100000, "flexible_cents": 20000})
+        self.assertEqual(ts["totals"]["projection_cents"], 100000 + 20000)
         self.assertIsNone(ts["nodes"]["rent"]["typical_to_day_cents"])
         self.assertEqual(ts["nodes"]["groceries"]["typical_to_day_cents"], 20000)
         ins = engine.insights(tx, [], [{"account_id": "chk", "type": "depository", "current_cents": 1}], as_of, TAX, ts, None)

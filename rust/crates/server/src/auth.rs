@@ -72,8 +72,11 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 
 pub struct Sessions {
     pub identity: crate::identity::Identity,
-    verifier: Option<String>,
-    pub mode: &'static str,
+    verifier: Mutex<Option<String>>,
+    /// "off", "pin", "password", or "setup" (first run: no password yet; see `first_run`).
+    mode: Mutex<&'static str>,
+    /// One first-run setup at a time.
+    pub setting_up: Mutex<()>,
     pub no_auth: bool,
     request_key: Vec<u8>,
     /// One password hash at a time: bounds memory (scrypt at 2^17 uses 128 MiB) and keeps lockout counts exact.
@@ -91,6 +94,7 @@ pub fn settle_credential(c: &rusqlite::Connection, mode: &str, cfg: &hub_store::
         .map_err(|e| e.to_string())?;
     let (fingerprint, verifier, same) = match (mode, cfg.password_hash.as_ref()) {
         ("off", _) => ("off".to_string(), None, stored.as_deref() == Some("off")),
+        ("setup", _) => ("setup".to_string(), None, stored.as_deref() == Some("setup")),
         ("password", Some(hash)) => {
             platform::credentials::parse(hash)
                 .map_err(|e| format!("MONEYHUB_PASSWORD_HASH is not usable: {e}"))?;
@@ -203,22 +207,43 @@ impl Sessions {
         if key.len() < 32 {
             return Err("session key must contain at least 32 bytes".into());
         }
+        let c = identity.connection()?;
+        // No sign-in in the server's settings: the password made in the app, or first-run setup.
+        let made = if crate::first_run::configured(cfg) {
+            // A sign-in in the server's settings wins, and the app's password is removed for good: if that setting
+            // is later emptied, the server asks for a new password with a setup code instead of quietly going back to
+            // an old one. Every sign-in made with the old password ends.
+            let gone = c.execute("DELETE FROM settings WHERE key=?", [crate::first_run::APP_PASSWORD_SETTING]).map_err(|e| e.to_string())?;
+            if gone > 0 {
+                crate::identity::revoke_all(&c, now_f() as i64)?;
+                eprintln!("Plainbook: sign-in is set in the server's settings, so the password made in the app was removed and everyone signed in with it was signed out");
+            }
+            None
+        } else {
+            use rusqlite::OptionalExtension;
+            c.query_row("SELECT value FROM settings WHERE key=?", [crate::first_run::APP_PASSWORD_SETTING], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+        };
+        let settled = hub_store::config::Config { password_hash: made.clone().or(cfg.password_hash.clone()), ..cfg.clone() };
         let mode = if cfg.no_auth {
             "off"
-        } else if cfg.password.is_some() || cfg.password_hash.is_some() {
+        } else if settled.password.is_some() || settled.password_hash.is_some() {
             "password"
-        } else {
+        } else if cfg.pin.is_some() {
             "pin"
+        } else {
+            "setup"
         };
-        let c = identity.connection()?;
-        let (verifier, changed) = settle_credential(&c, mode, cfg)?;
+        let (verifier, changed) = settle_credential(&c, mode, &settled)?;
         if changed {
             eprintln!("Plainbook: the sign-in password changed, so every existing sign-in was ended");
         }
         let sessions = Sessions {
             identity,
-            verifier,
-            mode,
+            verifier: Mutex::new(verifier),
+            mode: Mutex::new(mode),
+            setting_up: Mutex::new(()),
             no_auth: cfg.no_auth,
             request_key: key,
             hashing: Mutex::new(()),
@@ -246,9 +271,32 @@ impl Sessions {
         self.identity.issue()
     }
 
+    pub fn mode(&self) -> &'static str {
+        *lock(&self.mode)
+    }
+
+    /// First run: keeps the hash of the password made in the app and switches to password sign-in. The caller
+    /// holds `setting_up` and has checked the setup code.
+    pub fn create_password(&self, cfg: &hub_store::config::Config, hash: String) -> Result<(), String> {
+        let c = self.identity.connection()?;
+        c.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [crate::first_run::APP_PASSWORD_SETTING, hash.as_str()],
+        )
+        .map_err(|e| e.to_string())?;
+        let settled = hub_store::config::Config { password_hash: Some(hash), ..cfg.clone() };
+        let (verifier, _) = settle_credential(&c, "password", &settled)?;
+        *lock(&self.verifier) = verifier;
+        *lock(&self.mode) = "password";
+        Ok(())
+    }
+
     pub fn resolve(&self, token: Option<&str>) -> Result<crate::identity::AccessContext,String> {
         if self.no_auth {
             return self.identity.ready(&self.identity.connection()?);
+        }
+        if self.mode() == "setup" {
+            return Err("sign in".into());
         }
         self.identity.resolve(token.ok_or("sign in")?)
     }
@@ -345,9 +393,8 @@ impl Sessions {
     }
 
     pub fn check_pin(&self, pin: &str) -> bool {
-        self.verifier
-            .as_ref()
-            .is_some_and(|v| platform::credentials::check(pin, v))
+        let verifier = lock(&self.verifier).clone();
+        verifier.is_some_and(|v| platform::credentials::check(pin, &v))
     }
 }
 

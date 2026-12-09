@@ -137,7 +137,7 @@ class Widgets(unittest.TestCase):
             cookie=self.cookie, status=201)
         value = self.snapshot(grant['token'])
         self.assertEqual(value['scope'][0]['redaction'], 'masked')
-        self.assertEqual(value['scope'][0]['accounts'], ['****etic'])
+        self.assertEqual(value['scope'][0]['accounts'], ['****etic-2'])  # three synthetic ids end in 'etic'; checking sorts second
         self.assertNotIn('acc_chk_synthetic', json.dumps(value))
         self.assertEqual(value['safe_to_spend']['status'], 'unavailable')
         OBSERVATIONS.append({'case': 'masked scope metadata excludes raw selected account identifiers', 'masked': True})

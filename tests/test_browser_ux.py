@@ -4,6 +4,7 @@ import os
 import statistics
 import tempfile
 import threading
+import time
 import unittest
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -65,6 +66,7 @@ class _Server(unittest.TestCase):
         root = Path(cls.tmp.name)
         os.environ["MONEYHUB_TODAY"] = AS_OF
         c = fixture.build(root / "money.sqlite", date.fromisoformat(AS_OF))
+        cls.edit_bank(root / "money.sqlite")
         cfg = Config(bank_db=root / "money.sqlite", data_dir=root / "hub", pin=None, no_auth=True, bind="127.0.0.1", port=0)
         cls.srv = make_server(cfg)
         fixture.seed_hub(cls.srv.app.hub, c["payday_anchor"])
@@ -75,6 +77,10 @@ class _Server(unittest.TestCase):
             cls.srv.server_close()
         else:
             threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def edit_bank(cls, path):
+        pass
 
     @classmethod
     def tearDownClass(cls):
@@ -426,6 +432,8 @@ class ConnectionsFakeLink(_Server):
         from dataclasses import replace
         super().setUpClass()
         cls.srv.app.hub.cfg = replace(cls.srv.app.hub.cfg, link_helper_env="1") if hasattr(cls.srv.app.hub.cfg, "link_helper_env") else cls.srv.app.hub.cfg
+        if hasattr(cls, "_native_cfg"):
+            cls._native_cfg = cls.srv.app.hub.cfg
         from tests.fakelink import FakeHelper
         cls.helper = FakeHelper(cls.srv.app.hub.cfg.data_dir, cls.srv.app.hub.cfg.bank_db, step=0.2)
         cls.helper.start()
@@ -441,17 +449,25 @@ class ConnectionsFakeLink(_Server):
             n0 = sum(len(i["accounts"]) for i in self.api("GET", "/api/connections")["institutions"])
             page.goto(self.base + "/#/connections"); page.wait_for_selector(".card.bank")
             self.assertEqual(len(page.query_selector_all(".card.bank .list .row")), n0)
-            self.assertEqual(page.get_attribute(".card.add-bank", "aria-disabled"), "true")
-            self.assertIn("Cost not confirmed yet", page.inner_text(".card.add-bank"))
+            self.assertIsNone(page.get_attribute(".card.add-bank", "aria-disabled"), "no plan yet does not block Add a bank")
+            self.assertIn("Choose your Plaid plan", page.inner_text(".card.add-bank"))
             self.assertFalse(page.is_disabled(".card.bank [data-mode=add_accounts]"))
-            page.click(".card.add-bank"); page.wait_for_selector("#toast.show")
-            self.assertIn("Cost not confirmed yet", page.inner_text("#toast"))
-            self.assertIsNone(page.query_selector("#add-bank-go"))
-            from moneyhub_oss import connections as conns, hubdb
-            hubdb.set_setting(self.hub.hub, conns.COST_SETTING, '{"plaid_plan": "trial", "production_items_used": 1, "recorded_at": "2000-01-01T00:00:00+00:00"}')
-            self.hub._bump()
-            page.reload(); page.wait_for_selector(".card.bank")
-            self.assertIsNone(page.get_attribute(".card.add-bank", "aria-disabled"))
+            page.click(".card.add-bank"); page.wait_for_selector("select#plaid-plan")
+            self.assertEqual(page.inner_text("label[for=plaid-plan]"), "Your Plaid plan")
+            self.assertEqual(page.eval_on_selector_all("#plaid-plan option:not([disabled])", "os => os.map(o => o.textContent)"),
+                             ["Trial", "Pay as you go", "Growth", "Custom", "Not sure"])
+            self.assertFalse(page.is_visible("#plan-items"), "the count is asked only for Trial")
+            page.select_option("#plaid-plan", "trial")
+            self.assertEqual(page.inner_text("label[for=plan-items]"), "Banks already connected on this Plaid account")
+            self.assertEqual(page.input_value("#plan-items"), "0")
+            page.fill("#plan-items", "1"); page.click(".sheet button[type=submit]")
+            page.wait_for_selector("#add-bank-go")
+            self.assertIn("Free on your Plaid Trial plan", page.inner_text(".sheet .cost"))
+            self.assertIn("(1 used;", page.inner_text(".sheet .cost"))
+            self.assertIn("Your Plaid plan: Trial", page.inner_text(".sheet"))
+            self.assertTrue(page.is_disabled("#add-bank-go"))
+            page.click(".sheet [data-act=close]"); page.reload(); page.wait_for_selector(".card.bank")
+            self.assertIn("free on the Trial plan · 1 of 10 used", page.inner_text(".card.add-bank"))
             self.assertTrue(page.query_selector(".card.bank .mono") and page.query_selector(".card.bank .spill"))
             page.click(".card.bank [data-mode=add_accounts]")
             page.wait_for_url("**/connect?id=**"); page.wait_for_selector("#open-plaid")
@@ -465,16 +481,178 @@ class ConnectionsFakeLink(_Server):
             page.click("[data-sheet=add-bank]"); page.wait_for_selector("#add-bank-go")
             self.assertTrue(page.is_disabled("#add-bank-go"))
             self.assertIn("Free on your Plaid", page.inner_text(".sheet"))
+            page.click("#change-plan"); page.wait_for_selector("select#plaid-plan")
+            self.assertEqual(page.input_value("#plaid-plan"), "trial")
+            page.select_option("#plaid-plan", "unknown"); page.click(".sheet button[type=submit]")
+            page.wait_for_selector("#add-bank-go")
+            warning = "We can't estimate what Plaid will charge for another bank because your plan isn't known."
+            self.assertIn(warning, page.inner_text(".sheet .cost"))
+            self.assertIn("Your Plaid plan: Not sure", page.inner_text(".sheet"))
             page.click("label[for=cost-ok]"); page.click("#add-bank-go")
             page.wait_for_url("**/connect?id=**"); page.click("#open-plaid"); page.wait_for_selector("#fake-ok"); page.click("#fake-ok")
             page.wait_for_url("**/#/connections", timeout=30000)
             page.wait_for_function("() => document.querySelectorAll('.card.bank').length >= 2", timeout=20000)
             row = self.hub.hub.execute("SELECT mode, cost_confirmed_at, cost_text FROM link_requests WHERE mode='add_bank'").fetchone()
             self.assertTrue(row and row[1] and row[2], "your tap and the cost he saw are recorded")
-            self.assertTrue(row[2].startswith("Free on your Plaid Trial plan") and "(1 used;" in row[2], row[2])
+            self.assertTrue(row[2].startswith(warning), row[2])
             self.assertFalse(page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth + 1"))
             ctx.close(); b.close()
         self.assertEqual(errors, [])
+
+
+@unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
+class FileUploadUI(_Server):
+    """Upload a bank file from Connections through to the counts, with the jobs worker run by hand."""
+
+    def worker(self):
+        import subprocess
+        cfg = self.srv.app.hub.cfg
+        binary = os.environ.get("MONEYHUB_TEST_NATIVE_BIN")
+        if not binary:
+            from moneyhub_oss.intake import uploads
+            return uploads.run(cfg)
+        (Path(cfg.data_dir) / "schedule.json").unlink(missing_ok=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MONEYHUB_")}
+        env.update(MONEYHUB_BANK_DB=str(cfg.bank_db), MONEYHUB_DATA_DIR=str(cfg.data_dir), MONEYHUB_NO_AUTH="1",
+                   MONEYHUB_NOTIFIER="none", MONEYHUB_TODAY=AS_OF)
+        subprocess.run([binary, "schedule", "--once", "--jobs", "uploads"], env=env, check=True, capture_output=True, timeout=120)
+
+    def test_upload_a_bank_file_and_pick_a_layout(self):
+        banks = Path(__file__).parent / "data" / "banks"
+        import json
+        from datetime import datetime, timezone
+        at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()  # a worker is running, so the app leaves files to it
+        (Path(self.srv.app.hub.cfg.data_dir) / "schedule.json").write_text(json.dumps({"jobs": {"uploads": {"at": at}}}))
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p)
+            page.goto(self.base + "/#/connections"); page.wait_for_selector(".card.add-file")
+            n0 = len(page.query_selector_all(".card.bank"))
+            self.assertEqual(page.get_attribute(".card.add-bank", "aria-disabled"), "true", "no link helper: Add a bank is off")
+            self.assertIsNone(page.get_attribute(".card.add-file", "aria-disabled"), "upload works without Plaid")
+            page.click(".card.add-file"); page.wait_for_selector("#bf-file")
+            self.assertIn("usually under Statements or Export", page.inner_text(".sheet"))
+            page.set_input_files("#bf-file", str(banks / "ofx-qfx" / "statement.ofx"))
+            page.click(".sheet button[type=submit]")
+            page.wait_for_selector("[data-file-busy=queued]:has-text('Importing')")
+            self.worker()
+            page.wait_for_selector("[data-file-done]", timeout=15000)
+            self.assertEqual(page.inner_text("[data-file-done]"), "39 transactions added · 0 already here · 1 account")
+            page.wait_for_function("(n) => document.querySelectorAll('.card.bank').length > n", arg=n0, timeout=15000)
+            page.click("[data-file-again]"); page.wait_for_selector("#bf-file")
+            page.set_input_files("#bf-file", str(banks / "bank-no-header" / "statement.csv"))
+            page.click(".sheet button[type=submit]"); page.wait_for_selector("[data-file-busy=queued]")
+            self.worker()
+            page.wait_for_selector("[data-file-error]", timeout=15000)
+            self.assertIn("couldn't tell how this CSV is laid out", page.inner_text("[data-file-error]"))
+            self.assertIn("Positional no header", page.eval_on_selector_all("#bf-preset option", "os => os.map(o => o.textContent)"))
+            page.select_option("#bf-preset", "positional-no-header")
+            page.click(".sheet button[type=submit]"); page.wait_for_selector("[data-file-busy=queued]")
+            self.worker()
+            page.wait_for_selector("[data-file-done]", timeout=15000)
+            self.assertIn("39 transactions added", page.inner_text("[data-file-done]"))
+            self.assertEqual(errors, [])
+            b.close()
+
+
+@unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
+class SimpleFinSetupUI(_Server):
+    """Connect with SimpleFIN on Connections: the token sealed in the page (or, on plain http, sent to be sealed on
+    the server), opened by the real sync helper, claimed at a stand-in bridge, and its accounts synced."""
+
+    @classmethod
+    def setUpClass(cls):
+        import base64
+        from tests.test_sources_simplefin import FakeBridge
+        super().setUpClass()
+        cls.bridge = FakeBridge().start()
+        cls.token = base64.urlsafe_b64encode(f"{cls.bridge.url}/simplefin/claim/demo".encode()).decode().rstrip("=")
+        cfg = cls.srv.app.hub.cfg
+        from unittest import mock
+        keys = Path(cls.tmp.name) / "keys"
+        own = {"MONEYHUB_BANK_KEY_FILE": str(keys / "bank.key"), "MONEYHUB_SYNC_STATE_DIR": str(keys),
+               "MONEYHUB_HELPER_DIR": str(Path(cls.tmp.name) / "helper"), "MONEYHUB_DATA_DIR": str(cfg.data_dir),
+               "MONEYHUB_TEST_LOOPBACK_BANKS": "1"}
+        cls.env = mock.patch.dict(os.environ, own)
+        cls.env.start()
+        binary = os.environ.get("MONEYHUB_TEST_NATIVE_BIN")
+        cls.stop, cls.proc = threading.Event(), None
+        if binary:
+            import subprocess
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MONEYHUB_")}
+            env.update(own, MONEYHUB_BANK_DB=str(cfg.bank_db), MONEYHUB_NOTIFIER="none", HOME=cls.tmp.name)
+            cls.proc = subprocess.Popen([binary, "sync", "--watch"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            from moneyhub_oss import cli
+            from moneyhub_oss.sources import setup
+            helper = setup.Helper(cfg)
+
+            def run():
+                while not cls.stop.wait(0.3):
+                    for source in helper.tick():
+                        cli._sync_once(cfg, source)
+            threading.Thread(target=run, daemon=True).start()
+        deadline = time.monotonic() + 30
+        while not (Path(cls.tmp.name) / "helper" / "helper.json").exists():
+            assert time.monotonic() < deadline, "the sync helper did not start"
+            time.sleep(0.2)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop.set()
+        if cls.proc:
+            cls.proc.terminate(); cls.proc.wait(10)
+        cls.env.stop()
+        cls.bridge.stop()
+        super().tearDownClass()
+
+    def test_connect_with_simplefin_then_replace_the_token_from_plain_http(self):
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p)
+            page.goto(self.base + "/#/connections"); page.wait_for_selector(".card.add-sf")
+            self.assertIsNone(page.get_attribute(".card.add-sf", "aria-disabled"), "the helper is running")
+            self.assertIn("A paid bridge service, run by someone else", page.inner_text(".card.add-sf"))
+            page.click(".card.bank-key"); page.wait_for_selector("#bk-code")
+            page.click("summary:has-text('Or copy the key on your server')")
+            self.assertEqual(page.input_value("#bk-cmd"), "moneyhub bank-key --show")
+            page.click("#bk-saved"); page.wait_for_selector(".card.add-sf")
+            page.wait_for_function("() => !document.querySelector('.card.bank-key')")
+            page.click(".card.add-sf"); page.wait_for_selector("#k-setup_token")
+            self.assertIn("SimpleFIN Bridge is a paid service run by someone else", page.inner_text(".sheet"))
+            self.assertEqual(page.query_selector_all(".key-via"), [], "a secure page seals without asking")
+            page.click(".key-how summary")
+            self.assertIn("The web server only passes the locked keys on", page.inner_text(".key-how"))
+            page.fill("#k-setup_token", self.token); page.click(".sheet button[type=submit]")
+            page.wait_for_selector("[data-keys-done]", timeout=30000)
+            self.assertIn("SimpleFIN is connected", page.inner_text("[data-keys-done]"))
+            page.click(".sheet [data-act=close]")
+            deadline = time.monotonic() + 30
+            while not page.query_selector(".card.bank:has-text('Demo Bank')"):
+                self.assertLess(time.monotonic(), deadline, "the SimpleFIN accounts never arrived")
+                page.wait_for_timeout(500); page.reload(); page.wait_for_selector(".card.add-sf")
+            self.assertIn("Connected", page.inner_text(".card.add-sf"))
+            claims = self.bridge.claims
+            plain = ctx.new_page()
+            plain.on("pageerror", lambda e: errors.append(str(e)))
+            plain.add_init_script("Object.defineProperty(window, 'isSecureContext', { value: false })")
+            plain.goto(self.base + "/#/connections"); plain.wait_for_selector(".card.add-sf")
+            plain.click(".card.add-sf"); plain.wait_for_selector(".key-via")
+            self.assertIn("Send the keys to your server to lock them there", plain.inner_text(".key-via"))
+            plain.check(".key-via input[value=cli]")
+            self.assertTrue(plain.is_disabled(".sheet button[type=submit]"))
+            self.assertTrue(plain.is_visible("[data-key-cli]"))
+            plain.check(".key-via input[value=server]")
+            plain.fill("#k-setup_token", self.token); plain.fill("#k-current", "not the old one")
+            plain.click(".sheet button[type=submit]")
+            plain.wait_for_selector("[data-keys-error]", timeout=30000)
+            self.assertIn("enter the current ones too", plain.inner_text("[data-keys-error]"))
+            plain.click("[data-keys-again]"); plain.wait_for_selector(".key-via")
+            plain.check(".key-via input[value=server]")
+            plain.fill("#k-setup_token", self.token); plain.fill("#k-current", self.token)
+            plain.click(".sheet button[type=submit]")
+            plain.wait_for_selector("[data-keys-done]", timeout=30000)
+            self.assertEqual(self.bridge.claims, claims + 1)
+            self.assertEqual(errors, [])
+            b.close()
 
 
 class _InkAndPaper:
@@ -520,7 +698,7 @@ class InkAndPaperWebKit(_InkAndPaper, _Server):
 
 class _LinkTargets:
     engine = "chromium"
-    SCREENS = ["#/dashboard", "#/transactions?category=dining", "#/spending", "#/spending?month=2030-05", "#/recurring", "#/more", "#/checks",
+    SCREENS = ["#/dashboard", "#/transactions?category=dining", "#/spending", "#/spending?month=2030-05", "#/recurring", "#/more", "#/networth", "#/checks",
                "#/category?id=dining.restaurants", "#/category?id=dining&month=2030-05", "#/merchant?key=streamflix",
                "#/transactions", "#/spending?view=plan", "#/recurring?view=list", "#/recurring?view=subs", "#/recurring?view=all",
                "#/connections", "#/categories", "#/account?id=acc_chk_synthetic", "#/merchant?key=sunshine%20power"]
@@ -626,7 +804,7 @@ class _ControlTargets(_LinkTargets):
         let lo = cx, hi = cx; while (lo > cx - 60 && hit(lo - 0.5)) lo -= 0.5; while (hi < cx + 60 && hit(hi + 0.5)) hi += 0.5;
         return hi - lo + 0.5; }"""
     SIZES = """([sel, scope, tall, wide]) => { const root = scope ? document.querySelector(scope) : document;
-        const band = document.querySelector('.view > .band'), sticky = !scope && band && getComputedStyle(band).position === 'sticky' ? band : null;
+        const band = scope ? document.querySelector(scope + ' > .sheet-head') : document.querySelector('.view > .band'), sticky = band && getComputedStyle(band).position === 'sticky' ? band : null;  // rows scroll under a pinned band or sheet title
         const sr = scope ? root.getBoundingClientRect() : null;  // a sheet scrolls inside itself: measure what it shows
         const top = scope ? Math.max(0, sr.top) : document.querySelector('.top').getBoundingClientRect().bottom;
         const tabs = scope ? Math.min(innerHeight, sr.bottom) : document.querySelector('.tabs').getBoundingClientRect().top;
@@ -639,14 +817,14 @@ class _ControlTargets(_LinkTargets):
           const c = r.top + r.height / 2;  // its 44 px pad must be clear of the header and the tab bar too (measured at another scroll)
           const visibleTop = sticky && !sticky.contains(a) ? Math.max(top, sticky.getBoundingClientRect().bottom) : top;
           if (!scope && !fixed && (Math.min(r.top, c - 22) < visibleTop || Math.max(r.bottom, c + 22) > tabs)) continue;
-          if (scope && (r.top < top || r.bottom > tabs)) continue;
+          if (scope && (r.top < visibleTop || r.bottom > tabs)) continue;
           if (getComputedStyle(a).visibility === 'hidden') continue;
           out.push([(a.getAttribute('aria-label') || a.textContent || a.placeholder || a.tagName).trim().replace(/\\s+/g, ' ').slice(0, 40), tall(a), wide(a)]);
         }
         return out; }"""
     OVERLAP_ALL = """(scope) => {
         const root = scope ? document.querySelector(scope) : document;
-        const band = document.querySelector('.view > .band'), sticky = !scope && band && getComputedStyle(band).position === 'sticky' ? band : null;
+        const band = scope ? document.querySelector(scope + ' > .sheet-head') : document.querySelector('.view > .band'), sticky = band && getComputedStyle(band).position === 'sticky' ? band : null;  // rows scroll under a pinned band or sheet title
         const CTRL = 'a[href], button, summary, input, select, textarea, [data-href], [data-sheet], [data-nav], [data-act], [data-teach], .chip';
         const hidden = (e) => { for (let d = e.closest('details'); d; d = d.parentElement && d.parentElement.closest('details')) { if (!d.open && !(d.querySelector(':scope > summary') || { contains: () => false }).contains(e)) return true; } return false; };
         const clip = (e) => { let r = e.getBoundingClientRect(), x0 = r.left, y0 = r.top, x1 = r.right, y1 = r.bottom;
@@ -672,7 +850,7 @@ class _ControlTargets(_LinkTargets):
           }
         }
         return out; }"""
-    SHEETS = [("#/dashboard", "[data-card=safe] .db-label .info"), ("#/dashboard", "#asof"), ("#/dashboard", "#checks-badge"), ("#/transactions", ".row[data-sheet=txn]"),
+    SHEETS = [("#/dashboard", "[data-card=safe] .db-label .info"), ("#/dashboard", "#settings-btn"), ("#/dashboard", "#asof"), ("#/spending", ".row[data-sheet=reconcile]"), ("#/transactions", ".row[data-sheet=txn]"),
               ("#/merchant?key=streamflix", "[data-teach-open]"), ("#/spending", ".sp-row .info"), ("#/recurring", "[data-sheet=paydays]"),
               ("#/dashboard", "[data-card=net-worth] [data-sheet=net-worth]")]
 
@@ -804,7 +982,9 @@ class _Figures:
                 self.assertEqual(page.inner_text(".mover .eyebrow").strip().lower(), mm.group(1).lower())
             rec = self.api("GET", "/api/recurring"); sm = rec["summary"]
             self.go(page, "#/recurring", ".coming")
-            self.assertEqual(self.txt(page, "[data-k=bills-month] .stat-mo"), money_cents(sm["bills_monthly_cents"]))
+            added = sum(b.get("amount_cents") or 0 for b in rec["bills"] if not b["matched"] and b.get("active") is not False
+                        and not b.get("ended") and b.get("kind") != "subscription")
+            self.assertEqual(self.txt(page, "[data-k=bills-month] .stat-mo"), money_cents(sm["bills_monthly_cents"] + added))
             self.assertEqual(self.txt(page, "[data-k=subs] .stat-mo"), money_cents(sm["subs_monthly_cents"]))
             self.assertIn(f"Subscriptions · {sm['subs_count']}", self.txt(page, "[data-k=subs]"))
             self.go(page, "#/recurring?view=list", ".hero-card .hero")
@@ -815,11 +995,11 @@ class _Figures:
             self.assertEqual(self.txt(page, "[data-k=subs-month]"), money_cents(sm["subs_monthly_cents"]) + " a month")
             self.assertEqual(self.txt(page, "[data-k=subs-count]"), str(sm["subs_count"]))
             ac = self.api("GET", "/api/accounts"); u = ac["utilization"]; anw = ac["net_worth"]
-            self.go(page, "#/more", ".hero-card .hero")
+            self.go(page, "#/networth", ".hero-card .hero")
             self.assertEqual(self.txt(page, ".hero-card .hero"), money0(anw["total_cents"]))
-            self.go(page, "#/more", ".mo-accts[data-group='Cash']")
+            self.go(page, "#/networth", ".mo-accts[data-group='Cash']")
             self.assertIn(money0(anw["cash_cents"]), self.txt(page, ".eyebrow-row:has(+ .mo-accts[data-group='Cash'])"))
-            self.go(page, "#/more", ".mo-accts[data-group='Credit cards']")
+            self.go(page, "#/networth", ".mo-accts[data-group='Credit cards']")
             self.assertIn(money0(anw["cards_cents"]), self.txt(page, ".eyebrow-row:has(+ .mo-accts[data-group='Credit cards'])"))
             if u["cards"]:
                 self.assertEqual(self.txt(page, ".nw-utilization .total"), f"{u['pct']}%")
@@ -868,7 +1048,7 @@ class FiguresWebKit(_Figures, _Server):
 class _Layout:
     engine = "chromium"
     ROUTES = _LinkTargets.SCREENS
-    SHEETS = [("#/dashboard", "[data-card=safe] .db-label .info"), ("#/dashboard", "#asof"), ("#/transactions", ".row[data-sheet=txn]"), ("#/dashboard", "#checks-badge"),
+    SHEETS = [("#/dashboard", "[data-card=safe] .db-label .info"), ("#/dashboard", "#settings-btn"), ("#/dashboard", "#asof"), ("#/transactions", ".row[data-sheet=txn]"), ("#/spending", ".row[data-sheet=reconcile]"),
               ("#/dashboard", "[data-sheet=changed]")]
     CHECK = """(sheet) => {
         const out = [];

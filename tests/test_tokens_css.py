@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "moneyhub_oss" / "static"
 TOK = json.loads((ROOT / "design" / "tokens" / "tokens.json").read_text())
 TCSS = (STATIC / "tokens.css").read_text()
-FRONT = ("app.css", "charts.css", "app.js", "charts.js", "catsearch.js", "connect.js", "index.html", "connect.html", "sw.js")
+FRONT = ("app.css", "charts.css", "app.js", "charts.js", "catsearch.js", "seal.js", "connect.js", "index.html", "connect.html", "sw.js")
 CSS_NAMED = dict(x.split("=") for x in (
     "aliceblue=F0F8FF antiquewhite=FAEBD7 aqua=00FFFF aquamarine=7FFFD4 azure=F0FFFF beige=F5F5DC bisque=FFE4C4 black=000000 "
     "blanchedalmond=FFEBCD blue=0000FF blueviolet=8A2BE2 brown=A52A2A burlywood=DEB887 cadetblue=5F9EA0 chartreuse=7FFF00 "
@@ -176,7 +176,7 @@ class TokensCss(unittest.TestCase):
                                                        ("transactions", "Activity"), ("more", "More")])
         self.assertTrue(all(h == t for h, t, _ in tabs))
         js = (STATIC / "app.js").read_text()
-        self.assertIn('const OLD_TABS = { home: "dashboard", activity: "transactions", spend: "spending", bills: "recurring", accounts: "more" };', js)
+        self.assertIn('const OLD_TABS = { home: "dashboard", activity: "transactions", spend: "spending", bills: "recurring", accounts: "networth" };', js)
         for old in ("home", "activity", "spend", "bills", "accounts"):
             self.assertIsNone(re.search(r"#/%s\b" % old, js), old)
 

@@ -4,7 +4,6 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
 };
 use views::py::Get;
 fn parse(
@@ -177,8 +176,8 @@ fn link_command(argv: &[String]) -> i32 {
         }
     }
 }
-fn sync_once(cfg: &Config) -> Result<i32, String> {
-    let (mut result, source) = crate::oss_jobs::sync(cfg)?;
+fn sync_once(cfg: &Config, only: Option<&str>) -> Result<i32, String> {
+    let (mut result, source) = crate::oss_jobs::sync(cfg, only)?;
     if !source {
         println!("sync: {}", crate::oss_jobs::NO_SOURCE);
     }
@@ -194,40 +193,50 @@ fn sync_command(argv: &[String]) -> i32 {
     let result = (|| -> Result<i32, String> {
         let cfg = Config::from_env()?;
         if argv.len() == 1 {
-            return sync_once(&cfg);
+            return sync_once(&cfg, None);
         }
         if argv.len() != 2 || argv[1] != "--watch" {
             return Err("usage: moneyhub sync [--watch]".into());
         }
-        let jobs = if cfg.bank_source.is_some() {
-            vec![(
-                "sync".to_string(),
-                if cfg.bank_source.as_deref() == Some("simplefin") {
-                    14400.0
-                } else {
-                    1800.0
-                },
-            )]
-        } else {
-            vec![]
-        };
+        let mut helper = platform::setup::Helper::start(&cfg)
+            .inspect_err(|e| println!("setup: the app can't hand this helper bank keys ({e})"))
+            .ok();
         let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         loop {
             if stopped() != 0 {
                 return Ok(128 + stopped());
             }
-            if cfg.data_dir.join("sync-request").exists() {
-                let _ = sync_once(&cfg)?;
+            let set_up = match helper.as_mut().map(|h| h.tick()) {
+                Some(Err(e)) => {
+                    println!("setup: {e}");
+                    vec![]
+                }
+                done => done.and_then(Result::ok).unwrap_or_default(),
+            };
+            for source in set_up {
+                println!("setup: {source} saved");
+                let _ = sync_once(&cfg, Some(&source))?;
             }
+            if cfg.data_dir.join("sync-request").exists() {
+                let _ = sync_once(&cfg, None)?;
+            }
+            let jobs: Vec<(String, f64)> = crate::oss_jobs::sources(&cfg)
+                .into_iter()
+                .map(|name| {
+                    let every = if name == "simplefin" { 14400.0 } else { 1800.0 };
+                    (if cfg.bank_source.as_deref() == Some(&name) { "sync".into() } else { format!("sync-{name}") }, every)
+                })
+                .collect();
             let out = platform::scheduler::run_due(
                 &jobs,
                 &cfg.data_dir,
                 "sync-schedule.json",
                 None,
                 false,
-                |_| {
+                |job| {
+                    let only = job.strip_prefix("sync-").or(cfg.bank_source.as_deref());
                     let (res, source) =
-                        crate::oss_jobs::sync(&cfg).map_err(platform::scheduler::JobError::from)?;
+                        crate::oss_jobs::sync(&cfg, only).map_err(platform::scheduler::JobError::from)?;
                     if !source {
                         return Ok(json!({"state":"skipped"}));
                     }
@@ -443,7 +452,7 @@ pub fn help(argv:&[String])->Option<i32>{
 
 pub fn lease(argv: &[String]) -> Option<hub_store::heavylock::Held> {
     let command = argv.first()?.as_str();
-    if ["restore", "serve", "fixture", "passwd-hash", "bank-key", "aliases"].contains(&command) {
+    if ["restore", "serve", "fixture", "passwd-hash", "setup-code", "bank-key", "aliases"].contains(&command) {
         return None;
     }
     let result = Config::from_env().and_then(|cfg| {
@@ -508,8 +517,40 @@ pub fn run(argv: &[String]) -> Option<i32> {
     if cmd == "link" {
         return Some(link_command(argv));
     }
+    if cmd == "bank-settings" {
+        let [_, flag, kind] = argv else {
+            eprintln!("usage: moneyhub bank-settings --forget {{simplefin,plaid}}");
+            return Some(2);
+        };
+        if flag != "--forget" || !platform::setup::KINDS.contains(&kind.as_str()) {
+            eprintln!("usage: moneyhub bank-settings --forget {{simplefin,plaid}}");
+            return Some(2);
+        }
+        let result = Config::from_env().and_then(|cfg| platform::setup::forget(&cfg.money_db, kind));
+        return Some(match result {
+            Ok(true) => {
+                println!("{kind}: the keys saved in the app are gone; set them up again in the app");
+                0
+            }
+            Ok(false) => {
+                println!("{kind}: no keys were saved in the app");
+                0
+            }
+            Err(e) => {
+                println!("STOP: {e}");
+                1
+            }
+        });
+    }
     if cmd == "sync" {
         return Some(sync_command(argv));
+    }
+    if cmd == "setup-code" {
+        if argv.len() != 1 {
+            eprintln!("usage: moneyhub setup-code [-h]\nmoneyhub: error: unrecognized arguments");
+            return Some(2);
+        }
+        return Some(crate::first_run::command());
     }
     if !["import-file", "bank-key", "bank-token", "passwd-hash"].contains(&cmd) {
         return None;
@@ -517,6 +558,22 @@ pub fn run(argv: &[String]) -> Option<i32> {
     if argv[1..].iter().any(|a| a == "-h" || a == "--help") {
         println!("usage: moneyhub {cmd} [options]");
         return Some(0);
+    }
+    if cmd == "bank-key" && argv.len() == 2 && argv[1] == "--show" {
+        return Some(match platform::bank_key::load() {
+            Ok(Some(key)) => {
+                println!("{key}\nfingerprint {}; keep this copy somewhere safe, away from your backups", platform::bank_key::fingerprint(&key));
+                0
+            }
+            Ok(None) => {
+                println!("STOP: no bank key yet; start `moneyhub sync --watch` once to make one");
+                1
+            }
+            Err(e) => {
+                println!("STOP: {e}");
+                1
+            }
+        });
     }
     let parsed = match cmd {
         "bank-key" => parse(&argv[1..], &["out"], false),
@@ -576,33 +633,16 @@ pub fn run(argv: &[String]) -> Option<i32> {
                 println!("{}", platform::credentials::verifier(&raw)?);
             }
             "bank-key" => {
-                use base64::Engine;
                 let path = args.get("out").ok_or("--out is required")?;
                 platform::bank_key::refuse_inside(
                     std::path::Path::new(path),
                     &platform::bank_key::data_dir_from_env(),
                     "--out",
                 )?;
-                let key = base64::engine::general_purpose::URL_SAFE
-                    .encode(crate::auth::random_bytes::<32>());
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)
-                    .map_err(|e| {
-                        if e.kind() == io::ErrorKind::AlreadyExists {
-                            format!("{path} exists already (refusing to replace a bank key)")
-                        } else {
-                            "cannot create the bank key file".into()
-                        }
-                    })?;
-                file.write_all(format!("{key}\n").as_bytes())
-                    .map_err(|e| e.to_string())?;
+                let key = platform::bank_key::write_new(std::path::Path::new(path))?;
                 println!(
                     "bank key written to {path} (fingerprint {}); mount it as a secret into the sync process only, as MONEYHUB_BANK_KEY_FILE",
-                    &platform::hash(key.as_bytes())[..12]
+                    platform::bank_key::fingerprint(&key)
                 );
             }
             "bank-token" => {

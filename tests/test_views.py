@@ -522,7 +522,9 @@ class ToolTests(ViewsCase):
         self.assertNotIn(fixture.CHK, text)
         self.assertNotIn(fixture.CARD, text)
         filters = [card["query"]["filter"]["account"] for card in got.payload["result"]["layout"]["pages"][0]["cards"]]
-        self.assertEqual(filters, [query_mod.mask_account(fixture.CHK), query_mod.mask_account(fixture.CARD)])
+        q = query_mod.Query(self.hub, scopes.Grant.of(scopes.Scope("transactions", "read")))
+        self.assertEqual(filters, [q.masked_id(fixture.CHK), q.masked_id(fixture.CARD)])
+        self.assertNotEqual(filters[0], filters[1])
         full = self.issue(("views", "read"),
                           scopes.Scope("transactions", "read", accounts=(fixture.CHK,), redaction="full"),
                           scopes.Scope("balances", "read", accounts=(fixture.CARD,), redaction="full"))

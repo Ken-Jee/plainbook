@@ -237,6 +237,25 @@ pub fn cadence_of(b: &Value) -> &str {
     }
 }
 
+/// A bill or debt payment the bank shows that counts toward the bills total.
+pub fn bank_bill(r: &Value) -> bool {
+    matches!(r.s("kind"), "bill" | "debt_payment") && r.t("active") && on_or_absent(r, "counted")
+}
+
+/// A bill you added that the bank doesn't show, still running. A bill the bank shows counts once, as the bank's.
+pub fn added_bill(b: &Value, today: &str) -> bool {
+    let ends = b.s("ends_on").get(..10).unwrap_or(b.s("ends_on"));
+    !b.t("matched") && on_or_absent(b, "active") && !b.t("ended") && b.s("kind") != "subscription" && !(!ends.is_empty() && ends < today)
+}
+
+/// The one bills total every screen and the agent tool list_bills show: bank bills plus bills you added, a month.
+pub fn bills_total(bank: &[&Value], added: &[&Value]) -> Value {
+    let yearly: i64 = bank.iter().map(|r| r.i("yearly_cents")).sum::<i64>()
+        + added.iter().filter(|b| !b.at("amount_cents").is_null()).map(|b| b.i("amount_cents") * yearly_factor(cadence_of(b)).unwrap_or(12)).sum::<i64>();
+    json!({"monthly_cents": yearly.div_euclid(12), "yearly_cents": yearly, "count": bank.len() + added.len(), "added_count": added.len(),
+           "unknown_count": added.iter().filter(|b| b.at("amount_cents").is_null()).count()})
+}
+
 pub(crate) fn set(o: &mut Obj, k: &str, v: Value) {
     o.insert(k.to_string(), v);
 }

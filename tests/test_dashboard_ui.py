@@ -12,7 +12,7 @@ try:
 except ImportError:  # pragma: no cover
     sync_playwright = None
 
-SCREENS = ["#/dashboard", "#/more"]
+SCREENS = ["#/dashboard", "#/more", "#/networth"]
 
 
 class _Screens:
@@ -88,7 +88,7 @@ class _Dashboard:
             page.wait_for_selector(".db-dots i:nth-child(2).on")
             peek = page.evaluate("(() => { const c = document.querySelector('.db-carousel'); c.scrollLeft = 0; const r = c.children[1].getBoundingClientRect(); return innerWidth - r.left; })()")
             self.assertGreaterEqual(peek, 6); self.assertLessEqual(peek, 10)
-            for card, want in (("spend", "#/spending?period=month"), ("net-worth", "#/more"), ("safe", "#/recurring?view=paychecks")):
+            for card, want in (("spend", "#/spending?period=month"), ("net-worth", "#/networth"), ("safe", "#/recurring?view=paychecks")):
                 self.assertEqual(page.get_attribute(f"[data-card={card}] a.db-go", "href"), want)
             page.click("[data-card=spend] a.db-go"); page.wait_for_selector(".sp-summary")
             self.assertEqual(page.get_attribute(".sp-chips .chip.on", "data-period"), "month")
@@ -177,10 +177,13 @@ class _Dashboard:
             b, ctx, page, errors = self.page(p, self.engine)
             self.go(page)
             self.assertEqual(page.locator(".db-attn").count(), 0)
-            self.assertIn("Sync now", self.txt(page, ".db-sync"))
+            self.assertTrue(self.txt(page, ".db-sync"))  # Home still says when it last synced
+            # Resync lives in one place: Settings › Sync and checks, which the "as of" pill opens
+            self.assertEqual(page.locator("#view [data-act=resync], .top [data-act=resync]").count(), 0)
             posts = []
             page.on("request", lambda r: posts.append(r.url) if r.method == "POST" and r.url.endswith("/api/sync") else None)
-            page.click(".db-sync [data-act=resync]")
+            page.click("#asof")
+            page.click(".sheet [data-k=sync-status][open] [data-act=resync]")
             page.wait_for_selector("#toast.show")
             self.assertEqual(len(posts), 1)
             with closing(sqlite3.connect(self.hub.cfg.bank_db)) as db, db:
@@ -235,7 +238,7 @@ class _Dashboard:
             for scheme in ("light", "dark"):
                 b, ctx, page, errors = self.page(p, self.engine, scheme)
                 d = self.api("GET", "/api/accounts")
-                self.go(page, "#/more", ".nw-hero")
+                self.go(page, "#/networth", ".nw-hero")
                 self.assertEqual(self.txt(page, ".band-title"), "Net worth")
                 self.assertEqual(page.locator(".nw-tabs, .nw-summary").count(), 0, "one page: no Summary / Assets / Debt tabs and no Summary list")
                 hero = page.evaluate("(() => { const h = getComputedStyle(document.querySelector('.hero-card .hero')).color, b = getComputedStyle(document.body).color; return [h, b]; })()")
@@ -259,7 +262,7 @@ class _Dashboard:
                     group_ids = group.locator("a[href^='#/account?id=']").evaluate_all("els => els.map(e => decodeURIComponent(e.hash.split('id=')[1]))")
                     if group_ids and all(by_id[k]["current_cents"] is not None and by_id[k].get("valuation_bucket") != "unclassified" for k in group_ids):
                         self.assertIn(money0(sum(by_id[k]["current_cents"] for k in group_ids)), group.locator("xpath=preceding-sibling::*[1]").inner_text())
-                page.click("[data-sheet=settings]"); page.wait_for_selector(".sheet:has-text('Data and settings')")
+                page.click("#settings-btn"); page.wait_for_selector(".sheet .title:text-is('Settings')")
                 ctx.close(); b.close()
                 self.assertEqual(errors, [])
 

@@ -76,13 +76,7 @@ class _Upcoming(_Helpers):
             self.assertEqual(page.locator(".coming [data-k=soon]").count(), 1, "the 7-day list is the card's agenda")
             self.assertEqual(page.locator(".ccal").count(), 0, "Upcoming has no calendar; the Calendar tab keeps it")
             added = [x for x in rec["bills"] if not x.get("matched") and x.get("active") is not False and not x.get("ended") and x.get("kind") != "subscription"]
-            notes = page.evaluate("() => [...document.querySelectorAll('.view *')].filter((e) => !e.children.length && e.textContent.includes('you added')).map((e) => e.closest('.card.stats') ? 'in-card' : 'outside')")
-            self.assertEqual(notes, ["in-card"] if added else [], "the added-bills caveat is said once, inside the card")
-            if added:
-                foot = page.evaluate("() => { const f = document.querySelector('[data-k=bills-gap]').getBoundingClientRect(), card = document.querySelector('.card.stats').getBoundingClientRect(), last = [...document.querySelectorAll('.card.stats .stat')].map((s) => s.getBoundingClientRect().bottom); return [f.width, card.width, f.top, Math.max(...last), f.bottom, card.bottom]; }")
-                self.assertAlmostEqual(foot[0], foot[1], delta=1, msg="the caveat runs the full width of the card")
-                self.assertGreaterEqual(foot[2], foot[3] - 0.5, "the caveat sits below both columns")
-                self.assertAlmostEqual(foot[4], foot[5], delta=1.5, msg="at the foot of the card")
+            self.assertEqual(page.locator("text=you added").count(), 0, "bills you added are counted, so no caveat")
             soon = sorted((u for u in ups if u.get("late") or days(u["date"]) <= 7), key=lambda u: (not u.get("late"), u["date"]))
             heads = page.eval_on_selector_all(".agenda .ag-day", "els => els.map((e) => [e.dataset.day, e.textContent.trim()])")
             self.assertEqual([h[0] for h in heads], list(dict.fromkeys("late" if u.get("late") else u["date"] for u in soon)), "one heading per day that has a charge, in order")
@@ -98,13 +92,16 @@ class _Upcoming(_Helpers):
             self.assertTrue(running, "the fixture has a running trial")
             ryr = sum(k["yearly_cents"] for k in running)
             subs_yr = sm["subs_yearly_cents"] - ryr
-            self.assertEqual(cents(sm["bills_monthly_cents"]), self.txt(page, "[data-k=bills-month] .stat-mo"))
-            self.assertIn(f"{cents(sm['bills_yearly_cents'])} a year", self.txt(page, "[data-k=bills-month]"))
+            bt = sm["bills_total"]  # one bills total: the bank's bills, debt payments and the bills you added
+            self.assertEqual(bt["added_count"], len(added))
+            self.assertEqual(self.txt(page, "[data-k=bills-month] .t-caption"), f"Bills · {bt['count']}")
+            self.assertEqual(cents(bt["monthly_cents"]), self.txt(page, "[data-k=bills-month] .stat-mo"))
+            self.assertIn(f"{cents(bt['yearly_cents'])} a year", self.txt(page, "[data-k=bills-month]"))
             self.assertIn(f"Subscriptions · {sm['subs_count'] - len(running)}", self.txt(page, "[data-k=subs]"))
             self.assertEqual(cents(subs_yr // 12), self.txt(page, "[data-k=subs] .stat-mo"))
             self.assertEqual(self.txt(page, "[data-k=trial-plus]"), f"+{cents(round(ryr / 12))} a month if {len(running)} trial{'s convert' if len(running) > 1 else ' converts'}")
-            self.assertEqual(self.txt(page, "[data-k=each-month]"), f"{cents(sm['bills_monthly_cents'] + subs_yr // 12)} a month")
-            self.assertEqual(self.txt(page, "[data-k=each-year]"), f"{cents(sm['bills_yearly_cents'] + subs_yr)} a year")
+            self.assertEqual(self.txt(page, "[data-k=each-month]"), f"{cents(bt['monthly_cents'] + subs_yr // 12)} a month")
+            self.assertEqual(self.txt(page, "[data-k=each-year]"), f"{cents(bt['yearly_cents'] + subs_yr)} a year")
             self.assertEqual(page.locator("[data-k=soon] .rec-row").count(), len([u for u in ups if u.get("late") or days(u["date"]) <= 7]))
             self.assertIn("Free trial ends", self.txt(page, "[data-k=soon] .rec-row:has-text('Streamly+')"))
             later = [u for u in ups if not u.get("late") and days(u["date"]) > 7]
@@ -151,12 +148,13 @@ class _Upcoming(_Helpers):
             running = [k for k in rec["keyed"] if k["kind"] == "subscription" and not k["ended"] and k["trial"] and k["trial"]["trial_ends_on"] > AS_OF]
             self.assertEqual(self.txt(page, "[data-k=subs-month]"), f"{cents((sm['subs_yearly_cents'] - sum(k['yearly_cents'] for k in running)) // 12)} a month")
             self.assertEqual(self.txt(page, "[data-k=subs-count]"), f"{sm['subs_count'] - len(running)} + {len(running)} trial{'s' if len(running) > 1 else ''}")
-            live = lambda r: r["active"] and r.get("status") not in ("cancelled", "notbill") and not r.get("ended")
-            for kind in ("bill", "debt_payment"):
-                items = [r for r in rec["series"] if r["kind"] == kind and live(r)]
-                if items:
-                    self.assertEqual(page.locator(f"[data-k={kind}] .row").count(), len(items))
-                    self.assertEqual(self.txt(page, f"[data-k={kind}-month]"), f"{money0(sum(r['yearly_cents'] for r in items) // 12)} a month")
+            # One Bills list: the bank's bills, debt payments and the bills you added, with the one total.
+            bt = sm["bills_total"]
+            self.assertEqual(page.locator("[data-k=bill] .row").count(), bt["count"])
+            self.assertEqual(page.locator("[data-k=debt_payment]").count(), 0, "debt payments sit in the one Bills list")
+            self.assertEqual(self.txt(page, "[data-k=bill-count]"), str(bt["count"]))
+            self.assertEqual(self.txt(page, "[data-k=bill-month]"), f"{cents(bt['monthly_cents'])} a month")
+            self.assertEqual(page.locator("[data-k=bill] .mine").count(), bt["added_count"])
             self.assertIn(f"{sm['matched']} of {sm['listed']} found in the bank", self.txt(page, "[data-k=your-list]"))
             page.click("[data-k=your-list]"); page.wait_for_function("location.hash === '#/recurring?view=list'")
             page.wait_for_selector(".billlist")

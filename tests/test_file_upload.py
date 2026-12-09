@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import tempfile
+import time
+import unittest
+from unittest import mock
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlencode
+
+from moneyhub_oss.config import Config
+from moneyhub_oss.intake import uploads
+from tests.test_security import SignedIn
+
+BANKS = Path(__file__).parent / "data" / "banks"
+OFX = (BANKS / "ofx-qfx" / "statement.ofx").read_bytes()
+NO_HEADER = (BANKS / "bank-no-header" / "statement.csv").read_bytes()
+BAD_CSV = b"Item,Colour,Size\nshirt,blue,M\n"
+
+
+class UploadEndpoint(SignedIn):
+
+    def upload(self, body=OFX, name="statement.ofx", preset=None, headers=None, cookie=True):
+        query = "?" + urlencode({"name": name, **({"preset": preset} if preset else {})})
+        return self.req("POST", uploads.PATH + query, body=body, cookie=cookie,
+                        headers={"Content-Type": "application/octet-stream", "Origin": f"http://127.0.0.1:{self.port}",
+                                 **(headers or {})})
+
+    def inbox(self):
+        d = uploads.inbox(self.cfg.data_dir)
+        return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+
+    def test_a_signed_out_or_cross_site_upload_is_refused_and_nothing_is_kept(self):
+        before = self.inbox()
+        self.assertEqual(self.upload(cookie=False)[0], 401)
+        self.assertEqual(self.upload(headers={"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.upload(headers={"Origin": "", "Sec-Fetch-Site": "none"})[0], 403)
+        self.assertEqual(self.upload(headers={"Authorization": "Bearer mhr_x"})[0], 401)
+        self.assertEqual(self.inbox(), before)
+
+    def test_only_a_csv_ofx_or_qfx_that_looks_like_one_is_taken(self):
+        before = self.inbox()
+        st, data, _ = self.upload(name="statement.pdf")
+        self.assertEqual((st, json.loads(data)["error"]), (415, "send a CSV, OFX or QFX file"))
+        st, data, _ = self.upload(body=b"Date,Description,Amount\n", name="statement.ofx")
+        self.assertEqual((st, json.loads(data)["error"]), (415, "the file is not the type it says"))
+        self.assertEqual(self.upload(body=b"%PDF-1.7\n%stuff", name="statement.csv")[0], 415)
+        self.assertEqual(self.upload(preset="no-such-layout", name="statement.csv", body=NO_HEADER)[0], 400)
+        self.assertEqual(self.upload(body=b"", name="statement.csv")[0], 400)
+        self.assertEqual(self.inbox(), before)
+
+    def test_a_file_over_the_intake_limit_is_refused_before_it_is_read(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.putrequest("POST", uploads.PATH + "?name=big.ofx")
+        for k, v in {"Cookie": self.cookie, "Origin": f"http://127.0.0.1:{self.port}",
+                     "Content-Length": str(self.cfg.intake_max_mb * 1024 * 1024 + 1)}.items():
+            c.putheader(k, v)
+        c.endheaders()
+        r = c.getresponse()
+        self.assertEqual((r.status, json.loads(r.read())["error"]), (413, f"a bank file can be at most {self.cfg.intake_max_mb} MB"))
+        c.close()
+
+    def worker_seen(self, ago_s=0):
+        at = datetime.fromtimestamp(time.time() - ago_s, timezone.utc).replace(microsecond=0).isoformat()
+        (Path(self.cfg.data_dir) / "schedule.json").write_text(json.dumps({"jobs": {"uploads": {"at": at, "state": "ok"}}}))
+
+    def test_a_good_upload_waits_in_the_inbox_for_the_jobs_worker(self):
+        self.worker_seen()
+        self.addCleanup((Path(self.cfg.data_dir) / "schedule.json").unlink, missing_ok=True)
+        st, data, _ = self.upload(body=NO_HEADER, name="My Bank.csv", preset="positional-no-header")
+        self.assertEqual(st, 201, data)
+        got = json.loads(data)
+        self.assertEqual((got["state"], got["worker"]), ("queued", True))
+        d = uploads.inbox(self.cfg.data_dir)
+        self.assertEqual((d / f"{got['id']}.upload").read_bytes(), NO_HEADER)
+        self.assertEqual(json.loads((d / f"{got['id']}.request.json").read_text()),
+                         {"name": "My Bank.csv", "preset": "positional-no-header"})
+        self.assertEqual(oct(d.stat().st_mode & 0o777), "0o700")
+        st, data, _ = self.req("GET", f"{uploads.PATH}?id={got['id']}")
+        self.assertEqual((st, json.loads(data)), (200, {"id": got["id"], "state": "queued", "worker": True}))
+        self.assertEqual(self.req("GET", f"{uploads.PATH}?id={'0' * 32}")[0], 404)
+        self.assertEqual(self.req("GET", f"{uploads.PATH}?id=../x")[0], 404)
+        self.assertEqual(self.req("GET", f"{uploads.PATH}?id={got['id']}", cookie=False)[0], 401)
+
+    def test_with_no_jobs_worker_the_app_imports_the_file_itself(self):
+        self.worker_seen(ago_s=uploads.WORKER_S + 60)
+        self.addCleanup((Path(self.cfg.data_dir) / "schedule.json").unlink, missing_ok=True)
+        st, data, _ = self.upload()
+        got = json.loads(data)
+        self.assertEqual((st, got["state"], got["worker"]), (201, "queued", False))
+        deadline = time.time() + 30
+        while True:
+            body = json.loads(self.req("GET", f"{uploads.PATH}?id={got['id']}")[1])
+            if body["state"] == "done" or time.time() > deadline:
+                break
+            time.sleep(0.2)
+        self.assertEqual((body["state"], body["status"]), ("done", "loaded"), body)
+
+
+class UploadImport(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "data").mkdir(mode=0o700)
+        self.cfg = Config(bank_db=root / "bank.sqlite", data_dir=root / "data", pin=None, no_auth=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def send(self, body, name, preset=None):
+        return uploads.receive(io.BytesIO(body), len(body), name, preset, self.cfg.data_dir)
+
+    def run_job(self, *ids):
+        from moneyhub_oss import cli
+        job, = cli._sched_jobs(self.cfg, ["uploads"])
+        self.assertEqual((job.name, job.every), ("uploads", 5))
+        self.assertEqual(job.run(), {"files": len(ids)})
+        return [uploads.status(self.cfg.data_dir, i) for i in ids]
+
+    def test_an_ofx_is_imported_once_and_a_second_upload_is_skipped(self):
+        first, = self.run_job(self.send(OFX, "statement.ofx"))
+        self.assertEqual({k: first[k] for k in ("state", "status", "added", "skipped", "accounts", "transactions", "error")},
+                         {"state": "done", "status": "loaded", "added": 39, "skipped": 0, "accounts": 1, "transactions": 39,
+                          "error": None})
+        again, = self.run_job(self.send(OFX, "statement.ofx"))
+        self.assertEqual((again["status"], again["added"], again["error"]), ("duplicate", 0, None))
+        self.assertEqual(sorted(p.suffix for p in uploads.inbox(self.cfg.data_dir).iterdir()), [".json", ".json"])
+
+    def test_a_csv_with_an_unknown_layout_lists_the_presets_and_a_retry_with_one_imports_it(self):
+        bad, headerless = self.run_job(self.send(BAD_CSV, "export.csv"), self.send(NO_HEADER, "statement.csv"))
+        for got in (bad, headerless):
+            self.assertEqual(got["status"], "failed")
+            self.assertEqual(got["error"], uploads.LAYOUT)
+            self.assertIn("positional-no-header", got["presets"])
+        wrong, = self.run_job(self.send(NO_HEADER, "statement.csv", "debit-credit"))
+        self.assertEqual((wrong["status"], wrong["error"]), ("failed", uploads.WRONG_LAYOUT))
+        fixed, = self.run_job(self.send(NO_HEADER, "statement.csv", "positional-no-header"))
+        self.assertEqual((fixed["status"], fixed["added"], fixed["presets"]), ("loaded", 39, []))
+
+    def test_a_lost_upload_gives_a_plain_error(self):
+        rid = self.send(OFX, "statement.ofx")
+        (uploads.inbox(self.cfg.data_dir) / f"{rid}.upload").unlink()
+        got, = self.run_job(rid)
+        self.assertEqual((got["status"], got["error"]), ("failed", uploads.LOST))
+
+    def test_an_upload_another_importer_took_is_left_alone(self):
+        rid = self.send(OFX, "statement.ofx")
+        first, = self.run_job(rid)
+        with mock.patch.object(uploads, "pending", return_value=[rid]):
+            uploads.run(self.cfg)
+        self.assertEqual(uploads.status(self.cfg.data_dir, rid), first)
+
+    def test_old_results_are_forgotten(self):
+        got, = self.run_job(self.send(OFX, "statement.ofx"))
+        uploads.prune(self.cfg.data_dir, now_s=time.time() + uploads.KEEP_S + 60)
+        self.assertIsNone(uploads.status(self.cfg.data_dir, got["id"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -85,6 +85,6 @@ def loop(jobs: list[Job], data_dir: Path, *, tick: float = TICK_S, log: Callable
     signal.signal(signal.SIGTERM, stop)
     while True:
         for name, res in run_due(jobs, data_dir).items():
-            if res["state"] != "wait":
+            if res["state"] != "wait" and not (res["state"] == "ok" and res.get("files") == 0):
                 log(f"scheduler: {name} {res['state']}" + (f" ({res['error']})" if res.get("error") else ""))
         sleep(tick)

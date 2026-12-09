@@ -67,7 +67,7 @@ fn var(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
 }
 
-fn expand(v: &str) -> PathBuf {
+pub fn expand(v: &str) -> PathBuf {
     match v.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
             home().join(rest.trim_start_matches('/'))
@@ -77,18 +77,24 @@ fn expand(v: &str) -> PathBuf {
 }
 
 pub fn secret(name: &str) -> Result<Option<String>, String> {
-    use std::os::unix::fs::PermissionsExt;
     if let Some(value) = var(name) {
         return Ok(Some(value));
     }
     let Some(path) = var(&format!("{name}_FILE")) else {
         return Ok(None);
     };
-    let path = expand(&path);
-    let mode = std::fs::metadata(&path)
-        .map_err(|_| format!("{name}_FILE points at a file that does not exist"))?
-        .permissions()
-        .mode();
+    secret_file(name, &expand(&path))
+}
+
+/// Reads a private secret file: refused when group or others can read it (`chmod 600`).
+pub fn secret_file(name: &str, path: &Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let info = std::fs::metadata(path).map_err(|_| format!("{name}_FILE points at a file that does not exist"))?;
+    if info.len() == 0 {
+        // An empty file holds nothing to protect: the setting is unset.
+        return Ok(None);
+    }
+    let mode = info.permissions().mode();
     if mode & 0o077 != 0 {
         return Err(format!(
             "{name}_FILE must not be readable by group or others (chmod 600)"
@@ -155,7 +161,7 @@ impl Config {
             bind: std::env::var("MONEYHUB_BIND").unwrap_or_else(|_| "127.0.0.1".into()),
             port: int("MONEYHUB_PORT", 8151)?,
             link_helper_env: var("MONEYHUB_LINK_HELPER"),
-            receipts: std::env::var("MONEYHUB_RECEIPTS").is_ok_and(|v| v == "1"),
+            receipts: receipts_on(std::env::var("MONEYHUB_RECEIPTS").ok().as_deref()),
             receipts_min_free_mb: int("MONEYHUB_RECEIPTS_MIN_FREE_MB", 5120)?,
             statements: var("MONEYHUB_STATEMENTS")
                 .map(|s| expand(&s))
@@ -216,16 +222,8 @@ impl Config {
         if self.no_auth && !self.loopback_bind() {
             return Err("MONEYHUB_NO_AUTH is only allowed on loopback".into());
         }
-        if !self.no_auth
-            && self.pin.is_none()
-            && self.password.is_none()
-            && self.password_hash.is_none()
-        {
-            return Err(
-                "set MONEYHUB_PASSWORD (or _FILE), MONEYHUB_PIN, or MONEYHUB_NO_AUTH=1 on loopback"
-                    .into(),
-            );
-        }
+        // With none of MONEYHUB_PASSWORD, _HASH, _PIN or _NO_AUTH set, the first visit asks for a password
+        // (with a setup code from the server's log; see server::first_run).
         if !self.no_auth
             && self
                 .password
@@ -269,9 +267,24 @@ impl Config {
     }
 }
 
+/// Receipts are on unless `MONEYHUB_RECEIPTS` says off (`0`, `false`, `no` or `off`).
+pub fn receipts_on(v: Option<&str>) -> bool {
+    !matches!(v.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no" | "off"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipts_are_on_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some("yes"), Some("true")] {
+            assert!(receipts_on(on), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(!receipts_on(Some(off)), "{off}");
+        }
+    }
 
     fn base() -> Config {
         Config {

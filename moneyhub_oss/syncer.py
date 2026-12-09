@@ -69,13 +69,14 @@ def request(conn, data_dir: Path, source_name: str | None = None) -> dict:
     return {**new, "accepted": True, "cooldown": False}
 
 
-def run(conn, data_dir: Path, source=None, cfg=None, receipts=None, statements=None) -> dict:
-    _remove_marker(data_dir)
+def run(conn, data_dir: Path, source=None, cfg=None, receipts=None, statements=None, forced=False) -> dict:
+    if not forced:
+        _remove_marker(data_dir)
     if source is None:
         return {"state": "skipped", "reason": NO_SOURCE}
     st = state(conn)
     started = _now().isoformat()
-    if st.get("cooldown") and st.get("state") not in ("requested",):
+    if not forced and st.get("cooldown") and st.get("state") not in ("requested",):
         skipped = {**st, "state": st.get("state", "idle"), "skipped_at": started, "skipped": "cooldown"}
         _save(conn, skipped)
         return {"state": "skipped", "reason": "cooldown", "cooldown_until": st.get("cooldown_until")}
@@ -95,7 +96,11 @@ def run(conn, data_dir: Path, source=None, cfg=None, receipts=None, statements=N
             counts = {k: int(got[k]) for k in ("added", "modified", "removed") if isinstance(got.get(k), int)}
             ok = True
         except Exception as e:
-            error = f"{source.name} sync failed: {str(e)[:140] or type(e).__name__}"
+            from .sources import SourcesFailed
+            if isinstance(e, SourcesFailed):
+                error, counts = str(e), e.counts
+            else:
+                error = f"{source.name} sync failed: {str(e)[:140] or type(e).__name__}"
         if ok and receipts:
             try:
                 matched = receipts()
@@ -118,5 +123,6 @@ def run(conn, data_dir: Path, source=None, cfg=None, receipts=None, statements=N
         _save(conn, final)
         conn.execute("UPDATE sync_requests SET state=?, finished_at=?, error=?, added=?, modified=?, removed=? WHERE id=?",
                      (final["state"], finished, error, counts.get("added"), counts.get("modified"), counts.get("removed"), rid))
-        _remove_marker(data_dir)
+        if not forced:
+            _remove_marker(data_dir)
     return final

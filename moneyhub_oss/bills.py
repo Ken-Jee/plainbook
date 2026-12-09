@@ -63,6 +63,58 @@ def match_bill(bill: dict, series: list[dict], merchant_text: dict[str, str]) ->
     return None, "none"
 
 
+SERIES_KINDS = ("bill", "subscription", "debt_payment")
+
+
+def project(txns: list[dict], marks: dict[str, dict], bill_rows: list[dict], as_of: date) -> tuple[list[dict], dict]:
+    """The bills the app shows: detected series with your marks applied, matched to your bill list.
+    The app (Hub.data) and the agent tool list_bills both use this."""
+    from . import engine
+    recurring = engine.detect_recurring(txns, as_of)
+    for r in recurring:
+        m = marks.get(r["series_key"])
+        r["status"] = (m["status"] or None) if m else None
+        r["note"] = m["note"] if m else None
+        r["cancelled_at"] = (m.get("cancelled_on") or m["updated_at"][:10]) if m and m["status"] == "cancelled" else None
+        r["charged_after_cancel"] = bool(r["cancelled_at"] and r["last_seen"] > r["cancelled_at"][:10])
+        if m and m.get("kind") in SERIES_KINDS:
+            r["detected_kind"], r["kind"] = r["kind"], m["kind"]
+        r["counted"] = engine.counts_as_due(r)
+    recurring = [r for r in recurring if r["status"] != "dismiss"]
+    merchant_text: dict[str, str] = {}
+    for t in txns:
+        merchant_text.setdefault(t["merchant_key"], f"{t['merchant']} {t.get('name') or ''} {t.get('merchant_name') or ''}")
+    recon = reconcile_bills(bill_rows, recurring, merchant_text)
+    apply_keyed(recon, recurring, txns, merchant_text, as_of)
+    for r in recurring:
+        r["counted"] = engine.counts_as_due(r)
+    return recurring, recon
+
+
+TOTAL_KINDS = ("bill", "debt_payment")
+_PER_YEAR = {"weekly": 52, "biweekly": 26, "monthly": 12, "quarterly": 4, "yearly": 1}
+
+
+def bank_bill(r: dict) -> bool:
+    """A bill or debt payment the bank shows that counts toward the bills total."""
+    return r.get("kind") in TOTAL_KINDS and bool(r.get("active")) and bool(r.get("counted", True))
+
+
+def added_bill(b: dict, today: str) -> bool:
+    """A bill you added that the bank doesn't show, still running. A bill the bank shows counts once, as the bank's."""
+    ends = (b.get("ends_on") or "")[:10]
+    return (not b.get("matched") and bool(b.get("active", 1)) and not b.get("ended") and b.get("kind") != "subscription"
+            and not (ends and ends < today))
+
+
+def bills_total(bank: list[dict], added: list[dict]) -> dict:
+    """The one bills total every screen and the agent tool list_bills show: bank bills plus bills you added, a month."""
+    yearly = sum(r.get("yearly_cents") or 0 for r in bank)
+    yearly += sum(b["amount_cents"] * _PER_YEAR[cadence_of(b)] for b in added if b.get("amount_cents") is not None)
+    return {"monthly_cents": yearly // 12, "yearly_cents": yearly, "count": len(bank) + len(added), "added_count": len(added),
+            "unknown_count": sum(1 for b in added if b.get("amount_cents") is None)}
+
+
 def reconcile_bills(bill_rows: list[dict], series: list[dict], merchant_text: dict[str, str]) -> dict:
     by_key = {s["series_key"]: s for s in series}
     out = []

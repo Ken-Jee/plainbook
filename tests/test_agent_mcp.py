@@ -168,6 +168,23 @@ class Stdio(McpCase):
         self.assertEqual((out[0]["id"], out[0]["error"]["code"]), (None, -32700))
         self.assertEqual((out[1]["id"], out[1]["result"]), (2, {}))
 
+    def test_a_demo_data_dir_says_where_the_demo_keeps_its_keys(self):
+        tok = self.issue("demo", [("accounts", "read")])
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp)
+            (outer / "demo").mkdir()
+            (outer / "demo" / "hub.sqlite").write_bytes(b"")
+            env_dir = self.stdio_env
+            self.stdio_env = lambda: {**env_dir(), "MONEYHUB_DATA_DIR": str(outer)}
+            try:
+                res = self.run_stdio("", token=tok["token"])
+            finally:
+                self.stdio_env = env_dir
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unknown, expired or revoked", res.stderr)
+        self.assertIn(str(outer / "demo"), res.stderr)
+        self.assertIn("MONEYHUB_DATA_DIR", res.stderr)
+
     def test_a_token_in_argv_is_refused(self):
         tok = self.issue("argv", [("accounts", "read")])
         res = self.run_stdio("", extra=(tok["token"],))

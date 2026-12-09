@@ -326,7 +326,7 @@ def _due(args, opts):
 
 def _due_rows(store, q, days):
     from . import bills as billsmod
-    from .agents.query import today as agent_today
+    from .agents.query import bill_sort_key, today as agent_today
     start = agent_today()
     end = start + timedelta(days=days)
     result = q.list_bills()
@@ -336,7 +336,7 @@ def _due_rows(store, q, days):
         if not found:
             continue
         items.append({**bill, "due_on": found[0].isoformat()})
-    items.sort(key=lambda item: (item["due_on"], item["id"]))
+    items.sort(key=lambda item: bill_sort_key(item, "due_on"))
     if _json_mode():
         _json({"bills": items, "count": len(items), "days": days, "from": start.isoformat(), "to": end.isoformat()})
         return 0

@@ -16,9 +16,10 @@ fn jobs(cfg: &Config, names: &str, interval: Option<i64>) -> Result<Vec<(String,
             "push" => 300,
             "receipts" => 1800,
             "backup" | "audit" => 86400,
+            "uploads" => 5,
             _ => {
                 return Err(format!(
-                    "unknown job '{name}': use sync, push, receipts, backup or audit"
+                    "unknown job '{name}': use sync, push, receipts, backup, audit or uploads"
                 ));
             }
         };
@@ -35,7 +36,7 @@ fn jobs(cfg: &Config, names: &str, interval: Option<i64>) -> Result<Vec<(String,
 fn run_job(cfg: &Config, name: &str) -> Result<Value, String> {
     match name {
         "sync" => {
-            let (row, source) = crate::oss_jobs::sync(cfg)?;
+            let (row, source) = crate::oss_jobs::sync(cfg, None)?;
             if !source {
                 return Ok(json!({"state":"skipped"}));
             }
@@ -87,6 +88,7 @@ fn run_job(cfg: &Config, name: &str) -> Result<Value, String> {
             };
             Ok(json!({"pruned":pruned,"chain":platform::agents::verify_chain(&hub.hub)?}))
         }
+        "uploads" => platform::intake::uploads::run(cfg),
         "receipts" => {
             let conn = hub_store::hubdb::open(&cfg.hub_db(), false)?;
             let _held =
@@ -116,7 +118,7 @@ pub fn run(argv: &[String]) -> i32 {
         let (mut once, mut dry, mut names, mut interval) = (
             false,
             false,
-            "sync,push,receipts,backup,audit".to_string(),
+            "sync,push,receipts,backup,audit,uploads".to_string(),
             None,
         );
         let mut args = argv[1..].iter();
@@ -135,7 +137,7 @@ pub fn run(argv: &[String]) -> i32 {
                 }
                 "-h" | "--help" => {
                     println!(
-                        "usage: moneyhub schedule [--once] [--dry-run] [--jobs sync,push,receipts,backup,audit] [--interval SECONDS]"
+                        "usage: moneyhub schedule [--once] [--dry-run] [--jobs sync,push,receipts,backup,audit,uploads] [--interval SECONDS]"
                     );
                     return Ok(0);
                 }
@@ -149,9 +151,9 @@ pub fn run(argv: &[String]) -> i32 {
             println!(
                 "{}",
                 if once || dry {
-                    "nothing to schedule: set MONEYHUB_BANK_SOURCE or MONEYHUB_RECEIPTS"
+                    "nothing to schedule: set MONEYHUB_BANK_SOURCE or MONEYHUB_RECEIPTS=1"
                 } else {
-                    "scheduler: nothing to schedule yet (set MONEYHUB_BANK_SOURCE or MONEYHUB_RECEIPTS); idling"
+                    "scheduler: nothing to schedule yet (set MONEYHUB_BANK_SOURCE or MONEYHUB_RECEIPTS=1); idling"
                 }
             );
         }
@@ -170,7 +172,7 @@ pub fn run(argv: &[String]) -> i32 {
                 failed |= row.s("state") == "failed";
                 if once || dry {
                     println!("{name}: {}", views::json::dumps_spaced(row));
-                } else if row.s("state") != "wait" {
+                } else if row.s("state") != "wait" && !(row.s("state") == "ok" && row.at("files") == &json!(0)) {
                     println!(
                         "scheduler: {name} {}{}",
                         row.s("state"),

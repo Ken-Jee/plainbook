@@ -22,22 +22,37 @@ pub fn source_sync(cfg: &Config, name: &str) -> Result<Value, String> {
         _ => Err(NO_SOURCE.into()),
     }
 }
-pub fn sync(cfg: &Config) -> Result<(Value, bool), String> {
+const KNOWN: [&str; 4] = ["demo", "file", "plaid", "simplefin"];
+/// The bank sources to sync: the one `MONEYHUB_BANK_SOURCE` names, then any set up in the app.
+pub fn sources(cfg: &Config) -> Vec<String> {
+    let mut out: Vec<String> = cfg.bank_source.iter().filter(|n| KNOWN.contains(&n.as_str())).cloned().collect();
+    for kind in platform::setup::stored_kinds(&cfg.money_db) {
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    out
+}
+/// Syncs every source, or only `only` (a scheduled or just-set-up source, which skips the resync cooldown).
+pub fn sync(cfg: &Config, only: Option<&str>) -> Result<(Value, bool), String> {
     let conn = hubdb::open(&cfg.hub_db(), true)?;
-    let source = cfg
-        .bank_source
-        .as_deref()
-        .filter(|name| ["demo", "file", "plaid", "simplefin"].contains(name));
-    hubdb::set_setting(&conn, "sync.source", source.unwrap_or("")).map_err(|e| e.to_string())?;
+    let all = sources(cfg);
+    hubdb::set_setting(&conn, "sync.source", &all.join("+")).map_err(|e| e.to_string())?;
+    let names = match only {
+        Some(name) => vec![name.to_string()],
+        None => all,
+    };
     let _held = hub_store::heavylock::hold(&cfg.data_dir, true).map_err(|e| e.to_string())?;
     let marker = cfg.data_dir.join("sync-request");
-    let _ = std::fs::remove_file(&marker);
-    let Some(source) = source else {
+    if only.is_none() {
+        let _ = std::fs::remove_file(&marker);
+    }
+    if names.is_empty() {
         return Ok((json!({"state":"skipped","reason":NO_SOURCE}), false));
-    };
+    }
     let state = Value::Object(workers::syncer::state(&conn).map_err(|e| e.to_string())?);
     let started = hubdb::now();
-    if truthy(state.at("cooldown")) && state.s("state") != "requested" {
+    if only.is_none() && truthy(state.at("cooldown")) && state.s("state") != "requested" {
         let mut skipped = state.clone();
         skipped["skipped_at"] = json!(started);
         skipped["skipped"] = json!("cooldown");
@@ -79,25 +94,22 @@ pub fn sync(cfg: &Config) -> Result<(Value, bool), String> {
         rusqlite::params![started, rid],
     )
     .map_err(|e| e.to_string())?;
-    let mut error = None;
+    let mut errors = vec![];
     let (mut counts, mut matched) = (json!({}), Value::Null);
-    let mut ok = false;
-    match source_sync(cfg, source) {
-        Ok(got) => {
-            for key in ["added", "modified", "removed"] {
-                if let Some(n) = got.at(key).as_i64() {
-                    counts[key] = json!(n);
+    for source in &names {
+        match source_sync(cfg, source) {
+            Ok(got) => {
+                for key in ["added", "modified", "removed"] {
+                    if let Some(n) = got.at(key).as_i64() {
+                        counts[key] = json!(counts.at(key).as_i64().unwrap_or(0) + n);
+                    }
                 }
             }
-            ok = true;
-        }
-        Err(e) => {
-            error = Some(format!(
-                "{source} sync failed: {}",
-                e.chars().take(140).collect::<String>()
-            ))
+            Err(e) => errors.push(format!("{source} sync failed: {}", e.chars().take(140).collect::<String>())),
         }
     }
+    let ok = errors.is_empty();
+    let mut error = (!ok).then(|| errors.join("; "));
     if ok {
         match workers::syncer::match_bank(&conn, &cfg.money_db) {
             Ok(result) => matched = result,
@@ -117,6 +129,8 @@ pub fn sync(cfg: &Config) -> Result<(Value, bool), String> {
     hubdb::set_setting(&conn, "sync.state", &views::json::dumps_spaced(&result))
         .map_err(|e| e.to_string())?;
     conn.execute("UPDATE sync_requests SET state=?,finished_at=?,error=?,added=?,modified=?,removed=? WHERE id=?",rusqlite::params![result.s("state"),finished,error,counts.at("added").as_i64(),counts.at("modified").as_i64(),counts.at("removed").as_i64(),rid]).map_err(|e|e.to_string())?;
-    let _ = std::fs::remove_file(marker);
+    if only.is_none() {
+        let _ = std::fs::remove_file(marker);
+    }
     Ok((result, true))
 }

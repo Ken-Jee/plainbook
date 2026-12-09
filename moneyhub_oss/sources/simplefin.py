@@ -132,6 +132,9 @@ class SimpleFinSource:
                                       "MONEYHUB_SIMPLEFIN_ACCESS_URL in the sync process")
         st = self.open_store(cfg)
         try:
+            if not direct and not token:
+                from .setup import load
+                direct = (load(st, self.cipher(), "simplefin") or {}).get("access_url")
             row = st.db.execute("SELECT item_id, token_item FROM items WHERE env=? ORDER BY item_id LIMIT 1",
                                 (ENV,)).fetchone()
             item_id = item_id_for(direct) if direct else (row[0] if row else None)

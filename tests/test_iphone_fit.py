@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import unittest
 from datetime import date
+from pathlib import Path
 
 from tests.test_browser_ux import AS_OF, _Server, _available, sync_playwright
 
 ROUTES = ["#/dashboard", "#/transactions", "#/transactions?category=dining", "#/spending", "#/spending?period=week", "#/spending?period=quarter",
           "#/spending?period=year", "#/spending?period=all", "#/spending?month=2030-05", "#/spending?view=plan", "#/spending?tab=folders",
-          "#/recurring", "#/recurring?view=list", "#/recurring?view=subs", "#/recurring?view=all", "#/more", "#/connections", "#/checks",
+          "#/recurring", "#/recurring?view=list", "#/recurring?view=subs", "#/recurring?view=all", "#/more", "#/networth", "#/connections", "#/checks",
           "#/categories", "#/category?id=dining", "#/category?id=dining&month=2030-05", "#/merchant?key=sunshine%20power",
           "#/merchant?key=streamflix", "#/account?id=acc_chk_synthetic", "#/folder?id=ai"]
 SHEETS = [("#/transactions", (".row[data-sheet=txn]",)), ("#/transactions", (".row[data-sheet=txn]", ".sheet [data-act=t-pick]")),
@@ -113,7 +114,7 @@ class _Fit:
             self.assertTrue(edges)
             self.assertTrue(all(abs(e - 24) < 0.6 for e in edges), edges)
             insets = {}
-            for route in ("#/recurring", "#/more", "#/spending"):
+            for route in ("#/recurring", "#/networth", "#/spending"):
                 self.go(page, route)
                 insets[route] = page.evaluate("""() => [...document.querySelectorAll('.view .eyebrow-row')].filter((e) => e.getBoundingClientRect().width)
                   .map((e) => Math.round(e.getBoundingClientRect().left * 2) / 2)""")
@@ -122,6 +123,13 @@ class _Fit:
             self.assertEqual(len(flat), 1, f"section labels share one indent on every screen: {insets}")
             self.assertEqual([e for e in errors if NOISE not in e], [])
             b.close()
+
+    def test_pin_input_allows_letters_on_ios(self):
+        # Word PINs (including `moneyhub demo` with PIN "demo") fail on iPhone when
+        # inputmode="numeric" opens a digits-only 0-9 keypad with no letters.
+        js = (Path(__file__).resolve().parent.parent / "moneyhub_oss" / "static" / "app.js").read_text()
+        self.assertNotIn('id="pin" type="password" ${pw ? "" : \'inputmode="numeric"', js)
+        self.assertIn('id="pin" type="password" autocomplete="current-password"', js)
 
 
 @unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
@@ -132,6 +140,58 @@ class FitChromium(_Fit, _Server):
 @unittest.skipUnless(_available("webkit"), "Playwright WebKit not available")
 class FitWebKit(_Fit, _Server):
     engine = "webkit"
+
+
+class RealIphoneChecks(unittest.TestCase):
+    """Static checks for real-device iPhone / iOS Safari issues not caught by desktop simulation."""
+
+    ROOT = Path(__file__).resolve().parent.parent / "moneyhub_oss" / "static"
+
+    def test_pin_input_allows_letters_on_ios(self):
+        js = (self.ROOT / "app.js").read_text()
+        self.assertNotIn('id="pin" type="password" ${pw ? "" : \'inputmode="numeric"', js)
+        self.assertIn('id="pin" type="password" autocomplete="current-password"', js)
+
+    def test_paychecks_drag_blocks_ios_selection_and_captures_pointer(self):
+        css = (self.ROOT / "app.css").read_text()
+        js = (self.ROOT / "app.js").read_text()
+        self.assertIn(".prow { gap: var(--sp-2); -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }", css)
+        self.assertIn("setPointerCapture(e.pointerId)", js)
+        self.assertIn('addEventListener("touchmove", (e) => { if (PLAN.drag) e.preventDefault(); }, { passive: false })', js)
+
+    def test_ios_date_and_select_controls_constrain_width_and_height(self):
+        css = (self.ROOT / "app.css").read_text()
+        self.assertIn('.field input[type="date"] { display: block; width: 100%; max-width: 100%; min-width: 0; height: 50px; -webkit-appearance: none; appearance: none; }', css)
+        self.assertIn('.field select { height: 50px; width: 100%; max-width: 100%; -webkit-appearance: none; appearance: none;', css)
+
+    def test_sheet_headers_stay_sticky_close_is_44px_and_picker_grounds_behind_ios_keyboard(self):
+        css = (self.ROOT / "app.css").read_text()
+        js = (self.ROOT / "app.js").read_text()
+        self.assertIn(".sheet-head { position: sticky;", css)
+        self.assertIn(".sheet .close { min-width: var(--hit); min-height: var(--hit);", css)
+        self.assertIn("var(--kb-gap, 0px)", css)
+        self.assertIn('sheet.style.setProperty("--kb-gap", gap + "px")', js)
+
+    def test_view_switch_resets_scroll_and_top_bar_keeps_asof_untruncated(self):
+        css = (self.ROOT / "app.css").read_text()
+        js = (self.ROOT / "app.js").read_text()
+        self.assertIn('state.route.tab + "|" + (state.route.q.view || "") + "|"', js)
+        self.assertIn("flex: 1; min-width: 0;", css)
+        self.assertIn(".asof { position: relative; display: inline-flex; align-items: center; gap: var(--sp-2); flex: none;", css)
+        self.assertIn("set(t.getBoundingClientRect().bottom <= top.offsetHeight + 1);", js)
+
+    def test_modal_inert_bill_labels_agent_scopes_and_manifest_start_url(self):
+        js = (self.ROOT / "app.js").read_text()
+        agents_js = (self.ROOT / "agents.js").read_text()
+        manifest = (self.ROOT / "manifest.webmanifest").read_text()
+        self.assertIn("setAppInert(true)", js)
+        self.assertIn("setAppInert(false)", js)
+        self.assertIn('for="bill-due"', js)
+        self.assertIn('for="bill-amt"', js)
+        self.assertIn("Due day must be between 1 and 31.", js)
+        self.assertIn('label.htmlFor = id;', agents_js)
+        self.assertIn('"start_url": "/#/dashboard"', manifest)
+        self.assertIn('href="#/recurring" data-act="close">Bills</a>', js)
 
 
 if __name__ == "__main__":

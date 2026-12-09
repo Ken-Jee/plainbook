@@ -24,7 +24,7 @@ readable by group or others.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MONEYHUB_PASSWORD` | (none) | Your password, 8 characters or more. Or use `MONEYHUB_PASSWORD_FILE`. |
+| `MONEYHUB_PASSWORD` | (none) | Your password, 8 characters or more. Or use `MONEYHUB_PASSWORD_FILE` (an empty file counts as unset). Optional: without it, you create the password in the app with the setup code the server prints. Set here, it always wins. |
 | `MONEYHUB_PASSWORD_FILE` | (none) | Read the password from a file only you can read. Docker uses this. |
 | `MONEYHUB_PASSWORD_HASH` | (none) | A hashed password from `moneyhub passwd-hash`. Wins over a plain password. The scrypt cost must be at least 16384 and the hash 32 bytes. |
 | `MONEYHUB_PIN` | (none) | A PIN instead of a password. It needs 8 characters or more unless Plainbook listens on 127.0.0.1; a shorter one then only works from that computer (no proxy). A password is better. |
@@ -39,23 +39,26 @@ readable by group or others.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MONEYHUB_BANK_SOURCE` | (none) | `plaid`, `simplefin`, `file` or `demo`. |
-| `MONEYHUB_BANK_KEY`, `MONEYHUB_BANK_KEY_FILE` | (none) | The key that encrypts your bank keys. Keep a copy. The file must be outside the data folder. |
+| `MONEYHUB_BANK_SOURCE` | (none) | `plaid`, `simplefin`, `file` or `demo`. Sources you set up in the app sync too. |
+| `MONEYHUB_BANK_KEY` | (none) | The key that encrypts your bank keys. Keep a copy. |
+| `MONEYHUB_BANK_KEY_FILE` | `~/.config/plainbook/bank.key` | The bank key as a file, outside the data folder. `sync --watch` makes it on first start when no key is set; `compose.yaml` puts it on the `bank-key` volume that only the sync service mounts. |
 | `PLAID_ENV` | `sandbox` | `sandbox` or `production`. |
 | `PLAID_CLIENT_ID`, `PLAID_SECRET` | (none) | Your Plaid keys. `PLAID_SECRET_FILE` also works. |
 | `PLAID_REDIRECT_URI` | (none) | An optional HTTPS address Plaid returns to. |
 | `MONEYHUB_SIMPLEFIN_SETUP_TOKEN`, `MONEYHUB_SIMPLEFIN_ACCESS_URL` | (none) | A SimpleFIN setup token, or the link you already have. |
 | `MONEYHUB_IMPORT_FILE`, `_FORMAT`, `_MAP`, `_ACCOUNT`, `_NAME`, `_CURRENCY`, `_PRESET` | (none) | For the `file` source: the path, format, CSV column map (JSON), account ID, bank name, currency and CSV preset. |
 | `MONEYHUB_BANK_DB` | `<data>/bank.sqlite` | Where bank data is kept. The web app only reads it. |
-| `MONEYHUB_LINK_HELPER` | off | `1` shows **Add a bank**. Needs `sync --watch` running; `compose.yaml` sets it. |
+| `MONEYHUB_LINK_HELPER` | off | Deprecated. The app now knows the sync helper is running from its heartbeat (`helper.json` in `MONEYHUB_HELPER_DIR`). `1` still turns on **Add a bank** when no heartbeat file exists. |
+| `MONEYHUB_HELPER_DIR` | `~/.config/plainbook/helper` | Where the sync helper publishes its heartbeat and public key, read by the app. Set it the same for both; only the sync helper should be able to write it (`compose.yaml` mounts the `helper` volume read-only in the app). Must be outside the data folder. |
+| `MONEYHUB_SYNC_STATE_DIR` | `~/.config/plainbook` | The sync helper's own folder: which sources were set up in the app, and the proof needed to replace their keys. Sync helper only, outside the data folder; `compose.yaml` uses the `bank-key` volume. |
 
 ### Files and receipts
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MONEYHUB_RECEIPTS` | off | Turn on receipts and photo uploads. |
+| `MONEYHUB_RECEIPTS` | on | Receipts and photo uploads. Set `0` to turn them off. |
 | `MONEYHUB_RECEIPTS_MIN_FREE_MB` | `5120` | Refuse uploads when free disk space falls below this. |
-| `MONEYHUB_INTAKE_MAX_MB` | `25` | The largest file `intake` accepts. |
+| `MONEYHUB_INTAKE_MAX_MB` | `25` | The largest file `intake`, or **Upload a bank file** in the app, accepts. |
 | `MONEYHUB_OCR` | off | Read photos and scanned PDFs (the `ocr` profile sets it). |
 | `MONEYHUB_RECEIPT_GRAMMAR` | `v1` | `v2` turns on the [more detailed receipt reader](bank-and-files.md#a-more-detailed-receipt-reader). |
 | `MONEYHUB_RECEIPT_PACKS` | (none) | The folder of store files (`*.json`) for that reader. |
@@ -133,11 +136,13 @@ aliases for them.
 | Command | What it does |
 |---|---|
 | `sync` | Sync your bank once |
-| `sync --watch` | Keep syncing: every 30 minutes (4 hours for SimpleFIN), and when asked |
+| `sync --watch` | The sync helper: keeps syncing every source, every 30 minutes (4 hours for SimpleFIN) and when asked, and takes bank keys from the app |
 | `link [--watch] [--page] [--lan]` | Finish connecting a bank; `--page` serves Plaid's window on 127.0.0.1 (`--lan` allows a private-network `--bind`; the page is plain HTTP) |
 | `bank-key --out FILE` | Make a new bank key in a private file outside the data folder (never overwrites) |
+| `bank-key --show` | Print the bank key the sync helper uses, to save a copy (run it where the helper runs) |
+| `bank-settings --forget NAME` | Remove the `simplefin` or `plaid` keys saved in the app, when you no longer have the current ones |
 | `bank-token --item ID` | Save a Plaid access token read from stdin (`--env`, `--institution-name`) |
-| `plaid-cost --plan trial\|paid --items-used N` | Note your Plaid plan and how many connections you've used (`--show`, `--clear`) |
+| `plaid-cost --plan PLAN --items-used N` | Note your Plaid plan, the same choice **Add a bank** asks for: `trial`, `pay-as-you-go`, `growth`, `custom` or `unknown` (`paid` still works). `--items-used` is how many connections you've used, needed for `trial`. Also `--show`, `--clear` |
 | `check` | Where the bank data is, and how much is in it |
 | `reconcile` | Check that the numbers add up |
 
@@ -162,6 +167,56 @@ moneyhub import-file statement.csv --account checking --map \
     "date_format": "%m/%d/%Y"}'
 ```
 
+#### Uploading a bank file over HTTP
+
+**Upload a bank file** in the app sends the file to `POST /api/files/upload?name=FILE`, with the
+file itself as the request body. It needs you signed in, from the app's own page (and its request
+token, when sign-in is on). `name` must end in `.csv`, `.ofx` or `.qfx`, and an OFX or QFX file
+must say OFX near its top. Add `&preset=NAME` to pick a [CSV layout](bank-and-files.md#bank-statements).
+The answer is `201` with an `id`. The server only saves the file; the `uploads` background job
+imports it within a few seconds.
+
+`GET /api/files/upload?id=ID` then answers `"state": "queued"`, or `"state": "done"` with:
+
+| Field | What it means |
+|---|---|
+| `status` | `loaded`, `duplicate` (this exact file was imported before) or `failed` |
+| `added` | New transactions |
+| `skipped` | Transactions that were already there |
+| `accounts` | Accounts the file added to |
+| `error` | Why it failed, in plain words |
+| `presets` | When a CSV's layout wasn't recognized: the layouts to try |
+
+A refused upload answers `401` (not signed in), `403` (another site, or no request token), `415`
+(not a CSV, OFX or QFX file), `413` (over `MONEYHUB_INTAKE_MAX_MB`) or `400` (empty, or an unknown
+preset). Results are kept for a day.
+
+#### Bank keys over HTTP
+
+The SimpleFIN and Plaid cards in the app send keys to `POST /api/connections/setup`, signed in, from
+the app's own page, with its request token. The body is `{"source": "simplefin" | "plaid", "sealed": {...}}`:
+the keys as a JSON object, with the `nonce` from `GET /api/connections` (`helper.nonce`; each works once),
+sealed in the browser to the sync helper's public key (`helper.public_key`; ECDH P-256, HKDF-SHA256,
+AES-256-GCM; `moneyhub_oss/static/seal.js` has the format). The server checks the sealed blob's shape and
+size only, and writes it to `link/setup-<id>.json` for the helper. A page on plain HTTP can't seal, so it
+may send `"plain": {...}` instead; the server adds the current nonce if it is missing, seals it on arrival
+and keeps no copy. While 8 requests are waiting for the helper, new ones get `429`.
+
+| `source` | Keys |
+|---|---|
+| `simplefin` | `setup_token` |
+| `plaid` | `client_id`, `secret`, `env` (`sandbox` or `production`), optional `redirect_uri` |
+
+Replacing saved keys also needs `current`: the setup token or Plaid secret saved now. The answer is `202`
+with an `id`; `GET /api/connections/setup?id=ID` then answers `"state": "waiting"`, `"done"`, or
+`"failed"` with an `error` in plain words; a done or failed answer is given once. A refused request answers `401` (not signed in), `403`
+(another site, or no request token), `400` (unknown source or a malformed blob), `413` (over 4 KB of
+keys), `409` (that source is set in the sync helper's own settings), `429` (too many waiting) or `503`
+(the sync helper is not running).
+
+`POST /api/connections/bank-key` with `{"fingerprint": "..."}` records that you saved a copy of the bank
+key with that fingerprint, so the app stops asking.
+
 ### Suggestions and reminders
 
 | Command | What it does |
@@ -177,7 +232,7 @@ moneyhub import-file statement.csv --account checking --map \
 ### Receipts
 
 `receipts-categorize`, `receipts-match` and `receipts-reconcile --counts` sort, match and check
-receipts. The background job runs them only when `MONEYHUB_RECEIPTS=1`.
+receipts. The background job runs them unless `MONEYHUB_RECEIPTS=0`.
 
 ### Running it
 
@@ -188,6 +243,7 @@ receipts. The background job runs them only when `MONEYHUB_RECEIPTS=1`.
 | `restore FILE [--force] [--dry-run]` | Check and restore a backup |
 | `schedule [--once\|--dry-run] [--jobs LIST] [--interval N]` | Run the background jobs on a timer |
 | `passwd-hash` | Hash a password read from stdin |
+| `setup-code` | Make a new one-time setup code for creating the password in the app (only while there's no password) |
 | `sessions revoke-all` | End every sign-in; every browser and device signs in again |
 | `mcp --stdio` | Serve the [assistant tools](ai-agents.md) over MCP |
 

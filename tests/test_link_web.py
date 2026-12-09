@@ -32,6 +32,7 @@ class WebLinkToPlaid(unittest.TestCase):
         self.cipher = crypto.TokenCipher(KEY)
         self.plaid_client = plaid.Plaid("sandbox", fakeplaid.CLIENT_ID, fakeplaid.SECRET)
         self.env = mock.patch.dict(os.environ, {
+            net.LOOPBACK_TEST_FLAG: "1",
             net.TEST_URL_ENV: self.fake.url,
             "PLAID_ENV": "sandbox",
             "PLAID_CLIENT_ID": fakeplaid.CLIENT_ID,

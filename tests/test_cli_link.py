@@ -131,6 +131,29 @@ class BankKeyAndToken(unittest.TestCase):
             self.assertIn("sync", json.loads((ddir / cli.SYNC_STATE).read_text())["jobs"])
             self.assertFalse((ddir / scheduler.STATE).exists())
 
+    def test_sync_watch_survives_a_failing_setup_tick(self):
+        class StopLoop(BaseException):
+            pass
+
+        def stop(_s):
+            raise StopLoop
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ddir = root / "data"
+            ddir.mkdir(mode=0o700)
+            out = io.StringIO()
+            env = {"MONEYHUB_DATA_DIR": str(ddir), "HOME": str(root), "MONEYHUB_BANK_SOURCE": "file"}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch("signal.signal", lambda *a: None), \
+                    mock.patch("time.sleep", stop), \
+                    mock.patch("moneyhub_oss.sources.setup.Helper.tick", side_effect=OSError("link/ is jammed")), \
+                    mock.patch("moneyhub_oss.cli._sync_job", return_value={"state": "ok"}) as job:
+                with self.assertRaises(StopLoop), contextlib.redirect_stdout(out):
+                    cli.main(["sync", "--watch"])
+            job.assert_called_once()
+            self.assertIn("setup: link/ is jammed", out.getvalue())
+
     def test_simplefin_syncs_every_four_hours(self):
         from moneyhub_oss.config import Config
         with tempfile.TemporaryDirectory() as d:

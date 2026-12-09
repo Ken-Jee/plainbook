@@ -24,8 +24,8 @@ fn parser() -> Parser {
     p.sub("bills-import", None).add(Act::pos("file"));
     p.sub("paydays", None).add(Act::pos("cadence").choices(&["weekly", "biweekly", "monthly"])).add(Act::pos("anchor"));
     p.sub("plaid-cost", None)
-        .group(true, vec![Act::opt("--plan").choices(&["trial", "paid"]), Act::flag("--show"), Act::flag("--clear")])
-        .add(Act::opt("--items-used").int().help("lifetime Production Items (Items ever created), from the Plaid dashboard"));
+        .group(true, vec![Act::opt("--plan").choices(&["trial", "pay-as-you-go", "growth", "custom", "unknown", "paid"]), Act::flag("--show"), Act::flag("--clear")])
+        .add(Act::opt("--items-used").int().help("lifetime Production Items (Items ever created), from the Plaid dashboard; needed with --plan trial"));
     p.sub("sync-run", None);
     p.sub("reconcile", None);
     p.sub("export-staged", None).add(Act::pos("dir"));
@@ -260,6 +260,14 @@ mod tests {
             let err = parse(&["subs-suggest", gone, "rows.csv"]).err().expect("option must be rejected");
             assert_eq!(err.code, 2, "{gone}");
         }
+    }
+
+    #[test]
+    fn plaid_cost_takes_each_plan_and_the_older_paid() {
+        for plan in ["trial", "pay-as-you-go", "growth", "custom", "unknown", "paid"] {
+            assert_eq!(s(&parsed(&["plaid-cost", "--plan", plan]), "plan"), Some(plan));
+        }
+        assert_eq!(parse(&["plaid-cost", "--plan", "free"]).err().map(|e| e.code), Some(2));
     }
 
     #[test]

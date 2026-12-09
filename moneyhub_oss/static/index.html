@@ -26,9 +26,9 @@
     <div class="top-row">
       <div class="brand" id="brand"><span class="brand-t">plainbook</span></div>
       <div class="top-tools">
-        <button class="asof" id="asof" type="button" aria-label="Loading bank data. Opens settings"><span class="dot"></span><span class="asof-text">…</span></button>
-        <button class="hdr-btn check" id="checks-badge" type="button" data-sheet="reconcile" aria-label="Totals not checked against your bank yet. Opens the numbers check">✓</button>
-        <button class="hdr-btn" id="resync-btn" type="button" data-act="resync" aria-label="Resync now"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="asof" id="asof" type="button" aria-label="Loading bank data. Shows sync status"><span class="dot"></span><span class="asof-text">…</span></button>
+        <button class="hdr-btn check" id="checks-badge" type="button" data-sheet="reconcile" aria-label="Totals not checked against your bank yet. Opens the numbers check" hidden>✓</button>
+        <button class="hdr-btn" id="settings-btn" type="button" data-sheet="settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
       </div>
     </div>
   </header>
@@ -45,6 +45,7 @@
 </div>
 <script src="/charts.js?v=__VERSION__" defer></script>
 <script src="/catsearch.js?v=__VERSION__" defer></script>
+<script src="/seal.js?v=__VERSION__" defer></script>
 <script src="/session.js?v=__VERSION__" defer></script>
 <script src="/app.js?v=__VERSION__" defer></script>
 </body>

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 include!(concat!(env!("OUT_DIR"),"/assets.rs"));
 
-pub const PUBLIC_PATHS: [&str; 19] = ["/", "/index.html", "/manifest.webmanifest", "/sw.js", "/tokens.css", "/app.css", "/app.js", "/session.js",
-    "/charts.css", "/charts.js", "/catsearch.js", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico",
+pub const PUBLIC_PATHS: [&str; 20] = ["/", "/index.html", "/manifest.webmanifest", "/sw.js", "/tokens.css", "/app.css", "/app.js", "/session.js",
+    "/charts.css", "/charts.js", "/catsearch.js", "/seal.js", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico",
     "/agents.html", "/agents.js", "/connect.js", "/fonts/Inter-latin-var.woff2"];
 
 pub struct Asset {

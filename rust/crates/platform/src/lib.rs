@@ -53,6 +53,11 @@ pub mod simplefin_source;
 
 pub mod link_job;
 
+pub mod setup;
+
+pub mod key_copy;
+pub mod pairing;
+
 pub mod link_page;
 pub mod scheduler;
 

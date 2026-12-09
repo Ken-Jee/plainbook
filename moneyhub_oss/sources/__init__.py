@@ -45,6 +45,41 @@ REGISTRY: dict[str, Callable[[], BankSource]] = {
 }
 
 
+class SourcesFailed(Exception):
+    def __init__(self, message: str, counts: dict):
+        super().__init__(message)
+        self.counts = counts
+
+
+class Several:
+    """Several sources synced one after another, as the Rust sync does."""
+
+    def __init__(self, names: list[str]):
+        self.names, self.name = names, "+".join(names)
+
+    def sync(self, cfg) -> dict:
+        counts, errors = {}, []
+        for name in self.names:
+            try:
+                got = get(name).sync(cfg) or {}
+            except Exception as e:
+                errors.append(f"{name} sync failed: {str(e)[:140] or type(e).__name__}")
+                continue
+            for k in ("added", "modified", "removed"):
+                if isinstance(got.get(k), int):
+                    counts[k] = counts.get(k, 0) + got[k]
+        if errors:
+            raise SourcesFailed("; ".join(errors), counts)
+        return counts
+
+
+def active(cfg) -> list[str]:
+    """The sources to sync: the one MONEYHUB_BANK_SOURCE names, then any set up in the app."""
+    from .setup import stored_kinds
+    names = [cfg.bank_source] if cfg.bank_source in REGISTRY else []
+    return names + [k for k in stored_kinds(cfg.bank_db) if k not in names]
+
+
 def get(name: str | None) -> BankSource:
     if not name:
         raise SourceNotConfigured("no bank source configured (set MONEYHUB_BANK_SOURCE)")

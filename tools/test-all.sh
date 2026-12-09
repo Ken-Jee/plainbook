@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 root=$PWD
 py=${PYTHON:-$root/.venv/bin/python}
 cargo() { command cargo "$1" --locked --manifest-path rust/Cargo.toml "${@:2}"; }  # flags go after the subcommand
-rel=$root/rust/target/release
+rel=${CARGO_TARGET_DIR:-$root/rust/target}/release
 bin=$rel/moneyhub
 export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
 # WebKit asks GLib whether the machine is online. On hosts where NetworkManager says "disconnected" (VMs, containers)
@@ -46,9 +46,10 @@ for group in "${groups[@]}"; do
       step native-contracts "$py" tools/native_contracts.py --reference . --rust "$bin" --out "$out/native-contracts.json" ;;
     native-browser)
       step native-browser-classes env MONEYHUB_TEST_NATIVE_BIN="$bin" "$py" -m unittest tests.test_recurring_ui \
-        tests.test_browser_ux.FiguresChromium tests.test_browser_ux.FiguresWebKit tests.test_dashboard_ui tests.test_planner_ui ;;
+        tests.test_browser_ux.FiguresChromium tests.test_browser_ux.FiguresWebKit tests.test_browser_ux.ConnectionsFakeLink tests.test_browser_ux.FileUploadUI tests.test_browser_ux.SimpleFinSetupUI tests.test_critique_fixes_ui.CritiqueFixesChromium tests.test_critique_fixes_ui.NoWorkerUploadChromium tests.test_spend_tabs_ui.SpendTabsChromium tests.test_bills_total \
+        tests.test_dashboard_ui tests.test_planner_ui tests.test_bill_form_ui.BillFormChromium ;;
     native-scripts)
-      for script in valuations money_paths alerts transactions calendar_goals auth_hardening; do
+      for script in valuations money_paths alerts transactions calendar_goals auth_hardening file_upload setup secrets; do
         step "native-$script" "$py" "tests/native_$script.py" "$bin"
       done
       for script in csrf publication widgets backup; do
@@ -63,6 +64,7 @@ for group in "${groups[@]}"; do
       check sender --rust "$rel/notifier-pure"
       check trial --rust "$rel/notifier-pure"
       check reconcile --rust "$rel/rebuild-pure"
+      check sorter --rust "$rel/rebuild-pure"
       check notifier --pure "$rel/notifier-pure"
       check plugin_intake --pure "$rel/platform-pure"
       check intake --pure "$rel/platform-pure"

@@ -3,6 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-
 WORKDIR /src
 COPY rust ./rust
 COPY moneyhub_oss/static ./moneyhub_oss/static
+COPY moneyhub_oss/builtin_sort.json ./moneyhub_oss/builtin_sort.json
 ARG CARGO_BUILD_JOBS=2
 RUN CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS cargo build --locked --release \
     --manifest-path rust/Cargo.toml -p server --bin moneyhub --features workers/bundled
@@ -14,7 +15,7 @@ RUN python3 tools/third_party_rust.py --notices /src/NOTICES
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 \
     && useradd --create-home --uid 10001 moneyhub \
-    && mkdir -p /data && chown moneyhub /data
+    && mkdir -p /data /bank-key /helper && chown moneyhub /data /bank-key /helper && chmod 700 /bank-key /helper
 COPY --from=build /src/rust/target/release/moneyhub /usr/local/bin/moneyhub
 COPY --from=build /src/NOTICES /usr/share/doc/plainbook/NOTICES
 COPY LICENSE /usr/share/doc/plainbook/LICENSE
@@ -35,7 +36,7 @@ FROM python:3.12-slim-bookworm AS plugins
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 \
     && pip install --no-cache-dir cryptography \
     && useradd --create-home --uid 10001 moneyhub \
-    && mkdir -p /data && chown moneyhub /data
+    && mkdir -p /data /bank-key /helper && chown moneyhub /data /bank-key /helper && chmod 700 /bank-key /helper
 COPY --from=runtime /usr/local/bin/ /usr/local/bin/
 COPY --from=runtime /usr/share/doc/plainbook/ /usr/share/doc/plainbook/
 COPY moneyhub_oss /opt/moneyhub/plugin-host/moneyhub_oss

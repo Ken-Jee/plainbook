@@ -98,6 +98,9 @@ const ICONS = {
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   settings: '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
+  bell: '<path d="M10.27 21a2 2 0 0 0 3.46 0"/><path d="M3.26 15.33A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.67C19.41 13.96 18 12.5 18 8A6 6 0 0 0 6 8c0 4.5-1.41 5.96-2.74 7.33"/>',
+  gear: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  sparkle: '<path d="M12 3.5 13.9 9l5.6 2-5.6 2-1.9 5.5-1.9-5.5-5.6-2 5.6-2z"/><path d="M19 3.5v3M17.5 5h3"/>',
   "chev-l": '<path d="m15 18-6-6 6-6"/>',
   grip: '<circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/>',
   sliders: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
@@ -122,9 +125,10 @@ function pinTitle(view) {
   if (pinObs) pinObs.disconnect();
   pinObs = null;
   const top = $(".top"), t = view.querySelector(".band-title"), name = $("#brand .brand-t");
-  const set = (on) => { top.classList.toggle("pinned", on); const v = on ? t.textContent : APP_NAME; if (name.textContent !== v) name.textContent = v; };
+  const title = (t && t.textContent.trim()) || APP_NAME;
+  const set = (on) => { top.classList.toggle("pinned", on); const v = on ? title : APP_NAME; if (name.textContent !== v) name.textContent = v; };
   if (!t || !("IntersectionObserver" in window)) return set(false);
-  set(false);
+  set(t.getBoundingClientRect().bottom <= top.offsetHeight + 1);
   pinObs = new IntersectionObserver(([e]) => set(!e.isIntersecting && e.boundingClientRect.bottom <= e.rootBounds.top + 1), { rootMargin: `-${top.offsetHeight}px 0px 0px 0px` });
   pinObs.observe(t);
 }
@@ -187,9 +191,11 @@ const get = (p) => api("GET", p);
 let toastT, txnOpenT;
 function clearToast() {
   clearTimeout(toastT);
-  $("#toast").classList.remove("show");
-  $("#toast").classList.remove("candidate-toast");
-  document.querySelectorAll(".sheet-notice").forEach((el) => el.remove());
+  const el = $("#toast");
+  el.classList.remove("show");
+  el.classList.remove("candidate-toast");
+  el.textContent = "";
+  document.querySelectorAll(".sheet-notice").forEach((x) => x.remove());
 }
 function toast(msg, o = {}) {
   clearToast();
@@ -300,7 +306,7 @@ function renderAsOf() {
   const said = cls === "offline" ? `Offline, showing ${from}` : cls === "busy" ? `Bank sync running, showing ${from}`
     : cls === "error" ? `Bank sync problem, showing ${from}` : cls === "stale" ? `Not refreshed today, showing ${from}`
     : m ? `Up to date, ${from}` : "Loading bank data";
-  el.setAttribute("aria-label", `${said}. Opens settings`); el.title = el.getAttribute("aria-label");
+  el.setAttribute("aria-label", `${said}. Shows sync status`); el.title = el.getAttribute("aria-label");
   const ck = $("#checks-badge");
   if (ck) {
     const ok = m ? m.checks_ok : null;
@@ -309,9 +315,8 @@ function renderAsOf() {
     ck.setAttribute("aria-label", (ok === false ? "A total doesn't match your bank" : ok ? "Totals match your bank" : "Totals not checked against your bank yet")
       + ". Opens the numbers check");
     ck.title = ck.getAttribute("aria-label");
+    ck.hidden = !m || ok === true;  // shown only when there's something to look at; Spending keeps the check
   }
-  const rb = $("#resync-btn");
-  if (rb) { rb.classList.toggle("busy", busy); rb.disabled = busy; }
 }
 function asofShort(iso) {
   if (!iso) return "—";
@@ -369,13 +374,15 @@ function mountCharts(root) {
   CHART_SLOTS.clear();
 }
 const money0 = (c) => fmt.money(c, { round: true });
+// Whole dollars as money0 shows them, so sums of shown figures add up.
+const shown0 = (c) => Math.sign(c) * Math.round(Math.abs(c) / 100) * 100;
 const roundedMoney = (c, o = {}) => `${c % 100 ? "≈" : ""}${fmt.money(c, { round: true, ...o })}`;
 const exclusionNote = (nw, reviewLink = true) => {
   const rows = nw.exclusions || [], n = rows.length;
   if (!n) return '<p class="cap" data-nw-completeness>All accounts included</p>';
   const untyped = rows.filter(a => a.reasons.includes("unclassified")).length;
   const missing = rows.filter(a => a.reasons.includes("balance_unavailable")).length;
-  return `<p class="cap" data-nw-completeness>Current total incomplete · ${n} account${n === 1 ? "" : "s"} not counted: ${[untyped ? `${untyped} unclassified` : "", missing ? `${missing} balance unavailable` : ""].filter(Boolean).join("; ")}.${reviewLink ? ' <a class="link" href="#/more">Review accounts</a>.' : ""}</p>`;
+  return `<p class="cap" data-nw-completeness>Current total incomplete · ${n} account${n === 1 ? "" : "s"} not counted: ${[untyped ? `${untyped} unclassified` : "", missing ? `${missing} balance unavailable` : ""].filter(Boolean).join("; ")}.${reviewLink ? ' <a class="link" href="#/networth?at=accounts">Review accounts</a>.' : ""}</p>`;
 };
 function monthBars(points, o = {}) {
   if (!points.length) return `<div class="empty">Nothing here yet.</div>`;
@@ -389,12 +396,16 @@ function monthBars(points, o = {}) {
 }
 function dateLine(points, o = {}) {
   if (points.length < 2) return `<div class="empty">Not enough history yet.</div>`;
+  const multiYear = points[0].date.slice(0, 4) !== points[points.length - 1].date.slice(0, 4);
   const opts = {
-    points: points.map((p) => ({ key: p.date, label: fmt.date(p.date, { short: true }), value: p.cents })),
+    // Across a year end, the axis shows month and year and each reading its full date.
+    points: points.map((p) => multiYear ? { key: p.date, label: fmt.date(p.date, { year: true }), axis: fmt.month(p.date.slice(0, 7), { short: true }), value: p.cents }
+      : { key: p.date, label: fmt.date(p.date, { short: true }), value: p.cents }),
     guides: o.guides || [], dots: !!o.dots, zero: !!o.zero, format: o.format || ((c) => fmt.money(c)), formatAxis: o.formatAxis || money0,
     height: o.height || 190, axisLeft: !!o.axisLeft, compact: !!o.compact, endpoint: !!o.endpoint, ariaLabel: o.label || "History; hold and slide to read each point", onSelect: o.onSelect,
   };
-  return chartSlot("line", opts, lineChart(points, { zero: o.zero, dots: o.dots, guides: (o.guides || []).map((g) => ({ v: g.value, label: g.label })), fmt: o.formatAxis }));
+  return chartSlot("line", opts, lineChart(points, { zero: o.zero, dots: o.dots, guides: (o.guides || []).map((g) => ({ v: g.value, label: g.label })), fmt: o.formatAxis,
+    labelFn: multiYear ? (p) => fmt.month(p.date.slice(0, 7), { short: true }) : null }));
 }
 
 async function feedback(body, returnTxn) {
@@ -426,8 +437,8 @@ function nav(tab, q = {}) {
   const qs = new URLSearchParams(q).toString();
   location.hash = `#/${tab}${qs ? "?" + qs : ""}`;
 }
-const TAB_OF = { dashboard: "dashboard", transactions: "transactions", spending: "spending", plan: "spending", recurring: "recurring", more: "more", checks: "dashboard", connections: "more", merchant: "transactions", category: "spending", account: "more", categories: "spending", receipts: "dashboard", receipt: "dashboard", folder: "spending" };
-const OLD_TABS = { home: "dashboard", activity: "transactions", spend: "spending", bills: "recurring", accounts: "more" };
+const TAB_OF = { dashboard: "dashboard", transactions: "transactions", spending: "spending", plan: "spending", recurring: "recurring", more: "more", networth: "more", checks: "dashboard", connections: "more", merchant: "transactions", category: "spending", account: "more", categories: "spending", receipts: "dashboard", receipt: "dashboard", folder: "spending" };
+const OLD_TABS = { home: "dashboard", activity: "transactions", spend: "spending", bills: "recurring", accounts: "networth" };
 async function route() {
   clearTimeout(txnOpenT);
   state.route = parseHash();
@@ -436,8 +447,12 @@ async function route() {
     history.replaceState(history.state, "", `#/${OLD_TABS[state.route.tab]}${qs ? "?" + qs : ""}`);
     state.route = parseHash();
   }
+  if (state.route.tab === "more" && state.route.q.period) {  // #/more?period= was the net worth page before More became a menu
+    history.replaceState(history.state, "", "#/networth?" + location.hash.split("?")[1]);
+    state.route = parseHash();
+  }
   if (state.route.tab !== "transactions") clearTimeout(searchT);
-  const views = { dashboard: home, transactions: activity, spending: spend, plan: (q) => spend({ ...q, view: "plan" }), recurring: bills, more: accounts, checks, merchant, category, folder, account: accountPage, categories, connections,
+  const views = { dashboard: home, transactions: activity, spending: spend, plan: (q) => spend({ ...q, view: "plan" }), recurring: bills, more: moreMenu, networth: accounts, checks, merchant, category, folder, account: accountPage, categories, connections,
     ...(receiptsOn() ? { receipts: receiptsView, receipt: receiptPage } : {}) };
   if (state.route.tab !== "connections") clearTimeout(connPoll);
   let fn = views[state.route.tab] || home;
@@ -446,8 +461,8 @@ async function route() {
     fn = (q) => viewsPage({ ...q, id });
   }
   document.body.classList.toggle("wnav-page", state.route.tab === "category");
-  document.body.classList.toggle("nw-page", state.route.tab === "more");
-  const activeTab = state.route.tab.startsWith("views/") ? "more" : (TAB_OF[state.route.tab] || "dashboard");
+  document.body.classList.toggle("nw-page", state.route.tab === "networth");
+  const activeTab = state.route.tab.startsWith("views/") || state.route.q.from === "more" ? "more" : (TAB_OF[state.route.tab] || "dashboard");
   document.querySelectorAll(".tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === activeTab));
   const view = $("#view");
   const token = (state.loading = Symbol());
@@ -455,7 +470,7 @@ async function route() {
     const html = await fn(state.route.q);
     if (state.loading !== token) return;
     const same = state.lastRendered === location.hash;
-    const page = state.route.tab + "|" + (state.route.q.id || state.route.q.key || "");
+    const page = state.route.tab + "|" + (state.route.q.view || "") + "|" + (state.route.q.id || state.route.q.key || "");
     const quiet = same || state.lastPage === page;
     const y = window.scrollY;
     const keep = same ? [...view.querySelectorAll("details[open] > summary")].map((x) => x.textContent.trim()) : [];
@@ -463,7 +478,6 @@ async function route() {
     view.innerHTML = html;
     if (keep.length) view.querySelectorAll("details > summary").forEach((x) => { if (keep.includes(x.textContent.trim())) x.parentElement.open = true; });
     mountCharts(view);
-    pinTitle(view);
     const selTile = view.querySelector(".sp-tiles button.sp-tile.on");
     if (selTile) { const row = selTile.parentElement; row.scrollLeft = Math.max(0, selTile.offsetLeft - row.offsetLeft + selTile.offsetWidth + 20 - row.clientWidth); }
     view.querySelectorAll(".sp-tiles").forEach((row) => {
@@ -471,9 +485,15 @@ async function route() {
       fade(); row.addEventListener("scroll", fade, { passive: true });
     });
     window.scrollTo(0, quiet ? y : 0);
+    pinTitle(view);
     state.lastRendered = location.hash;
     state.lastPage = page;
     view.dispatchEvent(new CustomEvent("rendered"));
+    if (!same && state.route.tab === "networth" && state.route.q.at === "accounts") {
+      const list = view.querySelector(".nw-sec, .mo-accts");
+      let y = 0; for (let e = list; e; e = e.offsetParent) y += e.offsetTop;  // offsets ignore the entry animation's shift
+      if (list) window.scrollTo(0, y - $(".top").offsetHeight - 8);
+    }
     if (!same && state.route.tab === "connections") {
       const account = view.querySelector(".connection-review");
       if (account) { account.scrollIntoView({ block: "center" }); account.focus({ preventScroll: true }); }
@@ -498,31 +518,116 @@ async function loadAuth() {
   try { const r = await fetch("/api/login", { credentials: "same-origin" }); if (r.ok) AUTH = await r.json(); } catch { }
   return AUTH;
 }
-function loginForm() {
+// Passkeys (Face ID, Touch ID, a security key) for signing in. The server registers and checks them
+// (rust/crates/server/src/passkey.rs).
+const PK = {
+  ok: () => !!(window.PublicKeyCredential && navigator.credentials && window.isSecureContext !== false && window.MHSeal),
+  async status() {
+    try { const r = await fetch("/api/passkeys/status", { credentials: "same-origin" }); return r.ok ? await r.json() : {}; } catch { return {}; }
+  },
+  async post(path, body) {
+    const r = await window.mhSessionFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}), credentials: "same-origin" });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  },
+  enc: (b) => MHSeal.b64(b), dec: (s) => MHSeal.unb64(s),
+  async signIn() {
+    const o = await PK.post("/api/passkeys/login/start"), p = o.publicKey;
+    p.challenge = PK.dec(p.challenge); p.allowCredentials = (p.allowCredentials || []).map((x) => ({ ...x, id: PK.dec(x.id) }));
+    const c = await navigator.credentials.get({ publicKey: p }), r = c.response;
+    await PK.post("/api/passkeys/login/finish", { id: o.id, credential: { id: c.id, rawId: PK.enc(c.rawId), type: c.type,
+      response: { authenticatorData: PK.enc(r.authenticatorData), clientDataJSON: PK.enc(r.clientDataJSON), signature: PK.enc(r.signature), userHandle: r.userHandle ? PK.enc(r.userHandle) : null } } });
+  },
+  async register(secret) {
+    await PK.post("/api/passkeys/pin", { pin: secret });
+    const o = await PK.post("/api/passkeys/register/start", { label: /iPhone|iPad/.test(navigator.userAgent) ? "iPhone" : "This device" }), p = o.publicKey;
+    p.challenge = PK.dec(p.challenge); p.user.id = PK.dec(p.user.id); p.excludeCredentials = (p.excludeCredentials || []).map((x) => ({ ...x, id: PK.dec(x.id) }));
+    const c = await navigator.credentials.create({ publicKey: p });
+    await PK.post("/api/passkeys/register/finish", { id: o.id, credential: { id: c.id, rawId: PK.enc(c.rawId), type: c.type,
+      response: { attestationObject: PK.enc(c.response.attestationObject), clientDataJSON: PK.enc(c.response.clientDataJSON) } } });
+  },
+  cancelled: (e) => e && (e.name === "NotAllowedError" || e.name === "AbortError"),
+};
+function loginForm(pk) {
   const pw = AUTH.auth === "password";
   return `<form class="login" id="login" autocomplete="off">
     <div class="mark" aria-hidden="true"></div>
     <div class="title">${APP_NAME}</div><p class="sub">${pw ? "Enter your password" : "Enter your PIN"}</p>
-    <div class="field"><input id="pin" type="password" ${pw ? "" : 'inputmode="numeric" '}autocomplete="current-password" aria-label="${pw ? "Password" : "PIN"}" autofocus></div>
-    <button class="btn primary block" type="submit">Sign in</button><p class="cap" id="login-err"></p></form>`;
+    <div class="field"><input id="pin" type="password" autocomplete="current-password" aria-label="${pw ? "Password" : "PIN"}" autofocus></div>
+    <button class="btn primary block" type="submit">Sign in</button>
+    ${pk ? `<button class="btn block passkey-in" type="button" id="pk-in">Sign in with Face ID</button>` : ""}<p class="cap" id="login-err"></p></form>`;
+}
+function firstRunForm() {
+  return `<form class="login first-run" id="first-run" autocomplete="off">
+    <div class="mark" aria-hidden="true"></div>
+    <div class="title">${APP_NAME}</div><p class="sub">Create a password to keep your money private</p>
+    <div class="field"><label for="fr-code">Setup code</label><input id="fr-code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX" required></div>
+    <p class="cap fr-where">It's in your server's log. Or run <b>moneyhub setup-code</b> there.</p>
+    <div class="field"><label for="fr-pw">New password</label><input id="fr-pw" type="password" autocomplete="new-password" minlength="${AUTH.min_length}" required></div>
+    <button class="btn primary block" type="submit">Create password</button><p class="cap" id="login-err" role="alert"></p></form>`;
+}
+async function signedInNow() { store.set("mh-signed-in", true); $("#tabs").style.display = ""; await boot(); }
+function offerPasskey(secret) {
+  $("#view").innerHTML = `<div class="login first-run" id="offer-passkey"><div class="mark" aria-hidden="true"></div>
+    <div class="title">Use Face ID next time?</div><p class="sub">Or your device's fingerprint or passkey. Your password still works.</p>
+    <div class="btn-col"><button class="btn primary block" id="pk-on">Turn on</button><button class="btn block" id="pk-skip">Not now</button></div><p class="cap" id="login-err" role="alert"></p></div>`;
+  $("#pk-skip").addEventListener("click", signedInNow);
+  $("#pk-on").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try { await PK.register(secret); toast("Face ID is on"); await signedInNow(); }
+    catch (err) { e.target.disabled = false; $("#login-err").textContent = PK.cancelled(err) ? "Face ID was cancelled. Try again, or tap Not now." : err.message; }
+  });
 }
 function showLogin() {
   const mode0 = AUTH.auth;
+  let pk = false;
   const render = () => {
-    $("#view").innerHTML = loginForm();
+    if (AUTH.auth === "setup") return renderFirstRun();
+    $("#view").innerHTML = loginForm(pk);
     const field = $("#pin"); if (field) field.focus();
     $("#login").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         await api("POST", "/api/login", AUTH.auth === "password" ? { password: $("#pin").value } : { pin: $("#pin").value });
-        store.set("mh-signed-in", true);
-        $("#tabs").style.display = ""; await boot();
+        await signedInNow();
       } catch (err) { $("#login-err").textContent = err.message === "unauthorized" ? (AUTH.auth === "password" ? "Wrong password" : "Wrong PIN") : err.message; }
+    });
+    const viaPasskey = $("#pk-in");
+    if (viaPasskey) viaPasskey.addEventListener("click", async () => {
+      try { await PK.signIn(); await signedInNow(); }
+      catch (err) { $("#login-err").textContent = PK.cancelled(err) ? "Face ID was cancelled" : "That passkey didn't work. Use your password."; }
+    });
+  };
+  const renderFirstRun = () => {
+    $("#view").innerHTML = firstRunForm();
+    $("#fr-code").focus();
+    $("#first-run").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const go = e.target.querySelector('[type="submit"]'), password = $("#fr-pw").value;
+      go.disabled = true;
+      try {
+        const r = await window.mhSessionFetch("/api/setup", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin",
+          body: JSON.stringify({ code: $("#fr-code").value, password }) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        AUTH = { ...AUTH, auth: "password" };
+        const s = PK.ok() ? await PK.status() : {};
+        if (s.enabled) offerPasskey(password); else await signedInNow();
+      } catch (err) {
+        go.disabled = false;
+        $("#login-err").textContent = err.message === "wrong setup code" ? "That setup code isn't right. Check your server's log." : err.message;
+        if (/set already/.test(err.message)) { AUTH.auth = "password"; render(); }
+      }
     });
   };
   $("#tabs").style.display = "none"; $("#app").classList.add("signed-out");
   render();
-  loadAuth().then((m) => { if (m.auth !== mode0 && m.auth !== "off" && !(($("#pin") || {}).value)) render(); });
+  Promise.all([loadAuth(), PK.ok() ? PK.status() : {}]).then(([m, s]) => {
+    const typed = (($("#pin") || $("#fr-pw") || {}).value);
+    const had = pk; pk = !!(s.enabled && s.registered);
+    if ((m.auth !== mode0 || pk !== had) && m.auth !== "off" && !typed) render();
+  });
 }
 
 const moreRow = (title, sub, attrs, right = "", ic = null) => `<div class="row more-row" ${attrs}>${ic ? tile(ic[0], ic[1]) : ""}<div class="main"><div class="t">${title}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>${right}<span class="chev" aria-hidden="true">›</span></div>`;
@@ -538,7 +643,7 @@ function safeSplit(s) {
   if (s.complete === false) {
     const bills = s.unknown_bills_count || 0, balances = (s.excluded_account_ids || []).length;
     const causes = [bills ? `${bills} bill${bills === 1 ? " has" : "s have"} no amount` : "", balances ? `${balances} checking account${balances === 1 ? " has" : "s have"} no balance` : ""].filter(Boolean);
-    const actions = [bills ? '<a class="link" href="#/recurring?view=list">Add amounts</a>' : "", balances ? '<a class="link" href="#/more">Review accounts</a>' : ""].filter(Boolean);
+    const actions = [bills ? '<a class="link" href="#/recurring?view=list">Add amounts</a>' : "", balances ? '<a class="link" href="#/networth?at=accounts">Review accounts</a>' : ""].filter(Boolean);
     return `<p class="cap">${esc(causes.join(" · ") || "A balance or carried amount is unavailable")} · ${esc(fmt.money(s.bills_cents, { cents: true }))} known bills</p>${actions.length ? `<p class="cap">${actions.join(" · ")}</p>` : ""}`;
   }
   const bills = Math.max(0, s.bills_cents), free = Math.max(0, s.safe_cents), short = Math.max(0, -s.safe_cents);
@@ -553,7 +658,7 @@ function safeSplit(s) {
   const cell = (k, top, v, attrs = "", cls = "") => `<${attrs ? "button type=\"button\"" : "div"} class="eq-cell${cls}" data-k="${k}" ${attrs}><span class="eq-top">${top}</span><b>${v}</b></${attrs ? "button" : "div"}>`;
   const math = `<div class="safe-eq" data-legend="safe">
     ${cell("available", "Available", esc(roundedMoney(s.available_cents)))}<span class="eq-op" aria-hidden="true">${MINUS}</span>
-    ${cell("bills", `<span data-n="bills_count">${s.bills_count}</span> bill${s.bills_count === 1 ? "" : "s"}`, `<span data-n="bills_cents">${esc(roundedMoney(bills))}</span>`, `data-sheet="how-safe" aria-label="${esc(`${s.bills_count} bills before ${until}: ${fmt.money(bills, { cents: true })}. Show them`)}"`, " tap")}<span class="eq-op" aria-hidden="true">=</span>
+    ${cell("bills", `<span data-n="bills_count">${s.bills_count}</span> bill${s.bills_count === 1 ? "" : "s"}`, `<span data-n="bills_cents">${esc(roundedMoney(bills))}</span>`, `data-sheet="how-safe" aria-label="${esc(`${s.bills_count} bill${s.bills_count === 1 ? "" : "s"} before ${until}: ${fmt.money(bills, { cents: true })}. Show them`)}"`, " tap")}<span class="eq-op" aria-hidden="true">=</span>
     ${cell("safe", "Safe", esc(roundedMoney(s.safe_cents)), "", s.safe_cents < 0 ? " neg" : "")}</div>`;
   return `${math}<div class="split" role="img" aria-label="${esc(label)}">${seg("bills", covered - est)}${seg("bills-est", est)}${seg("short", short)}${seg("free", free)}</div>
     <div class="legend"><span style="--c:var(--amber)">Bills</span>${est ? `<span class="hatch" style="--c:var(--amber)">Estimated</span>` : ""}${short ? `<span style="--c:var(--rose)">Short</span>` : `<span style="--c:var(--pos)">Free</span>`}${payday}</div>`;
@@ -561,12 +666,12 @@ function safeSplit(s) {
 function balanceTile(b, m) {
   if (!b || !b.accounts.length) return "";
   const n = b.accounts.length, when = m && m.as_of ? `as of ${fmt.time(m.as_of)}` : "";
-  const href = n === 1 ? `#/account?id=${encodeURIComponent(b.accounts[0].account_id)}` : "#/more";
-  const pend = roundedMoney(b.pending_cents, { plus: true });
-  return `<a class="card bal-tile" href="${href}" data-k="balance" aria-label="${esc(`Checking: ${roundedMoney(b.available_cents)} available, ${roundedMoney(b.posted_cents)} posted, ${b.pending_count} pending ${pend}`)}">
+  const href = n === 1 ? `#/account?id=${encodeURIComponent(b.accounts[0].account_id)}` : "#/networth?at=accounts";
+  const pend = fmt.money(b.pending_cents, { round: true, plus: true });
+  return `<a class="card bal-tile" href="${href}" data-k="balance" aria-label="${esc(`Checking: ${money0(b.available_cents)} available, ${money0(b.posted_cents)} posted, ${b.pending_count} pending ${pend}`)}">
     <div class="bal-head"><span class="db-label">Checking</span><span class="bal-meta">${esc([n > 1 ? `${n} accounts` : (b.accounts[0].mask ? `·· ${b.accounts[0].mask}` : ""), when].filter(Boolean).join(" · "))}</span><span class="chev" aria-hidden="true">›</span></div>
-    <div class="bal-row"><div class="bal-cell main" data-k="available"><span class="eq-top">Available</span><b>${esc(roundedMoney(b.available_cents))}</b></div>
-    <div class="bal-cell" data-k="posted"><span class="eq-top">Posted</span><b>${esc(roundedMoney(b.posted_cents))}</b></div>
+    <div class="bal-row"><div class="bal-cell main" data-k="available"><span class="eq-top">Available</span><b>${esc(money0(b.available_cents))}</b></div>
+    <div class="bal-cell" data-k="posted"><span class="eq-top">Posted</span><b>${esc(money0(b.posted_cents))}</b></div>
     <div class="bal-cell" data-k="pending"><span class="eq-top">Pending${b.pending_count ? ` <span class="bal-n">${b.pending_count}</span>` : ""}</span><b>${esc(pend)}</b></div></div></a>`;
 }
 function soonBill(s) {
@@ -601,7 +706,7 @@ const acctOpen = (r) => r.list.length ? `<details class="db-acct" data-k="${r.k}
 function syncLine(m) {
   const sy = m.sync || {}, busy = sy.state === "syncing" || sy.state === "requested";
   const when = busy ? "Syncing now" : m.age_hours == null ? "Not synced yet" : fmt.age(m.age_hours).replace(" h ago", m.age_hours < 1.5 ? " hour ago" : " hours ago");
-  return `<div class="db-sync" data-k="sync">${icon("repeat")}<span>${esc(when)}</span>${busy ? "" : `<span aria-hidden="true">|</span><button type="button" class="link" data-act="resync"${sy.cooldown ? ' aria-disabled="true"' : ""}>Sync now</button>`}</div>`;
+  return `<div class="db-sync" data-k="sync">${icon("repeat")}<span>${esc(when)}</span></div>`;  // Resync lives in one place: Settings › Sync and checks
 }
 function upStrip(rec) {
   const today = state.today, days = (iso) => Math.round((new Date(iso + "T12:00:00") - new Date(today + "T12:00:00")) / 86400000);
@@ -646,7 +751,7 @@ async function home(q = {}) {
     chip: nwh.some(p => p.partial) ? '<span class="db-sub nw-partial">Reconstructed partial history · cash and cards only</span>' : nwAgo != null ? dbDelta(nw.total_cents - nwAgo, "30 days ago") : "",
     body: (C && nwh.length > 1 ? C.dashLine({ values: nwh.map((p) => p.cents), ref: nwh.map((p) => p.cents), zero: false,
       aria: "Reconstructed cash and card history only; excludes investments, loans and manual items" }) : "") + exclusionNote(nw),
-    href: "#/more", ic: "chart", row: "View accounts" });
+    href: "#/networth", ic: "chart", row: "View accounts" });
   const safeCard = dbCard({ k: "safe", aria: "This paycheck: safe to spend", label: `<span>This paycheck</span><button type="button" class="info" data-sheet="how-safe" aria-label="How it's figured">${icon("info")}</button>`,
     tap: 'data-href="#/recurring?view=paychecks"', hero: s.complete === false ? "Unavailable" : esc(roundedMoney(s.safe_cents)), neg: s.complete !== false && s.safe_cents < 0, sub: `safe to spend until ${esc(fmt.date(s.until, { short: true }))}`,
     chip: shortChip(plan), body: `<div class="db-safe${s.complete === false ? " incomplete" : ""}">${safeSplit(s)}</div>`, href: "#/recurring?view=paychecks", ic: "calendar", row: "Paychecks" });
@@ -654,8 +759,10 @@ async function home(q = {}) {
   const carousel = `<div class="db-carousel" role="region" aria-roledescription="carousel" aria-label="Summary: safe to spend, spend, net worth" tabindex="0">${cards.join("")}</div>
     <div class="db-dots" aria-hidden="true">${cards.map((_, i) => `<i${i ? "" : ' class="on"'}></i>`).join("")}</div>`;
   const checks = d.checks_count;
-  let action = "";
+  const ask = paySlot(plan, tx.items.length > 0);
+  let action = "", actionLink = null;
   if (d.action) {
+    actionLink = d.action.link;
     const a = d.action, link = `data-href="${esc(a.link)}"`;
     if (a.kind === "checks") action = actionCard(link, "Check these", `${checks} to confirm`, "check");
     else if (a.kind === "subs") action = actionCard(link, "Your subscriptions", `${a.count} to confirm`, "check", "one reply: ✓ or ✗ each");
@@ -665,7 +772,8 @@ async function home(q = {}) {
       action = b ? actionCard(link, fmt.rel(b.date), `${esc(b.merchant)} ${b.estimate ? estMark(b.basis) : ""}${esc(pricedAmount(b.amount_cents))}`, "calendar", after ? `cash after <b>${est ? estMark(s.basis) : ""}${esc(after.replace(/[.,;]$/, ""))}</b>` : "")
         : actionCard(link, "Bill soon", esc(a.text), "calendar");
     } else action = actionCard(link, "One thing to do", esc(a.text), "arrow");
-  } else if (checks) action = actionCard('data-href="#/checks"', "Check these", `${checks} to confirm`, "check");
+  } else if (checks) { action = actionCard('data-href="#/checks"', "Check these", `${checks} to confirm`, "check"); actionLink = "#/checks"; }
+  if (ask && !(d.action && d.action.kind === "bill")) { action = ""; actionLink = null; }  // one question at a time: the paycheck first, the rest wait
   const g = acctGroups(accts);
   const netCash = g.checking.cents - g.cards.cents;
   const netCashIncomplete = g.checking.incomplete || g.cards.incomplete || !!g.other?.list.length;
@@ -684,11 +792,11 @@ async function home(q = {}) {
   const rCheck = rd ? rd.items.filter((r) => r.status === "asked" || r.status === "needs_look").length : 0;
   const amt = (v, k) => `<div class="amt" data-k="${k}">${v}</div>`;
   const moreRows = [
-    checks && !(d.action && d.action.link === "#/checks") ? moreRow("Check these", "to confirm", 'data-href="#/checks"', amt(String(checks), "checks"), ["check", "var(--c-utilities)"]) : "",
+    checks && actionLink !== "#/checks" ? moreRow("Check these", "to confirm", 'data-href="#/checks"', amt(String(checks), "checks"), ["check", "var(--c-utilities)"]) : "",
     ins.length ? moreRow("Worth knowing", "from your data", 'data-sheet="insights"', amt(String(ins.length), "insights"), ["bulb", "var(--c-utilities)"]) : "",
     ch.since ? moreRow("Since last visit", ch.new_count ? meta(`${delta(ch.new_cents, { good: "up", title: "net" })}`, ch.unusual.length ? `<span class="warn">${ch.unusual.length} unusual</span>` : "") : "nothing new", 'data-sheet="changed"', amt(`${ch.new_count} new`, "changed"), ["clock", "var(--c-utilities)"]) : "",
     rd ? moreRow("Receipts", rCheck ? `<span class="warn">${rCheck} to check</span>` : "this month", 'data-href="#/receipts"', amt(String(rMonth), "receipts"), ["receipt", "var(--c-utilities)"]) : "",
-    moreRow("Cash", cashDelta == null ? "in your bank accounts" : `${delta(cashDelta, { good: "up", title: "in 30 days" })} 30 days`, 'data-href="#/more"', amt(esc(money0(nw.cash_cents)), "cash"), ["cash", "var(--accent)"]),
+    moreRow("Cash", cashDelta == null ? "in your bank accounts" : `${delta(cashDelta, { good: "up", title: "in 30 days" })} 30 days`, 'data-href="#/networth?at=accounts"', amt(esc(money0(nw.cash_cents)), "cash"), ["cash", "var(--accent)"]),
     moreRow("This month", m.has_plan ? `${esc(money0(Math.abs(m.left_cents)))} ${m.left_cents >= 0 ? "left in plan" : "over plan"}` : m.typical_cents ? `typical ${esc(money0(m.typical_cents))} · day ${m.day} of ${m.days}` : `day ${m.day} of ${m.days}`,
       'data-nav="spending"', amt(esc(money0(m.spent_cents)), "month"), ["chart", "var(--c-utilities)"]),
   ].filter(Boolean).join("");
@@ -696,7 +804,7 @@ async function home(q = {}) {
   const attn = d.meta.sync_ok === false || sy.state === "failed" ? `<a class="db-attn" href="#/connections" role="status">${icon("alert")}<span>An account needs attention</span><span class="chev" aria-hidden="true">›</span></a>` : "";
   const cam = receiptsOn() ? rAddBtn("", "band-cam", { aria: "Add receipt" }) : "";
   const html = `${band(esc(`${DAYS[t.getDay()]}, ${MONTHS[t.getMonth()].slice(0, 3)} ${t.getDate()}`), { nav: true, right: cam, extra: attn })}
-    ${balanceTile(d.balance, d.meta)}${carousel}${action}${upStrip(rec)}${acctsHtml}${recent}${planCard(pl)}
+    ${ask}${balanceTile(d.balance, d.meta)}${carousel}${action}${upStrip(rec)}${acctsHtml}${recent}${planCard(pl)}
     ${eyebrowRow("More")}<section class="card list quiet-list db-more">${moreRows}</section>`;
   remember("dashboard", html);
   store.set("mh-opened", new Date().toISOString());
@@ -752,6 +860,20 @@ function txnList(items, o = {}) {
   return `<div class="card list compact">${items.map((t) => lrow({ attrs: `data-sheet="txn" data-id="${esc(t.id)}" ${teachAttrs("txn", t.id)}`, lead: rowLead(t), eb: esc(CATS.label[t.category] || t.category),
     t: o.byMerchant ? esc(t.merchant) : esc(fmt.date(t.date, { year: t.date.slice(0, 4) !== state.today.slice(0, 4) })),
     s: o.byMerchant ? meta(esc(fmt.date(t.date, { short: true })), txnState(t), t.spend === false ? "not counted" : "") : meta(o.merchant ? "" : esc(t.merchant), txnState(t), t.note ? esc(t.note) : ""), amt: txnAmt(t), amtCls: t.amount_cents > 0 && t.role === "income" ? "pos" : "" })).join("")}</div>`;
+}
+// Long transaction lists render a page at a time: 50 rows, then "Show more" adds 50 from what's loaded.
+const PAGE_N = 50, PAGED = {};
+function paged(key, items, render) {
+  PAGED[key] = { items, render, n: Math.min(PAGE_N, items.length) };
+  return `<div data-paged="${key}">${render(items.slice(0, PAGED[key].n))}</div>${pagedMore(key)}`;
+}
+const pagedMore = (key) => PAGED[key].n < PAGED[key].items.length
+  ? `<div class="more" data-paged-more="${key}"><button type="button" class="btn outline" data-act="page-more" data-key="${key}">Show more</button></div>` : "";
+function showMorePaged(key) {
+  const pg = PAGED[key], box = $(`[data-paged="${key}"]`); if (!pg || !box) return;
+  pg.n = Math.min(pg.n + PAGE_N, pg.items.length);
+  box.innerHTML = pg.render(pg.items.slice(0, pg.n));
+  $(`[data-paged-more="${key}"]`).outerHTML = pagedMore(key);
 }
 const txRow = (t, o = {}) => lrow({ cls: "tx", attrs: `data-sheet="txn" data-id="${esc(t.id)}" ${teachAttrs("txn", t.id)}`, lead: rowLead(t), t: esc(t.merchant || "—"),
   s: meta(o.date ? esc(`${MONTHS[+t.date.slice(5, 7) - 1]} ${+t.date.slice(8, 10)}${t.date.slice(0, 4) !== state.today.slice(0, 4) ? ", " + t.date.slice(0, 4) : ""}`) : "",
@@ -858,7 +980,10 @@ const PREV_NOUN = { week: "last week", month: "last month", quarter: "last quart
 const BILL_ROLES = ["fixed", "subscription", "debt"];
 const isBillCat = (c) => BILL_ROLES.includes(CATS.role[c]);
 const billsOn = () => store.get("mh-bills", true) !== false;
-const spTab = () => (store.get("mh-sp-tab", "cats") === "folders" ? "folders" : "cats");
+// Spending has one steady header on all three tabs: the title and Overview | Plan | Folders, nothing else.
+const SP_TABS = [["overview", "Overview", {}], ["plan", "Plan", { "q-view": "plan" }], ["folders", "Folders", { "q-view": "folders" }]];
+const spHead = (cur) => band("Spending", { nav: true, flat: true, extra: `<div class="band-tabs sp-head" role="tablist">${SP_TABS.map(([v, l, q]) =>
+  `<button type="button" role="tab" aria-selected="${cur === v}" data-nav="spending"${Object.entries(q).map(([k, x]) => ` data-${k}="${x}"`).join("")}>${l}</button>`).join("")}</div>` });
 const weekByDate = () => store.get("mh-week-sort", "amount") === "date";
 const sumLine = (...parts) => `<span class="total">${parts.filter(Boolean).join(" · ")}</span>`;
 const eyebrowRow = (title, right = "") => `<div class="eyebrow-row"><h2 class="eyebrow">${title}</h2>${right}</div>`;
@@ -889,20 +1014,18 @@ function planCard(pl) {
       ${C ? `<div class="sp-mrings">${rows.map((r) => C.miniRing({ ...r, color: catColor(r.category), icon: icon(catIcon(r.category)), aria: `${r.label}: ${fmt.money(r.spent_cents, { round: true })} of ${fmt.money(r.planned_cents, { round: true })}` })).join("")}</div>` : ""}</a></section>`;
 }
 async function spend(q) {
-  const view = q.view || "truly";
-  if (view === "plan") {
-    const lensP = getFolders(true).catch(() => null);
-    const seg = `<div class="seg">${[["truly", "Truly spend"], ["plan", "Plan"]].map(([v, l]) => `<button class="${view === v ? "on" : ""}" data-nav="spending" data-q-view="${v}">${l}</button>`).join("")}</div>`;
-    const [mnav, body] = await planBody(q); const html = band("Spending", { extra: lensRow(await lensP, null) + seg + mnav }) + body; remember("spending", html); return html;
+  if (q.view === "plan") {
+    const [mnav, body] = await planBody(q); const html = spHead("plan") + mnav + body; remember("spending", html); return html;
   }
+  if (q.view === "folders") return folderIndex();
   const kind = q.month ? "month" : getPeriod(q);
   const at = q.month ? q.month + "-01" : (q.at && /^\d{4}-\d{2}-\d{2}$/.test(q.at) ? q.at : "");
-  const [p, bars, folders, sp, ck, ins] = await Promise.all([get(`/api/periods?kind=${kind}${at && kind !== "all" ? "&at=" + at : ""}`), getBars(kind), getFolders(false).catch(() => null),
+  const [p, bars, sp, ck, ins] = await Promise.all([get(`/api/periods?kind=${kind}${at && kind !== "all" ? "&at=" + at : ""}`), getBars(kind),
     get("/api/spend").catch(() => null), get("/api/checks").catch(() => null), get("/api/insights").catch(() => [])]);
   const cur = kind === "all" || p.current;
   const pl = kind === "month" && cur ? await get("/api/plan?month=" + p.start.slice(0, 7)).catch(() => null) : null;
   const cb = cur && bars ? bars : null;
-  const inclBills = billsOn(), tab = spTab();
+  const inclBills = billsOn();
   const range = kind === "all" ? { to: p.as_of } : { from: p.start, to: p.end < p.as_of ? p.end : p.as_of };
   const rq = (o = {}) => new URLSearchParams({ ...range, ...o }).toString();
   const chips = `<div class="chips sp-chips" role="group" aria-label="Period">${PERIODS.map(([k, l]) => `<button type="button" class="chip${k === kind ? " on" : ""}" data-act="sp-period" data-period="${k}" aria-pressed="${k === kind}">${l}</button>`).join("")}</div>`;
@@ -910,7 +1033,7 @@ async function spend(q) {
   const tiles = C && p.tiles.length ? C.periodTiles(p.tiles, { tap: kind !== "all", label: `${kind === "all" ? "Years" : PERIODS.find(([k]) => k === kind)[1] + "s"}: income and total spend`,
     aria: (t) => `${t.label}: income ${fmt.money(t.income_cents, { round: true })}, spent ${fmt.money(t.spend_cents, { round: true })}${t.partial ? " so far" : ""}` }) : "";
   const legend = `<div class="sp-legend" aria-hidden="true"><span><i></i>Income</span><span><i class="dot"></i>Total spend</span></div>`;
-  const head = band("Spending", { nav: true, extra: chips + tiles + (tiles ? legend : "") });
+  const head = spHead("overview") + `<section class="sp-period" aria-label="Period">${chips}${tiles}${tiles ? legend : ""}</section>`;
   if (p.empty) { const html = `${head}<div class="card"><div class="empty">No transactions yet. They show here after the first sync.</div></div>`; remember("spending", html); return html; }
   const info2 = info("Net income", [`Income ${MINUS} total spend: ${fmt.money(p.income_cents, { round: true })} ${MINUS} ${fmt.money(p.spend_cents, { round: true })}.`,
     "Income is money you earned (paychecks and the like); transfers between your accounts, card payments and refunds are not income. Refunds net against what they refund."], "How net income is figured");
@@ -919,15 +1042,15 @@ async function spend(q) {
     ${spRow({ btn: `data-act="sp-open" aria-expanded="false" aria-controls="sp-split"`, ic: "cash", t: "Total spend", s: vsPrev(p), amt: esc(money0(p.spend_cents)), end: "⌄", attrs: 'data-k="spend"' })}
     <div id="sp-split" class="sp-split" hidden>
       ${spRow({ href: "#/recurring", ic: "receipt", t: "Bills", s: "bills, subscriptions and debt payments", amt: esc(money0(p.bills_cents)), cls: "sub", attrs: 'data-k="bills"' })}
-      ${spRow({ href: "#/transactions?" + rq(), ic: "bag", t: "Spending", s: "everything else", amt: esc(money0(p.spend_cents - p.bills_cents)), cls: "sub", attrs: 'data-k="rest"' })}
+      ${spRow({ href: "#/transactions?" + rq(), ic: "bag", t: "Spending", s: "everything else", amt: esc(money0(shown0(p.spend_cents) - shown0(p.bills_cents))), cls: "sub", attrs: 'data-k="rest"' })}
     </div>
-    ${kind === "week" ? "" : `<div class="row sp-row" data-k="net">${tile("swap")}<div class="main"><div class="t">Net income</div></div><div class="amt">${esc(fmt.money(p.net_cents, { round: true, plus: true }))}</div>${info2}</div>`}
+    ${kind === "week" ? "" : `<div class="row sp-row" data-k="net">${tile("swap")}<div class="main"><div class="t">Net income</div></div><div class="amt">${esc(fmt.money(shown0(p.income_cents) - shown0(p.spend_cents), { round: true, plus: true }))}</div>${info2}</div>`}
   </section>`;
   const list = p.buckets.filter((b) => inclBills || !b.bill);
   const tot = list.reduce((a, b) => a + b.cents, 0);
-  // Ring segments and their row swatches take the chart ramp by rank (largest first); the rest fold into "Other".
-  const ranked = new Map([...list].filter((b) => b.cents > 0).sort((a, b) => b.cents - a.cents).slice(0, 6).map((b, i) => [b.id, `var(--chart-${i + 1})`]));
-  const rankColor = (id) => ranked.get(id) || "var(--other)";
+  // Ring segments and their row swatches take each category's own colour (the one on its icon) for the six largest; the rest fold into "Other".
+  const ranked = new Set([...list].filter((b) => b.cents > 0).sort((a, b) => b.cents - a.cents).slice(0, 6).map((b) => b.id));
+  const rankColor = (id) => ranked.has(id) ? catColor(id) : "var(--other)";
   const g = C ? C.ringSegments(list.map((b) => ({ ...b, color: rankColor(b.id) }))) : { folded: [], segs: [] };
   const folded = new Set(g.folded);
   const weekRows = kind === "week" ? p.rows.filter((t) => inclBills || !isBillCat(t.category)) : [];
@@ -951,18 +1074,9 @@ async function spend(q) {
         <div class="main"><div class="t">${esc(b.label)}</div><div class="s">${share}% of spend · ${nOf(b.count, "charge", "charges")}</div></div><div class="amt">${esc(money0(b.cents))}${kind === "all" && b.avg_month_cents != null ? `<small>${esc(money0(b.avg_month_cents))} a month</small>` : ""}</div><span class="chev" aria-hidden="true">›</span></a>`;
     }).join("")}</div>` : `<div class="empty">No spending in this period yet</div>`;
   }
-  const fl = (folders || []).filter((f) => !f.hidden);
-  const ff = cb ? Object.fromEntries((cb.folders || []).map((f) => [f.slug, f])) : {};
-  const folderList = `<div class="list">${fl.map((f) => { const x = ff[f.slug];
-    return spRow({ href: `#/folder?id=${encodeURIComponent(f.slug)}${!cur && kind === "month" ? "&month=" + p.start.slice(0, 7) : ""}`, lead: tile("tag", "var(--c-personal)"), t: esc(f.name),
-      s: x ? (x.empty ? "no charges yet" : kind === "all" ? (x.average_cents != null ? `${esc(money0(x.average_cents))} a month` : "") : x.due_cents ? `+${esc(money0(x.due_cents))} still due` : "") : "",
-      amt: x && !x.empty ? esc(money0(x.spent_cents)) : null }); }).join("")}
-    <button type="button" class="row sp-row" data-act="f-new">${tile("plus")}<div class="main"><div class="t">New folder</div></div></button></div>
-    ${cur ? "" : `<p class="cap basis sp-note">Folder totals follow the current period; a folder's page has its months.</p>`}`;
   const breakdown = `${eyebrowRow("By category", sumLine(kind === "week" ? nOf(shownCount, "charge", "charges") : nOf(list.length, "category", "categories"), esc(money0(tot))))}
   <section class="card list sp-break">
-    <div class="sp-tabs" role="tablist"><button type="button" role="tab" data-act="sp-tab" data-tab="cats" aria-selected="${tab === "cats"}">Categories</button><button type="button" role="tab" data-act="sp-tab" data-tab="folders" aria-selected="${tab === "folders"}">Folders</button></div>
-    ${tab === "folders" ? folderList : `<div class="toggle sp-bills"><label for="sp-bills">Count bills</label><input type="checkbox" role="switch" id="sp-bills" data-act="sp-bills" ${inclBills ? "checked" : ""}></div>${ring}${below}`}
+    <div class="toggle sp-bills"><label for="sp-bills">Count bills</label><input type="checkbox" role="switch" id="sp-bills" data-act="sp-bills" ${inclBills ? "checked" : ""}></div>${ring}${below}
   </section>`;
   const freq = kind === "week" || !p.frequent.length ? "" : `${eyebrowRow("Frequent spend", sumLine(`top ${Math.min(5, p.frequent.length)} merchants`, esc(money0(p.frequent.reduce((a, f) => a + f.total_cents, 0)))))}
     <section class="card list">${p.frequent.slice(0, 5).map((f) => spRow({ href: `#/merchant?key=${encodeURIComponent(f.merchant_key || "")}`, lead: `<span class="tile sp-count" aria-hidden="true">${f.count}x</span>`, t: esc(f.merchant || "—"),
@@ -1001,7 +1115,6 @@ async function spend(q) {
     ${due ? disc(cb.period === "all" ? "Average a month by category" : "Typical and still due", cb.period === "all" ? "each category's complete months" : "by category, this period", due, false, ["chart", "var(--c-utilities)"]) : ""}
     ${table ? disc("Month by month", "last 6 months", table, false, ["calendar", "var(--c-utilities)"]) : ""}
     ${sp ? moreRow(sp.reconcile.ok ? "Numbers check out" : "A numbers check failed", "every sync", 'data-sheet="reconcile"', `<span class="${sp.reconcile.ok ? "pos" : "neg"}" aria-hidden="true">${sp.reconcile.ok ? "✓" : "!"}</span>`, ["check", "var(--c-utilities)"]) : ""}
-    ${moreRow("Plan and goals", pl && !pl.has_plan ? "start a monthly plan" : "", 'data-href="#/spending?view=plan"', "", ["receipt", "var(--c-utilities)"])}
     ${moreRow("Edit categories", "", 'data-href="#/categories"', "", ["tag", "var(--c-personal)"])}
   </section>`;
   const html = `${head}${summary}${kind === "month" ? planCard(pl) : ""}${breakdown}${freq}${largest}${checks}${more}`;
@@ -1017,7 +1130,7 @@ async function planBody(q) {
     return `<div class="plan-row" data-sheet="category" data-cat="${esc(r.category)}" data-month="${esc(month)}">
       <div class="l"><span class="t">${catTile(r.category)}<span>${esc(r.label)}</span>${r.rollover ? `<svg class="roll" viewBox="0 0 24 24" role="img" aria-label="rolls over">${ICONS.repeat}</svg>` : ""}</span>
       <span class="n ${r.left_cents < 0 ? "neg" : ""}">${esc(fmt.money(Math.abs(r.left_cents), { round: true }))} <small>${r.left_cents < 0 ? "over" : "left"}</small></span></div>
-      ${meter(r.spent_cents, Math.max(avail, r.spent_cents), { thin: true, ticks: r.spent_cents > avail ? [avail] : [], markV: pace != null ? pace * avail : null, cls: r.left_cents < 0 ? "over" : r.spent_cents > 0.9 * avail ? "warn" : "", color: catColor(r.category), label: `${fmt.money(r.spent_cents, { round: true })} of ${fmt.money(avail, { round: true })}` })}</div>`;
+      ${meter(r.spent_cents, Math.max(avail, r.spent_cents), { thin: true, ticks: r.spent_cents > avail ? [avail] : [], markV: pace != null ? pace * avail : null, cls: r.left_cents < 0 ? "over" : r.spent_cents > 0.9 * avail && !(r.role === "fixed" && r.spent_cents === avail) ? "warn" : "", color: catColor(r.category), label: `${fmt.money(r.spent_cents, { round: true })} of ${fmt.money(avail, { round: true })}` })}</div>`;
   }).join("");
   let body;
   if (!p.has_plan) {
@@ -1078,9 +1191,9 @@ async function category(q) {
   const html = `${band(`${catTile(n.id, "sm")}<span>${esc(n.label)}</span>`, { nav: true, flat: true, cls: "wnav", left: `<a class="nav-back" href="${esc(backHref)}" aria-label="${esc("Back to " + (parent ? parent.label : "Spending"))}">${icon("chev-l")}</a>`,
       extra: `<div class="frow" role="group" aria-label="Filters">${cell("dates", "Dates", catRange(d.range), "dates")}${cell("amount", "Amounts", (CAT_AMT.find(([v]) => v === d.amount) || CAT_AMT[0])[1], "amount")}${cell("account", "Accounts", acctName, "account")}</div>` })}
     ${eyebrowRow("Transactions", `<button type="button" class="sortchip" data-act="cat-filter" data-sheet-k="sort" aria-label="${esc("Sort: " + (CAT_SORT.find(([v]) => v === d.sort) || CAT_SORT[0])[1])}">${esc((CAT_SORT.find(([v]) => v === d.sort) || CAT_SORT[0])[1])}<span aria-hidden="true">⌄</span></button>`)}
-    ${d.transactions.length ? `<div class="txl catrows"><div class="list">${d.transactions.map((t) => txRow(t, { date: true })).join("")}</div></div>` : `<div class="empty">Nothing ${d.range && (d.range.month || d.range.from) ? "in these dates" : "here"}.</div>`}
+    ${d.transactions.length ? `<div class="txl catrows">${paged("cat", d.transactions, (xs) => `<div class="list">${xs.map((t) => txRow(t, { date: true })).join("")}</div>`)}</div>` : `<div class="empty">Nothing ${d.range && (d.range.month || d.range.from) ? "in these dates" : "here"}.</div>`}
     ${f.count ? `<div class="tfoot" data-foot><span>${nOf(f.count, "transaction", "transactions")}${more ? ` · newest ${d.transactions.length} shown` : ""}</span><b>${esc(fmt.money(f.spent_cents, { cents: true }))}${f.income_cents ? ` · <span class="pos">${esc(fmt.money(f.income_cents, { cents: true, plus: true }))}</span> income` : ""}</b></div>` : ""}
-    ${more ? `<div class="more"><a class="btn outline" href="#/transactions?${esc(new URLSearchParams({ category: n.id, ...(d.range.month ? { month: d.range.month } : {}), ...(d.range.from ? { from: d.range.from } : {}), ...(d.range.to ? { to: d.range.to } : {}), ...(d.account ? { account: d.account } : {}) }).toString())}">All ${d.transactions_total}</a></div>` : ""}
+    ${more ? `<div class="more"><a class="btn outline" href="#/transactions?${esc(new URLSearchParams({ category: n.id, ...(d.range.month ? { month: d.range.month } : {}), ...(d.range.from ? { from: d.range.from } : {}), ...(d.range.to ? { to: d.range.to } : {}), ...(d.account ? { account: d.account } : {}) }).toString())}">All ${num(d.transactions_total)}</a></div>` : ""}
     <div class="card list quiet-list cat-more">
       ${disc("Per month", `${sel ? esc(fmt.month(sel)) : "This month"} ${esc(money0(shown))}${typ != null ? " · typical " + esc(money0(typ)) : ""}`, `<div class="hero-card cat-hero"><div class="hero-label"><span>${sel ? esc(fmt.month(sel)) : "This month"}</span>${info("How it's figured", [`${roleLabel}.`, d.basis.typical + "; tap a bar for that month."])}</div>
         <div class="hero">${esc(money0(shown))}</div>
@@ -1120,13 +1233,27 @@ async function getFolders(force) {
   return FOLDERS.list;
 }
 const folderDirty = () => { FOLDERS.list = null; };
+// The one folder picker, under the Folders tab: All folders, then each folder.
 function lensRow(folders, active) {
   if (!folders) return "";
-  const seg = (href, label, on) => `<a href="${esc(href)}" class="${on ? "on" : ""}"${on ? ' aria-current="page"' : ""}>${esc(label)}</a>`;
-  return `<nav class="lens" aria-label="Folders"><div class="lens-in">${seg("#/spending", "All", !active)}${folders.map((f) => seg(`#/folder?id=${encodeURIComponent(f.slug)}`, f.name, f.slug === active)).join("")}<button type="button" class="lens-new" data-act="f-new" aria-label="New folder">+</button></div></nav>`;
+  const chip = (href, label, on) => `<a href="${esc(href)}" class="chip${on ? " on" : ""}"${on ? ' aria-current="page"' : ""}>${esc(label)}</a>`;
+  return `<nav class="chips f-chips" aria-label="Folders">${chip("#/spending?view=folders", "All", !active)}${folders.map((f) => chip(`#/folder?id=${encodeURIComponent(f.slug)}`, f.name, f.slug === active)).join("")}<button type="button" class="chip" data-act="f-new" aria-label="New folder">+</button></nav>`;
+}
+async function folderIndex() {
+  const [list, bars] = await Promise.all([getFolders(true), getBars("month")]);
+  const fl = list.filter((f) => !f.hidden), ff = Object.fromEntries(((bars || {}).folders || []).map((f) => [f.slug, f]));
+  // Folders can share a charge, so they are never added together: no total here.
+  const rows = fl.map((f) => { const x = ff[f.slug];
+    return spRow({ href: `#/folder?id=${encodeURIComponent(f.slug)}`, lead: tile("tag", "var(--c-personal)"), t: esc(f.name), attrs: `data-k="folder" data-slug="${esc(f.slug)}"`,
+      s: x ? (x.empty ? "no charges yet" : x.due_cents ? `+${esc(money0(x.due_cents))} still due` : "") : "", amt: x && !x.empty ? esc(money0(x.spent_cents)) : null }); }).join("");
+  const html = `${spHead("folders")}${lensRow(list, null)}${eyebrowRow("This month", sumLine(nOf(fl.length, "folder", "folders")))}
+    <section class="card list">${rows}<button type="button" class="row sp-row" data-act="f-new">${tile("plus")}<div class="main"><div class="t">New folder</div></div></button></section>`;
+  remember("spending", html);
+  return html;
 }
 const FOLDER_KIND = { category: "Category", merchant: "Merchant", series: "Repeating", bill: "Bill", rule: "Rule", txn: "Charge" };
-const nOf = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const num = (n) => Number(n).toLocaleString("en-US");
+const nOf = (n, one, many) => `${num(n)} ${n === 1 ? one : many}`;
 function membersLine(ms) {
   return meta(ms.categories ? nOf(ms.categories, "category", "categories") : "", ms.merchants ? nOf(ms.merchants, "merchant", "merchants") : "",
     ms.series ? nOf(ms.series, "repeating", "repeating") : "", ms.bills ? nOf(ms.bills, "bill", "bills") : "", ms.rules ? nOf(ms.rules, "rule", "rules") : "",
@@ -1144,13 +1271,13 @@ function folderInside(d) {
   return `<div class="card list quiet-list fin">${disc("What's in it", esc(membersLine(f.members_summary)), body, d.empty === "no-matches", ["tag", "var(--c-personal)"])}</div>`;
 }
 async function folder(q) {
-  if (!q.id) return `<div class="empty">No folder chosen.</div>`;
-  const listP = getFolders(true).catch(() => null);
+  if (!q.id) return folderIndex();
+  const listP = getFolders(true).catch(() => null), barsP = q.month ? Promise.resolve(null) : getBars("month");
   let d;
   try { d = await get(`/api/folders/${encodeURIComponent(q.id)}${q.month ? "?month=" + encodeURIComponent(q.month) : ""}`); }
   catch (e) {
     if (e.message !== "no such folder") throw e;
-    return `${band("Spending", { extra: lensRow(await listP, q.id) })}<div class="card"><div class="empty">No such folder</div></div>`;
+    return `${spHead("folders")}${lensRow(await listP, null)}<div class="card"><div class="empty">No such folder</div></div>`;
   }
   state.folder = d;
   const list = await listP, f = d.folder, slug = f.slug;
@@ -1166,11 +1293,14 @@ async function folder(q) {
     body = `<div class="card hero-card"><div class="hero-label"><span>${isCur ? "This month" : esc(fmt.month(sel))}</span></div><div class="hero-none">No charges yet</div></div>${folderInside(d)}`;
   } else {
     const v = d.spend_cents, typ = d.typical_cents, row = d.months.find((m) => m.month === sel) || { count: 0 };
+    // This month is compared with spent plus what's still due, not spent so far.
+    const due = isCur ? ((((await barsP) || {}).folders || []).find((x) => x.slug === slug) || {}).due_cents || 0 : 0;
+    const vsTyp = typ != null ? v + due - typ : d.delta_cents;
     const asof = `<span class="asof-chip" title="${esc("Bank data as of " + fmt.time(d.as_of))}"><i class="dot" aria-hidden="true"></i>as of ${esc(asofShort(d.as_of))}</span>`;
     const hero = `<div class="card hero-card fhero"><div class="hero-label"><span>${isCur ? "This month" : esc(fmt.month(sel))}</span>${asof}${info("How it's figured", [d.basis + ".", typ != null ? `Typical: ${d.typical_basis}.` : "Typical: needs two full months.", "Folders can share a charge, so they are never added together.", "Tap the figure for its charges."])}</div>
-      <div class="hero-row"><a class="hero" href="${esc(acts)}" aria-label="${esc(fmt.money(v) + ": its charges")}">${esc(money0(v))}</a>${delta(d.delta_cents, { good: "down", title: "vs typical" })}</div>
+      <div class="hero-row"><a class="hero" href="${esc(acts)}" aria-label="${esc(fmt.money(v) + ": its charges")}">${esc(money0(v))}</a>${delta(vsTyp, { good: "down", title: due ? "spent plus still due, vs typical" : "vs typical" })}</div>
       ${typ != null ? meter(v, Math.max(v, typ), { ticks: [typ], cls: v > typ ? "warn" : "", label: `${fmt.money(v)} against a typical ${fmt.money(typ)}` }) : ""}
-      <div class="meter-ends"><span><b>${row.count}</b> ${row.count === 1 ? "charge" : "charges"}</span>${typ != null ? `<span>typical <b>${esc(money0(typ))}</b></span>` : ""}</div>
+      <div class="meter-ends"><span><b>${row.count}</b> ${row.count === 1 ? "charge" : "charges"}${due ? ` · <span data-k="due">+${esc(money0(due))} still due</span>` : ""}</span>${typ != null ? `<span>typical <b>${esc(money0(typ))}</b></span>` : ""}</div>
       ${!isCur ? `<div class="hero-sub"><a class="pos" href="#/folder?id=${encodeURIComponent(slug)}">This month</a></div>` : ""}</div>`;
     const bars = `<div class="card fbars"><div class="hero-label"><span>By month</span></div>${monthBars(d.months, { typical: typ, current: d.current, selected: q.month ? sel : null, label: `${f.name} per month` })}</div>`;
     const top = d.top_merchants.length ? `<h2 class="section">Top merchants</h2><div class="card list">${d.top_merchants.map((m) => lrow({ attrs: `data-href="#/merchant?key=${encodeURIComponent(m.merchant_key)}" ${teachAttrs("merchant", m.merchant_key)}`,
@@ -1183,7 +1313,7 @@ async function folder(q) {
       ${notes.length ? `<p class="cap fnote">${esc(notes.join(" · "))}</p>` : ""}`;
     body = hero + bars + top + charges + folderInside(d);
   }
-  const html = band("Spending", { extra: lens }) + body;
+  const html = spHead("folders") + lens + body;
   remember("folder-" + slug, html);
   return html;
 }
@@ -1308,7 +1438,7 @@ async function merchant(q) {
     </div>
     <h2 class="section">Transactions${sel ? ` <a class="pos sec-link" href="#/merchant?key=${encodeURIComponent(d.merchant_key)}">All ›</a>` : ""}</h2>
     ${list.length ? txnList(list, { merchant: true }) : `<div class="empty">Nothing in ${esc(fmt.month(sel))}.</div>`}
-    ${d.transactions_total > d.transactions.length ? `<div class="more"><a class="btn" href="#/transactions?merchant=${encodeURIComponent(d.merchant_key)}">All ${d.transactions_total}</a></div>` : ""}`;
+    ${d.transactions_total > d.transactions.length ? `<div class="more"><a class="btn" href="#/transactions?merchant=${encodeURIComponent(d.merchant_key)}">All ${num(d.transactions_total)}</a></div>` : ""}`;
   remember("merchant", html);
   return html;
 }
@@ -1319,6 +1449,11 @@ async function bills(q) {
   const view = ["list", "cancel"].includes(q.view) ? q.view : q.view === "all" || q.view === "subs" ? "all" : "upcoming";
   const d = await get("/api/recurring");
   const S = d.series, sum = d.summary;
+  // One bills total for every tab, from the server: bills seen in the bank plus bills you added that it doesn't show.
+  const BT = sum.bills_total, billsMo = BT.monthly_cents, billsYr = BT.yearly_cents;
+  const addedBills = d.bills.filter((b) => !b.matched && b.active !== false && !b.ended && b.kind !== "subscription" && !(b.ends_on && b.ends_on.slice(0, 10) < state.today));
+  const notSeenRow = (b) => lrow({ attrs: `data-sheet="bill-edit" data-id="${b.id}" data-added ${teachAttrs("bill", b.id)}`, lead: mine(avatar(b.label, null, "sm")), eb: esc(CATS.label[b.category] || ""),
+    t: esc(b.label), s: meta(b.due_day ? `day\u00a0${b.due_day}` : "", "not in bank yet"), amt: b.amount_cents == null ? '<span class="cap">Amount unavailable</span>' : `${b.amount_cents ? estMark(b.basis) : ""}${esc(fmt.money(-b.amount_cents))}` });
   const statusWord = (r) => ({ keep: "keep", cancel: "cancel candidate", cancelled: "cancelled", notbill: "not a bill" }[r.status] || "");
   const joinedDate = (date, options = {}) => fmt.date(date, options).replaceAll(" ", "\u00a0");
   const trialNote = (n) => n ? `<span class="trial-note">${esc(n.trial_ends_on ? n.note.replace(fmt.date(n.trial_ends_on), joinedDate(n.trial_ends_on)) : n.note)}</span>` : "";
@@ -1333,8 +1468,8 @@ async function bills(q) {
     amtCls: r.kind === "income" ? "pos" : "" });
   const keyedRow = (k) => {
     const hasPrice = d.bills.find((b) => b.id === k.bill_id)?.amount_cents != null;
-    return lrow({ attrs: `data-sheet="bill-edit" data-id="${k.bill_id}" ${teachAttrs("bill", k.bill_id)}`, lead: avatar(k.merchant, k.merchant_key, "sm"),
-    eb: meta("Added by you"), t: esc(k.merchant),
+    return lrow({ attrs: `data-sheet="bill-edit" data-id="${k.bill_id}" data-added ${teachAttrs("bill", k.bill_id)}`, lead: mine(avatar(k.merchant, k.merchant_key, "sm")),
+    eb: esc(CATS.label[k.category] || ""), t: esc(k.merchant),
     s: meta(trialNote(k.trial), k.late ? `<span class="warn">late</span>` : "", k.next_expected ? esc(trialNext(k.trial, k.next_expected)) : k.ended ? "ended" : "", k.kind === "subscription" && hasPrice ? `${esc(money0(k.yearly_cents))}/yr` : esc(k.cadence),
       k.ends_on && !k.ended ? `ends ${esc(fmt.date(k.ends_on, { short: true }))}` : ""),
     amt: hasPrice ? `${k.estimate ? estMark(k.basis) : ""}${esc(fmt.money(-k.typical_cents))}` : 'Unavailable', amtCls: hasPrice ? "" : "unavailable" });
@@ -1353,19 +1488,14 @@ async function bills(q) {
   const forecast = (r) => r.active && r.next_expected && !["cancelled", "notbill"].includes(r.status);
   const days = (iso) => Math.round((new Date(iso.slice(0, 10) + "T12:00:00") - new Date(state.today + "T12:00:00")) / 86400000);
   const sumOf = (xs) => xs.reduce((a, u) => a + u.amount_cents, 0);
-  const notes = d.trial_notes || {}, running = (t) => t && t.trial_ends_on > state.today;
-  const pend = [...(d.keyed || []).filter((k) => k.kind === "subscription" && !k.ended && running(k.trial)),
-    ...S.filter((r) => r.kind === "subscription" && r.active && r.counted && r.keyed_bill_id && running(notes[r.keyed_bill_id]))];
-  const pendYr = pend.reduce((a, r) => a + r.yearly_cents, 0);
-  const unknownSubs = Math.max(0, (sum.unknown_subs_count || 0) - pend.filter(r => r.yearly_cents == null).length);
-  const subsYr = sum.subs_yearly_cents - pendYr, subsMo = Math.floor(subsYr / 12), subsN = sum.subs_count - pend.length;
+  const { pend, pendYr, unknownSubs, subsYr, subsMo, subsN } = subsFigures(d);
   const trialLine = pend.length ? `+${esc(knownTotal(Math.round(pendYr / 12), pend.filter(r => r.yearly_cents == null).length))} a month if ${pend.length} trial${pend.length > 1 ? "s convert" : " converts"}` : "";
   if (view === "cancel") {
     const candidates = S.filter((r) => (r.status === "cancel" || r.cancel_intent) && !["cancelled", "notbill", "dismiss"].includes(r.status) && r.active && r.counted && r.kind === "subscription" && !r.ended);
     const manual = (d.keyed || []).filter((r) => r.cancel_intent && r.kind === "subscription" && !r.ended);
     const candidateRow = (r, manual) => lrow({ attrs: `data-sheet="cancel-detail" data-key="${esc(manual ? "" : r.series_key)}" data-id="${manual ? r.bill_id : ""}"`, lead: avatar(r.merchant, r.merchant_key, "sm"), t: esc(r.merchant), s: `<span class="candidate-date">${r.trial?.trial_ends_on ? "Trial ends " + esc(fmt.date(r.trial.trial_ends_on, { short: true })) : r.next_expected ? "Charges " + esc(fmt.date(r.next_expected, { short: true })) : "No next date"}</span>${r.yearly_cents == null ? "" : " · " + esc(money0(r.yearly_cents)) + "/yr"}`, amt: esc(r.typical_cents == null ? "Unavailable" : pricedAmount(r.typical_cents)), amtCls: r.typical_cents == null ? "unavailable" : "" });
     const yearly = [...candidates, ...manual].reduce((sum, r) => sum + r.yearly_cents, 0);
-    return band("Cancel candidates", { back: back("#/recurring?view=all", "Bills"), flat: true }) + `<section class="cancel-intro"><p class="cap">Cancel with the provider, then record it here.</p><p class="cap">Estimated annual cost · ${esc(knownTotal(yearly, [...candidates, ...manual].filter(r => r.yearly_cents == null).length))}</p></section><section class="card list">${candidates.length || manual.length ? candidates.map(r => candidateRow(r, false)).join("") + manual.map(r => candidateRow(r, true)).join("") : '<div class="empty">No cancel candidates<p class="cap">Flag a subscription from Recurring to keep it on this list.</p><a class="btn" href="#/recurring?view=all">View all recurring</a></div>'}</section>`;
+    return band("Cancel candidates", { back: back("#/recurring?view=all", "Bills"), flat: true }) + `<section class="cancel-intro"><p class="cap">Cancel with the provider, then record it here.</p><p class="cap">Estimated annual cost · ${esc(knownTotal(yearly, [...candidates, ...manual].filter(r => r.yearly_cents == null).length))}</p></section><section class="card list">${candidates.length || manual.length ? candidates.map(r => candidateRow(r, false)).join("") + manual.map(r => candidateRow(r, true)).join("") : '<div class="empty">No cancel candidates<p class="cap">Flag a subscription from Bills to keep it on this list.</p><a class="btn" href="#/recurring?view=all">View all bills</a></div>'}</section>`;
   }
   let body;
   if (view === "upcoming") {
@@ -1376,7 +1506,7 @@ async function bills(q) {
     const cut = laterAll.length ? (() => { const x = new Date(laterAll[0].date.slice(0, 7) + "-01T12:00:00"); x.setMonth(x.getMonth() + 1); x.setDate(0); return `${laterAll[0].date.slice(0, 7)}-${String(x.getDate()).padStart(2, "0")}`; })() : null;
     const inDays = (n) => n === 0 ? "today" : n === 1 ? "tomorrow" : `in\u00a0${n}\u00a0days`;
     const agoDays = (n) => n === 0 ? "today" : n === 1 ? "yesterday" : `${n} days ago`;
-    const upRow = (u) => `<div class="row rec-row" ${u.series_key ? `data-href="#/merchant?key=${encodeURIComponent(u.merchant_key)}" ${teachAttrs("series", u.series_key)}` : `data-sheet="bill-edit" data-id="${u.bill_id}" ${teachAttrs("bill", u.bill_id)}`}>${avatar(u.merchant, u.merchant_key, "sm")}
+    const upRow = (u) => `<div class="row rec-row" ${u.series_key ? `data-href="#/merchant?key=${encodeURIComponent(u.merchant_key)}" ${teachAttrs("series", u.series_key)}` : `data-sheet="bill-edit" data-id="${u.bill_id}" data-added ${teachAttrs("bill", u.bill_id)}`}>${u.series_key ? avatar(u.merchant, u.merchant_key, "sm") : mine(avatar(u.merchant, u.merchant_key, "sm"))}
       <div class="main"><div class="t">${esc(u.merchant)}</div><div class="s">${meta(trialNote(u.trial), u.late ? `<span class="warn">late</span>` : esc(u.trial?.trial_ends_on && u.trial.trial_ends_on !== u.date ? `first charge ${joinedDate(u.date, { short: true })} (${inDays(days(u.date))})` : inDays(days(u.date))))}</div></div>
       ${editAmt({ ...u, label: u.merchant }, `${u.amount_cents != null && (u.estimate || u.variable) ? estMark(u.basis || "amount varies") : ""}${esc(u.amount_cents == null ? "Unavailable" : pricedAmount(u.amount_cents))}`)}${kebab(u.series_key ? "series" : "bill", u.series_key || u.bill_id, u.merchant)}</div>`;
     const pay = d.paydays && d.paydays.next;
@@ -1389,12 +1519,10 @@ async function bills(q) {
       <p class="coming-sub" data-k="coming-line">${wk.length} recurring charge${wk.length === 1 ? "" : "s"} for ${esc(scheduledTotal(wk))} in the next 7 days</p>
       <div class="list agenda" data-k="soon">${agenda}</div>
       <button type="button" class="coming-pay" data-sheet="paydays" data-k="payday">${pay ? `${d.paydays.source === "calendar" ? estMark(d.paydays.basis) : ""}Payday <b>${esc(fmt.date(pay))}</b>` : "Payday not found yet"}</button></section>`;
-    const addedBills = d.bills.filter(b => !b.matched && b.active !== false && !b.ended && b.kind !== "subscription");
-    const billsGap = addedBills.length ? `<p class="stats-foot t-caption" data-k="bills-gap">Bank bills and subscriptions only: ${addedBills.length} bill${addedBills.length === 1 ? " you added isn't" : "s you added aren't"} counted${sum.unknown_bills_count ? ` · ${sum.unknown_bills_count} without an amount` : ""}</p>` : "";
     const stat = (k, label, mo, yr, extra = "", unknown = 0) => `<button type="button" class="stat" data-nav="recurring" data-q-view="all" data-k="${k}"><span class="t-caption">${label}</span><b class="stat-mo">${mo == null ? "Unavailable" : esc(fmt.money(mo, { cents: true })) + (unknown ? " known" : "")}</b><span class="t-caption">${unknown ? `${unknown} amount${unknown === 1 ? "" : "s"} unavailable · ` : ""}${yr == null ? "Yearly total unavailable" : esc(fmt.money(yr, { cents: true })) + (unknown ? " known" : "") + " a year"}</span>${extra}</button>`;
-    const eachTotal = unknownSubs ? "" : sumLine(`<span data-k="each-month">${esc(fmt.money(sum.bills_monthly_cents + subsMo, { cents: true }))} a month</span>`, `<span data-k="each-year">${esc(fmt.money(sum.bills_yearly_cents + subsYr, { cents: true }))} a year</span>`);
+    const eachTotal = unknownSubs ? "" : sumLine(`<span data-k="each-month">${esc(fmt.money(billsMo + subsMo, { cents: true }))} a month</span>`, `<span data-k="each-year">${esc(fmt.money(billsYr + subsYr, { cents: true }))} a year</span>`);
     const each = `${eyebrowRow("Each month", eachTotal)}
-      <section class="card stats">${stat("bills-month", "Bills seen in bank", sum.bills_monthly_cents, sum.bills_yearly_cents)}${stat("subs", `Subscriptions · ${subsN}`, subsMo, subsYr, trialLine ? `<span class="t-caption trial-plus" data-k="trial-plus">${trialLine}</span>` : "", unknownSubs)}${billsGap}</section>`;
+      <section class="card stats">${stat("bills-month", `Bills · ${BT.count}`, billsMo, billsYr, "", BT.unknown_count)}${stat("subs", `Subscriptions · ${subsN}`, subsMo, subsYr, trialLine ? `<span class="t-caption trial-plus" data-k="trial-plus">${trialLine}</span>` : "", unknownSubs)}</section>`;
     const recent = d.recent_charges || [];
     body = `${coming}${each}
       ${laterAll.length ? `${eyebrowRow("Coming later", sumLine(`<span data-k="later-total">${esc(scheduledTotal(laterAll.filter((u) => u.date <= cut)))} more by ${esc(fmt.date(cut, { short: true }))}</span>`))}
@@ -1427,18 +1555,21 @@ async function bills(q) {
     const anyRow = (r) => r.keyed ? keyedRow(r) : row(r);
     const live = (r) => r.active && !["cancelled", "notbill"].includes(r.status) && !r.ended;
     const subs = [...S.filter((r) => r.kind === "subscription" && live(r)), ...ks.filter((k) => !k.ended)].sort((a, b) => b.yearly_cents - a.yearly_cents);
-    const gone = [...S.filter((r) => !live(r)), ...ks.filter((k) => k.ended)];
+    // One bills list: bills and debt payments the bank shows, and bills you added (marked), under one monthly total.
+    const isBill = (r) => ["bill", "debt_payment"].includes(r.kind) && r.active && r.counted;
+    const yrOf = (b) => b.amount_cents == null ? 0 : b.amount_cents * ({ weekly: 52, biweekly: 26, quarterly: 4, yearly: 1 }[b.cadence] || 12);
+    const billRows = [...S.filter(isBill).map((r) => [r.yearly_cents, row(r)]), ...addedBills.map((b) => [yrOf(b), notSeenRow(b)])].sort((a, b) => b[0] - a[0]).map((x) => x[1]);
+    const gone = [...S.filter((r) => !live(r) && !isBill(r)), ...ks.filter((k) => k.ended)];
     const moOf = (xs) => Math.floor(xs.reduce((a, r) => a + r.yearly_cents, 0) / 12);
     const subsInfo = info("Subscriptions", ["Active recurring charges with a steady amount, grouped by merchant, and the plans you keyed in.", "A free trial still running isn't counted until it converts.", "Long-press one (or ⋮) to mark it keep, a cancel candidate or cancelled. Cancelling happens at the merchant; this app only keeps the list."]);
     const subsHead = eyebrowRow("Subscriptions", `<span class="eb-r">${sumLine(`<span data-k="subs-count">${subsN}${pend.length ? ` + ${pend.length} trial${pend.length > 1 ? "s" : ""}` : ""}</span>`, `<span data-k="subs-month">${esc(knownTotal(subsMo, unknownSubs))} a month</span>`)}${subsInfo}</span>`);
     const cancelRow = spRow({ href: "#/recurring?view=cancel", attrs: 'data-k="subs-cancel"', cls: "cancel-entry", ic: "scissors", t: "Cancel candidates", s: `${sum.cancel_count} flagged${sum.unknown_cancel_count ? ` · ${sum.unknown_cancel_count} amount${sum.unknown_cancel_count === 1 ? "" : "s"} unavailable` : ""}`, amt: `${esc(sum.cancel_count === sum.unknown_cancel_count && sum.cancel_count ? "Unavailable" : fmt.money(sum.cancel_yearly_cents, { cents: true }))}<small>a year</small>` });
-    const kinds = [["bill", "Bills"], ["debt_payment", "Debt payments"], ["income", "Income"]].map(([k, l]) => {
-      const items = S.filter((r) => r.kind === k && live(r));
-      return items.length ? `${eyebrowRow(l, sumLine(`${items.length}`, `<span data-k="${k}-month">${k === "income" ? "+" : ""}${esc(money0(moOf(items)))} a month</span>`))}<section class="card list" data-k="${k}">${items.map(row).join("")}</section>` : "";
-    }).join("");
-    body = `${confirmCard}
-      ${subsHead}<section class="card list" data-k="subscriptions">${subs.length ? subs.map(anyRow).join("") : '<div class="empty">No subscriptions found yet</div>'}${cancelRow}</section>
-      ${kinds}
+    const income = S.filter((r) => r.kind === "income" && live(r));
+    const billsList = billRows.length ? `${eyebrowRow("Bills", sumLine(`<span data-k="bill-count">${BT.count}</span>`, `<span data-k="bill-month">${esc(knownTotal(billsMo, BT.unknown_count))} a month</span>`))}<section class="card list" data-k="bill">${billRows.join("")}</section>${addedBills.length ? mineNote : ""}` : "";
+    const incomeList = income.length ? `${eyebrowRow("Income", sumLine(`${income.length}`, `<span data-k="income-month">+${esc(money0(moOf(income)))} a month</span>`))}<section class="card list" data-k="income">${income.map(row).join("")}</section>` : "";
+    body = `${confirmCard}${billsList}
+      ${subsHead}<section class="card list" data-k="subscriptions">${subs.length ? subs.map(anyRow).join("") : '<div class="empty">No subscriptions found yet</div>'}${cancelRow}</section>${ks.some((k) => !k.ended) && !addedBills.length ? mineNote : ""}
+      ${incomeList}
       ${eyebrowRow("Your list")}<section class="card list">${spRow({ href: "#/recurring?view=list", ic: "receipt", t: "Your list", s: meta(`${sum.matched} of ${sum.listed} found in the bank`, sum.unlisted ? `${sum.unlisted} not on it` : ""), attrs: 'data-k="your-list"' })}
         ${gone.length ? disc("Stopped, cancelled or hidden", `${gone.length}`, `<div class="list">${gone.map(anyRow).join("")}</div>`) : ""}</section>
       <div class="btn-row"><button class="btn" data-sheet="bill-edit" data-id="">Add a bill</button><button class="btn" data-sheet="bill-edit" data-id="" data-kind="subscription">Add a subscription</button><button class="btn" data-sheet="bill-edit" data-id="" data-trial="1">Track a free trial</button></div>`;
@@ -1464,18 +1595,23 @@ async function recurringCalendar(q) {
     const rows = c.occurrences.filter((r) => r.date === date);
     const covered = date >= (c.history_from || c.as_of) && date <= c.horizon;
     cells += `<button type="button" class="cal-day${day < 1 || day > count ? " cal-other" : ""}${date === state.today ? " today" : ""}" data-sheet="calendar-day" data-date="${date}" aria-label="${esc(fmt.date(date))}${total ? `, ${total.count} items` : ""}"><span>${value.getDate()}</span>
-      <span class="cal-marks">${rows.slice(0, 1).map((r) => `<i aria-hidden="true">${icon(r.kind === "pay" ? "down" : "receipt")}</i>`).join("")}${rows.length > 1 ? `<small>+${rows.length - 1}</small>` : ""}</span>
+      <span class="cal-marks">${total && total.charges_cents && total.pay_cents ? `<small class="cal-pay">+${esc(cellMoney(total.pay_cents))}</small>` : rows.slice(0, 1).map((r) => `<i aria-hidden="true">${icon(r.kind === "pay" ? "down" : "receipt")}</i>`).join("") + (rows.length > 1 ? `<small>+${rows.length - 1}</small>` : "")}</span>
       <span class="cal-total">${total ? total.charges_cents == null ? "—" : total.charges_cents ? esc(cellMoney(total.charges_cents)) : total.pay_cents ? "+" + esc(cellMoney(total.pay_cents)) : "" : ""}</span></button>`;
   }
-  const navigation = `<button data-nav="recurring" data-q-view="calendar" data-q-month="${prevMonth(month)}" aria-label="Previous month">‹</button><button data-nav="recurring" data-q-view="calendar" data-q-month="${nextMonth(month)}" aria-label="Next month">›</button>`;
   const available = month >= (c.history_from || c.as_of).slice(0, 7) && month <= c.horizon.slice(0, 7);
-  const summary = available ? [["bill", "Bills"], ["subscription", "Subscriptions"], ["pay", "Pay"]].map(([kind, label]) => {
-    const rows = c.occurrences.filter(r => r.date.startsWith(month) && (kind === "bill" ? ["bill", "debt_payment"].includes(r.kind) : r.kind === kind));
-    const amount = rows.some(r => r.amount_cents == null) ? "Unavailable" : fmt.money(rows.reduce((sum, r) => sum + r.amount_cents, 0), { cents: true });
-    return `<div data-month-kind="${kind}" data-count="${rows.length}"><span>${label} · ${rows.length}</span><b>${esc(amount)}</b></div>`;
-  }).join("") : '<p class="cap">Not available for this month</p>';
-  return band(esc(fmt.month(month)), { nav: true, cls: "rec-calendar-band", left: `<a href="#/recurring" aria-label="Back to Recurring">${icon("chev-l")}</a>`, right: navigation, flat: true }) + `<section class="rec-calendar">
-    <div class="month-grid">${cells}</div><div class="month-summary">${summary}</div><p class="cap">History and estimates · ${esc(fmt.date(c.history_from || c.as_of, { year: true }))}–${esc(fmt.date(c.horizon, { year: true }))}</p></section>`;
+  // Bills and subscriptions show the same monthly totals as every other Bills tab; pay is this month's.
+  const sm = d.summary, BT = sm.bills_total, mon = MONTHS[+month.slice(5, 7) - 1].slice(0, 3);
+  const pays = c.occurrences.filter((r) => r.date.startsWith(month) && r.kind === "pay");
+  const payAmt = pays.some((r) => r.amount_cents == null) ? "Unavailable" : fmt.money(pays.reduce((a, r) => a + r.amount_cents, 0), { cents: true });
+  const { subsN, subsMo, unknownSubs } = subsFigures(d);
+  const line = (kind, label, n, amt, unit) => `<div data-month-kind="${kind}" data-count="${n}"><span>${label} · ${n}</span><b>${esc(amt)}</b><span class="cap">${unit}</span></div>`;
+  const summary = `${line("bill", "Bills", BT.count, knownTotal(BT.monthly_cents, BT.unknown_count), "a month")}${line("subscription", "Subscriptions", subsN, knownTotal(subsMo, unknownSubs), "a month")}${available ? line("pay", "Pay", pays.length, payAmt, `in ${esc(mon)}`) : ""}`;
+  const navigation = `<div class="monthnav cal-nav"><button data-nav="recurring" data-q-view="calendar" data-q-month="${prevMonth(month)}" aria-label="Previous month">‹</button><span class="m">${esc(fmt.month(month))}</span><button data-nav="recurring" data-q-view="calendar" data-q-month="${nextMonth(month)}" aria-label="Next month">›</button></div>`;
+  const add = `<button type="button" data-sheet="bill-edit" data-id="" aria-label="Add a bill">${icon("plus")}</button>`;
+  const html = band("Bills", { nav: true, right: add, extra: recTabs("calendar"), flat: true }) + `<section class="rec-calendar">${navigation}
+    <div class="month-grid">${cells}</div>${available ? "" : '<p class="cap">Not available for this month</p>'}<div class="month-summary">${summary}</div><p class="cap">History and estimates · ${esc(fmt.date(c.history_from || c.as_of, { year: true }))}–${esc(fmt.date(c.horizon, { year: true }))}</p></section>`;
+  remember("recurring", html);
+  return html;
 }
 const PLAN = { data: null, last: [], drag: null };
 async function planner() { PLAN.data = await get("/api/planner"); return PLAN.data; }
@@ -1517,12 +1653,60 @@ function pcol(c, i) {
     <div class="list prows">${c.bills.map((r) => prow(r, i)).join("") || `<div class="empty">No bills</div>`}</div></section>`;
 }
 const PAY_CAD = [["biweekly", "Every 2 weeks"], ["weekly", "Weekly"], ["semimonthly", "15th and last"], ["monthly", "Monthly"]];
-const addPayForm = () => `<form class="addpay" data-addpay>
-  <div class="field"><label for="ap-date">Next payday</label><input id="ap-date" name="date" type="date" required min="${esc(state.today)}"></div>
-  <div class="field"><label for="ap-amt">Take-home pay</label><input id="ap-amt" name="amt" inputmode="decimal" autocomplete="off" placeholder="$0.00" required></div>
-  <div class="seg pcad" role="radiogroup" aria-label="How often">${PAY_CAD.map(([v, l], i) => `<button type="button" role="radio" aria-checked="${!i}" class="${i ? "" : "on"}" data-cad="${v}">${l}</button>`).join("")}</div>
+const addPayForm = (pre = null) => {
+  const cad = pre ? pre.cadence.split(":")[0] : "biweekly", on = PAY_CAD.some(([v]) => v === cad) ? cad : "biweekly";
+  return `<form class="addpay" data-addpay>
+  <div class="field"><label for="ap-date">Next payday</label><input id="ap-date" name="date" type="date" required min="${esc(state.today)}" value="${esc(pre ? pre.next : "")}"></div>
+  <div class="field"><label for="ap-amt">Take-home pay</label><input id="ap-amt" name="amt" inputmode="decimal" autocomplete="off" placeholder="$0.00" required value="${pre ? esc((pre.amount_cents / 100).toFixed(2)) : ""}"></div>
+  <div class="seg pcad" role="radiogroup" aria-label="How often">${PAY_CAD.map(([v, l]) => `<button type="button" role="radio" aria-checked="${v === on}" class="${v === on ? "on" : ""}" data-cad="${v}">${l}</button>`).join("")}</div>
   <button type="submit" class="btn primary block">Add paycheck</button></form>`;
-const addPayCard = () => `<section class="card" data-k="add-pay"><h2 class="t-title">Add your paycheck</h2>${addPayForm()}</section>`;
+};
+const addPayCard = () => `<section class="card addpay-card" data-k="add-pay"><h2 class="t-title">Add your paycheck</h2>
+  <p class="cap">Tick your pay deposits. The app works out the rest.</p>
+  <button type="button" class="btn primary block" data-sheet="pick-pay">Pick your paychecks</button>
+  <button type="button" class="btn quiet block" data-sheet="add-pay">Enter it by hand</button></section>`;
+const PAY_EVERY = { weekly: "Weekly", biweekly: "Every 2 weeks", semimonthly: "15th and last", monthly: "Monthly" };
+const payFoundCard = (s) => `<section class="card payfound" data-k="pay-found"><h2 class="t-title">Is this your paycheck?</h2>
+  <div class="list">${lrow({ lead: avatar(s.label, s.merchant_key, "sm"), t: esc(s.label), s: esc(meta(PAY_EVERY[s.cadence.split(":")[0]], `next ${fmt.date(s.next, { short: true })}`)), amt: esc((s.approx ? "≈" : "") + money0(s.amount_cents)), chev: false })}</div>
+  <p class="cap">${esc(`${s.count} deposits since ${fmt.date(s.first, { year: true })}`)}</p>
+  <div class="btn-row"><button type="button" class="btn primary" data-act="pay-yes" data-key="${esc(s.merchant_key)}">Yes, it's my pay</button><button type="button" class="btn" data-act="pay-no" data-key="${esc(s.merchant_key)}">No</button></div>
+  <button type="button" class="btn quiet block" data-sheet="pick-pay" data-match="${esc(s.merchant_key)}">Pick them myself</button></section>`;
+// Without a paycheck, income reads near $0 and Safe to spend, the planner and Worth knowing go wrong, so Home asks first:
+// the paycheck found in the deposits, or (once there is bank data and nothing was found) a quiet way to add one.
+function paySlot(p, hasData) {
+  if (!p || !p.needs_pay) return "";
+  if (p.pay_suggestion) return payFoundCard(p.pay_suggestion);
+  return hasData ? actionCard('data-sheet="pick-pay" data-k="add-pay-ask"', "Paycheck", "Add your paycheck", "cash", "Safe to spend needs it") : "";
+}
+// Pick your paychecks: tick the deposits that are pay; the server works out the payer, rhythm, amount and next payday
+// from them (the detector's own logic) and Save counts every deposit from that payer as pay, past and future.
+const PICK = { ids: new Set(), cad: null, offer: null, seq: 0 };
+const pickRow = (r) => `<label class="row pick-row">${avatar(r.label, r.merchant_key, "sm")}<span class="main"><span class="t">${esc(r.label)}</span><span class="s">${esc(fmt.date(r.date, { short: true }))}</span></span>
+  <span class="amt">${esc(fmt.money(r.amount_cents, { cents: true }))}</span><input type="checkbox" value="${esc(r.id)}" ${PICK.ids.has(r.id) ? "checked" : ""} aria-label="${esc(`${r.label}, ${fmt.date(r.date)}, ${fmt.money(r.amount_cents, { cents: true })}`)}"></label>`;
+function pickLine(p) {
+  if (!p) return "Tick one or more";
+  if (p.payers > 1) return "These are from different payers. Tick one payer's.";
+  const o = p.offer;
+  if (!o) return `${p.label} · about ${money0(p.amount_cents)}. No clear rhythm: how often are you paid?`;
+  return meta(o.label, PAY_EVERY[o.cadence.split(":")[0]].toLowerCase(), `about ${money0(o.amount_cents)}`, `next ${fmt.date(o.next, { short: true })}`);
+}
+async function pickRefresh(root) {
+  const n = ++PICK.seq, q = new URLSearchParams({ ids: [...PICK.ids].join(",") });
+  if (PICK.cad) q.set("cadence", PICK.cad);
+  const p = (await get("/api/pay-picks?" + q)).pick;
+  if (n !== PICK.seq) return;
+  PICK.offer = p && p.offer;
+  $("#pick-sum", root).textContent = pickLine(p);
+  const cad = $("#pick-cad", root);
+  cad.hidden = !(p && p.payers === 1 && !p.rhythm);
+  for (const b of cad.querySelectorAll("[data-pcad]")) { const on = b.dataset.pcad === PICK.cad; b.setAttribute("aria-checked", on); b.classList.toggle("on", on); }
+  $("#pick-save", root).disabled = !PICK.offer;
+}
+async function savePicks() {
+  const o = PICK.offer; if (!o) return;
+  await api("POST", "/api/pay-series", { match_key: o.merchant_key, picks: [...PICK.ids], ...(PICK.cad ? { cadence: PICK.cad } : {}) });
+  closeSheet(); toast("Paycheck added"); await rerender();
+}
 async function savePay(form) {
   const cents = Math.round(parseFloat((form.amt.value || "").replace(/[$,\s]/g, "")) * 100);
   const cad = (form.querySelector("[data-cad][aria-checked=true]") || {}).dataset.cad || "biweekly";
@@ -1536,7 +1720,7 @@ async function savePay(form) {
 async function paychecksView(q) {
   const p = await planner(), cur = p.current;
   let body = "";
-  if (p.needs_pay) body = addPayCard();
+  if (p.needs_pay) body = p.pay_suggestion ? payFoundCard(p.pay_suggestion) : addPayCard();
   if (p.columns.length) {
     const s = { complete: cur.complete, excluded_account_ids: cur.excluded_account_ids, unknown_bills_count: cur.unknown_bills_count, available_cents: cur.now_cents, bills_cents: cur.bills_cents, safe_cents: cur.safe_cents, bills: cur.bills, bills_count: cur.bills.length,
       until: cur.until, payday_known: true, payday_source: (p.pay.find((x) => x.active) || {}).source === "calendar" ? "calendar" : "deposits" };
@@ -1554,6 +1738,19 @@ async function paychecksView(q) {
   remember("recurring", html);
   return html;
 }
+// Subscriptions a month, the same on every Bills tab: a free trial still running isn't counted until it converts.
+function subsFigures(d) {
+  const sum = d.summary, notes = d.trial_notes || {}, running = (t) => t && t.trial_ends_on > state.today;
+  const pend = [...(d.keyed || []).filter((k) => k.kind === "subscription" && !k.ended && running(k.trial)),
+    ...d.series.filter((r) => r.kind === "subscription" && r.active && r.counted && r.keyed_bill_id && running(notes[r.keyed_bill_id]))];
+  const pendYr = pend.reduce((a, r) => a + r.yearly_cents, 0);
+  const unknownSubs = Math.max(0, (sum.unknown_subs_count || 0) - pend.filter((r) => r.yearly_cents == null).length);
+  const subsYr = sum.subs_yearly_cents - pendYr;
+  return { pend, pendYr, unknownSubs, subsYr, subsMo: Math.floor(subsYr / 12), subsN: sum.subs_count - pend.length };
+}
+// A small mark on bills you added yourself; the bank's bills have none. One list, not two.
+const mine = (lead) => `<span class="sp-ic">${lead}<span class="mine" role="img" aria-label="Added by you" title="Added by you">${icon("person")}</span></span>`;
+const mineNote = `<p class="cap mine-note" data-k="mine-note"><span class="mine" aria-hidden="true">${icon("person")}</span>Added by you</p>`;
 const recTabs = (view) => `<div class="band-tabs" role="tablist">${[["upcoming", "Upcoming"], ["calendar", "Calendar"], ["paychecks", "Paychecks"], ["all", "All"]].map(([v, l]) => `<button type="button" role="tab" aria-selected="${view === v}" data-nav="recurring" data-q-view="${v}">${l}</button>`).join("")}</div>`;
 
 const shortChip = (p) => p && p.short ? `<a class="pshort" href="#/recurring?view=paychecks" data-k="short-chip">${esc(p.short.payday ? `${fmt.date(p.short.payday, { short: true })} short` : "Short")} ${esc(roundedMoney(p.short.short_cents))}</a>` : "";
@@ -1643,11 +1840,13 @@ document.addEventListener("pointerdown", (e) => {
   if (!g || e.button !== 0) return;
   const row = g.closest(".prow"), r = row.getBoundingClientRect();
   e.preventDefault();
+  try { g.setPointerCapture(e.pointerId); } catch {}
   const ghost = row.cloneNode(true); ghost.classList.add("ghost"); ghost.setAttribute("aria-hidden", "true");
   ghost.style.width = r.width + "px"; ghost.style.left = r.left + "px"; ghost.style.top = r.top + "px";
-  document.body.appendChild(ghost); row.classList.add("lifted");
+  document.body.appendChild(ghost); row.classList.add("lifted"); document.body.classList.add("dragging");
   PLAN.drag = { row, ghost, dx: e.clientX - r.left, dy: e.clientY - r.top, target: null };
 });
+document.addEventListener("touchmove", (e) => { if (PLAN.drag) e.preventDefault(); }, { passive: false });
 document.addEventListener("pointermove", (e) => {
   const D = PLAN.drag; if (!D) return;
   D.ghost.style.left = (e.clientX - D.dx) + "px"; D.ghost.style.top = (e.clientY - D.dy) + "px";
@@ -1658,7 +1857,7 @@ document.addEventListener("pointermove", (e) => {
 });
 const endDrag = async (e, cancel) => {
   const D = PLAN.drag; if (!D) return;
-  PLAN.drag = null; D.ghost.remove(); D.row.classList.remove("lifted");
+  PLAN.drag = null; D.ghost.remove(); D.row.classList.remove("lifted"); document.body.classList.remove("dragging");
   if (!cancel) { try { await dropOn(D.row, D.target); } catch (err) { toast(err.message); } } else markTarget(null);
 };
 document.addEventListener("pointerup", (e) => endDrag(e, false));
@@ -1700,7 +1899,7 @@ let accountsCache = null;
 async function getAccounts() { if (!accountsCache) accountsCache = (await get("/api/accounts")).accounts; return accountsCache; }
 const ACCENTS = ["blue", "indigo", "raspberry", "orange", "gold", "green", "teal", "slate", "plum"];
 const monogram = (name, cls = "") => {
-  const words = String(name || "?").replace(/[^A-Za-z0-9 ]/g, " ").split(/\s+/).filter((w) => w && !/^(the|of|and|bank|credit|union|na|fsb)$/i.test(w));
+  const words = String(name || "?").replace(/\([^)]*\)/g, " ").replace(/[^A-Za-z0-9 ]/g, " ").split(/\s+/).filter((w) => w && !/^\d+$/.test(w) && !/^(the|of|and|bank|credit|union|na|fsb)$/i.test(w));
   const letters = (words.length ? words : [String(name || "?")]).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
   let hsh = 0; for (const ch of String(name || "")) hsh = (hsh * 31 + ch.charCodeAt(0)) >>> 0;
   const acc = ACCENTS[hsh % ACCENTS.length];
@@ -1737,13 +1936,26 @@ document.addEventListener("error", (e) => {
 }, true);
 const acctColor = (a) => a.type === "credit" ? "var(--c-debt)" : a.type === "loan" ? "var(--c-rent)" : "var(--accent)";
 const valuationRow = (t, s, btn, amt = "") => spRow({ t, s, btn, amt, ic: "chart" });
+// The More tab: one calm list of everything that isn't a daily screen. Net worth stays one tap away.
+function moreMenu() {
+  const rows = [
+    { href: "#/networth", ic: "trend", t: "Net worth", s: "What you own minus what you owe" },
+    { href: "#/networth?at=accounts", ic: "bank", t: "Accounts", s: "Every balance, by type" },
+    { href: "#/connections", ic: "link", t: "Connections", s: "Add a bank or upload a file" },
+    { href: "/agents", ic: "sparkle", t: "AI assistants", s: "Let an assistant read your money" },
+    { href: "#/categories?from=more", ic: "tag", t: "Categories", s: "Rename, group and merge" },
+    receiptsOn() && { href: "#/receipts?from=more", ic: "receipt", t: "Receipts", s: "Photos matched to purchases" },
+    { btn: 'data-sheet="settings"', ic: "gear", t: "Settings", s: "Appearance, sign out and sync" },
+  ].filter(Boolean);
+  return `${band("More", { nav: true })}<section class="card list more-menu">${rows.map((r) => spRow({ ...r, attrs: `data-k="${r.t.toLowerCase().replace(/ /g, "-")}"` })).join("")}</section>`;
+}
 async function accounts(q = {}) {
   const d = await get("/api/accounts");
   accountsCache = d.accounts;
   const nw = d.net_worth;
   const period = ["1m", "3m", "6m", "1y", "all"].includes(q.period) ? q.period : "1m";
   // One page: the figure and chart, then Assets, then Debt (no Summary / Assets / Debt tabs).
-  const link = (p) => `#/more?period=${p}`;
+  const link = (p) => `#/networth?period=${p}`;
   const field = "total_cents";
   const excludedHere = d.accounts.filter(a => {
     const bucket = a.valuation_bucket || (["depository", "investment"].includes(a.type) ? "asset" : ["credit", "loan"].includes(a.type) ? "liability" : "unclassified");
@@ -1788,13 +2000,13 @@ async function accounts(q = {}) {
   const assetGroups = shownGroups.filter((g) => counted(g) && side(g) === "asset"), debtGroups = shownGroups.filter((g) => counted(g) && side(g) === "debt");
   const otherGroups = shownGroups.filter(([label]) => label === "Needs classification");
   const groupRow = a => a.kind ? valuationRow(esc(a.name), a.counted === false ? `Manual ${esc(money0(a.balance_cents))} · counted in ${esc(a.linked_account_name)}` : `Manual · ${esc(fmt.date(a.balance_as_of))}`, `data-sheet="manual-edit" data-kind="${a.kind}" data-id="${a.id}"`, esc(money0(a.counted === false ? 0 : a.balance_cents))) : row(a);
-  const html = `${band("Net worth", { nav: true, left: `<button class="info" data-sheet="settings" aria-label="Settings">${icon("settings")}</button>`, right: `<button class="info" data-sheet="valuation-add" aria-label="Add asset or debt">${icon("plus")}</button>` })}<div class="card hero-card nw-hero"><div class="hero-label"><span>Net worth</span><span class="nw-history-label">${change}</span>${nwInfo}</div><div class="hero">${esc(money0(nw[field]))}</div>${periods}
+  const html = `${band("Net worth", { nav: true, left: `<a class="nav-back" href="#/more" aria-label="Back to More">${icon("chev-l")}</a>`, right: `<button class="info" data-sheet="valuation-add" aria-label="Add asset or debt">${icon("plus")}</button>` })}<div class="card hero-card nw-hero"><div class="hero-label"><span>Net worth</span><span class="nw-history-label">${change}</span>${nwInfo}</div><div class="hero">${esc(money0(nw[field]))}</div>${periods}
       ${excludedHere.length ? '<p class="cap nw-incomplete" data-k="valuation-incomplete">Incomplete · known total</p>' : ""}${history.length > 1 ? dateLine(history, {label: "Saved valuations and current total; no backfill", format: money0, formatAxis: compactMoney, height: 100, axisLeft: true, compact: true, endpoint: true}) : `<div class="nw-history-empty">${saved.length ? "One saved valuation in this period" : "No saved valuations in this period"}</div>`}</div>
     ${shownGroups.length ? `${section("nw-assets", "Assets", nw.assets_cents, assetGroups)}${section("nw-debt", "Debt", nw.liabilities_cents, debtGroups)}
     ${d.utilization.pct != null ? `<section class="card nw-utilization">${eyebrowRow("Credit utilization", sumLine(`${d.utilization.pct}%`))}${meter(d.utilization.pct, 100, {label: "Aggregate credit utilization", ticks: [10,30]})}<p class="cap">Targets 10% / 30% · excludes cards with unknown balances or limits</p><p class="nw-paydown">Pay ${esc(fmt.money(Math.max(0, d.utilization.balance_cents - Math.floor(d.utilization.limit_cents * .3))))} to reach 30%</p></section>` : ""}
     ${otherGroups.map(groupHtml).join("")}` : `${eyebrowRow("Accounts", `<a href="#/connections">Add account</a>`)}<section class="card"><div class="empty">No accounts yet</div></section>`}
     <section class="card">${exclusionNote(nw, false)}${d.accounts.filter(a => a.valuation_bucket === "unclassified").map(a => `<button class="btn block" data-sheet="account-classification" data-id="${esc(a.account_id)}">Classify ${esc(a.name)}</button>`).join("")}</section>`;
-  remember("more", html);
+  remember("networth", html);
   return html;
 }
 async function accountPage(q) {
@@ -1803,7 +2015,7 @@ async function accountPage(q) {
   const reconstruct = ["depository", "credit"].includes(a.type);
   const owed = ["credit", "loan"].includes(a.type);
   const guides = credit && a.limit_cents ? [{ value: a.limit_cents * 0.3, label: "30%" }, { value: a.limit_cents * 0.1, label: "10%" }] : [];
-  const html = `${band(esc(a.name), { back: back("#/more", "Accounts"), eyebrow: `${esc(a.official_name || a.subtype || "")}${a.mask ? ` ·· ${esc(a.mask)}` : ""}` })}
+  const html = `${band(esc(a.name), { back: back("#/networth?at=accounts", "Net worth"), eyebrow: `${esc(a.official_name || a.subtype || "")}${a.mask ? ` ·· ${esc(a.mask)}` : ""}` })}
     <div class="card hero-card"><div class="hero-label"><span>${owed ? "Balance owed" : "Balance"}</span>${info("How it's figured", [`The balance is the bank's reported figure (fetched ${fmt.time(a.fetched_at)}).`, reconstruct ? "The line is reconstructed from posted transactions, not saved bank balances." : "Historical valuations are not available for this linked account."])}</div>
       <div class="hero">${esc(fmt.money(a.current_cents))}${owed ? '<span class="unit"> owed</span>' : ""}</div>
       ${a.current_cents == null ? '<p class="cap" data-balance-unavailable>Balance unavailable from your bank · not counted in totals</p>' : reconstruct ? dateLine(a.history, { guides, zero: !credit, label: "Reconstructed balance history from posted transactions" }) : ""}</div>
@@ -1811,11 +2023,11 @@ async function accountPage(q) {
     <div class="kpis">
       ${kpi(credit ? "Available credit" : "Available", esc(money0(a.available_cents)), { k: "available", cls: credit ? "" : "" })}
       ${credit ? kpi("Limit", esc(money0(a.limit_cents)), { k: "limit" }) : ""}
-      ${kpi("Transactions", String(a.txn_count), { k: "count", cls: credit ? "wide" : "" })}
+      ${kpi("Transactions", num(a.txn_count), { k: "count", cls: credit ? "wide" : "" })}
     </div>
     <div class="card list quiet-list">${disc("Spending from this account", "per month", monthBars(a.monthly, { current: state.today.slice(0, 7), label: "Spending from this account per month", onSelect: (m) => nav("transactions", { account: a.account_id, month: m }) }), false, ["chart", "var(--c-utilities)"])}</div>
-    <h2 class="section">Transactions <span class="sec-note">${a.txn_count}</span></h2>${txnList(a.transactions)}
-    ${a.txn_count > a.transactions.length ? `<div class="more"><a class="btn" href="#/transactions?account=${encodeURIComponent(a.account_id)}">All ${a.txn_count}</a></div>` : ""}`;
+    <h2 class="section">Transactions <span class="sec-note">${num(a.txn_count)}</span></h2>${paged("account", a.transactions, (xs) => txnList(xs))}
+    ${a.txn_count > a.transactions.length ? `<div class="more"><a class="btn" href="#/transactions?account=${encodeURIComponent(a.account_id)}">All ${num(a.txn_count)}</a></div>` : ""}`;
   remember("account", html);
   return html;
 }
@@ -2002,7 +2214,7 @@ async function checks() {
     card = `<div class="card qcard" data-check="${esc(cur.key)}">
       <div class="hero-label"><span class="eyebrow">${esc(CHECK_KIND[cur.kind] || "Check")} · ${esc(money0(cur.impact_cents ?? cur.cents))}</span>${info("Why this question", [cur.impact_basis, cur.what ? "Most likely: " + cur.what + "." : "", cur.reason, g && cur.kind === "merchant" ? `Best guess: ${CATS.path[g.category] || g.label}.` : ""], "Why this question")}</div>
       <div class="qtitle">${esc(cur.question)}</div>
-      <div class="qmeta">${cur.merchant_key ? `<a class="pos" href="#/merchant?key=${encodeURIComponent(cur.merchant_key)}">${esc(cur.merchant)}</a>` : ""}${cur.count ? `<span>${cur.count}×</span>` : ""}${cur.cadence ? `<span>${esc(cur.cadence)}</span>` : ""}${conf != null ? `${meter(conf, 100, { thin: true, label: `${conf}% sure` })}<span>${conf}%</span>` : ""}</div>
+      <div class="qmeta">${cur.merchant_key ? `<a class="pos" href="#/merchant?key=${encodeURIComponent(cur.merchant_key)}">${esc(cur.merchant)}</a>` : ""}${cur.count ? `<span>${cur.count}×</span>` : ""}${cur.cadence ? `<span>${esc(cur.cadence)}</span>` : ""}${conf != null ? meter(conf, 100, { thin: true, label: conf >= 80 ? "fairly sure" : conf >= 50 ? "not sure" : "a guess" }) : ""}</div>
       <div class="qbtns">${buttons}</div>
       ${cur.kind === "statement" && cur.more && cur.more.length ? disc("Another bill", "", `<div class="qbtns">${cur.more.map((o) => optBtn(o, 1)).join("")}</div>`) : ""}
       <div class="btn-row">${cur.kind === "merchant" ? `<button class="btn" data-act="q-other" data-key="${esc(cur.key)}" data-cat="${esc(g ? g.category : "")}">Something else</button>` : ""}<button class="btn quiet" data-act="q-skip" data-key="${esc(cur.key)}">Skip for now</button></div></div>`;
@@ -2019,6 +2231,7 @@ async function checks() {
   return html;
 }
 
+const helperToast = () => (((state.conn || {}).helper || {}).installed === false ? "Connections are not set up on the server yet" : "The sync helper is not running");
 const LINK_ACTIVE = ["requested", "preparing", "ready", "exchanging", "syncing"];
 let connPoll = null;
 async function connections(q = {}) {
@@ -2038,20 +2251,139 @@ async function connections(q = {}) {
   const inst = (i) => `<div class="card bank" data-inst="${esc(i.id)}"><div class="bank-head">${monogram(i.name)}<div class="main"><div class="t">${esc(i.name)}</div><div class="s">${i.accounts.length} account${i.accounts.length === 1 ? "" : "s"}</div></div>${pillFor(i)}</div>
     <div class="list">${i.accounts.map(acct).join("") || `<div class="sub">No accounts shared yet.</div>`}</div>
     <div class="btn-row">${(i.actions || []).includes("reconnect") ? `<button class="btn primary" data-act="link" data-mode="reconnect" data-inst="${esc(i.id)}" ${active ? "disabled" : ""}>Reconnect</button>` : ""}${(i.actions || []).includes("add_accounts") ? `<button class="btn" data-act="link" data-mode="add_accounts" data-inst="${esc(i.id)}" ${active ? "disabled" : ""}>Add accounts</button>` : ""}</div></div>`;
-  const helperOff = d.helper && d.helper.installed === false;
+  const h = d.helper || {};
+  const helperOff = h.installed === false || h.running === false;
   const bankCost = (d.cost && d.cost.add_bank) || {};
   const status = active ? `<div class="banner info link-status" role="status"><span>${esc(L.message || ({ requested: "Asking for a secure Plaid session…", preparing: "Preparing Plaid…", ready: "Plaid is ready.", exchanging: "Saving the connection…", syncing: "Bringing in the new accounts…" }[L.state]))}</span>${L.state === "ready" ? `<a class="btn" href="/connect?id=${encodeURIComponent(L.id)}">Open Plaid</a>` : `<span class="spinner" aria-hidden="true"></span>`}</div>`
     : L.state === "done" && L.result ? `<div class="banner info" role="status">${esc(L.result.new_accounts ? `${L.result.new_accounts} account${L.result.new_accounts === 1 ? "" : "s"} added` : "Connection updated")}${L.result.transactions_added ? ` · ${L.result.transactions_added} transactions` : ""}.</div>`
       : ["failed", "expired"].includes(L.state) ? `<div class="banner" role="status">${esc(L.error || (L.state === "expired" ? "The Plaid session timed out." : "That didn't finish."))} Nothing changed.</div>` : "";
-  const body = d.institutions.length ? d.institutions.map(inst).join("")
-    : `<div class="card empty-state">${monogram("+")}<div class="title">No banks yet</div><p class="sub">You choose which accounts Plaid shares.</p></div>`;
-  const html = `${band("Connections", { back: back("#/more", "Accounts"), flat: true, info: info("Accounts & connections", ["Balances are each bank's reported figures.", "Plaid's sign-in happens in Plaid's own window; this app never sees your bank password, and the server never holds a Plaid key."], "How connections work") })}
-    ${helperOff ? `<div class="banner">Not set up on the server yet: adding is off</div>` : ""}
-    ${status}${body}
-    <div class="card add-bank tap" data-sheet="add-bank" ${helperOff || active || !bankCost.available ? 'aria-disabled="true"' : ""}><span class="mono plus" aria-hidden="true">+</span><div class="main"><div class="t">Add a bank</div><div class="s">${esc(bankCost.label || "Cost not confirmed yet")}</div></div><span class="chev" aria-hidden="true">›</span></div>`;
+  const first = !d.institutions.length;
+  const plaidKeys = h.running === true && !(h.sources || {}).plaid;
+  const sf = (h.sources || {}).simplefin;
+  const addCard = (cls, sheet, mark, t, sub, off) => `<div class="card ${cls} tap" data-sheet="${sheet}"${off ? ' aria-disabled="true"' : ""}><span class="mono plus" aria-hidden="true">${mark}</span><div class="main"><div class="t">${t}</div><div class="s">${esc(sub)}</div></div><span class="chev" aria-hidden="true">›</span></div>`;
+  const cards = addCard("add-file", "upload-file", "↑", "Upload a bank file", "CSV, OFX or QFX from your bank's website")
+    + addCard("add-sf", "simplefin", "⇄", "Connect with SimpleFIN", sf === "env" ? "Set by server settings" : sf === "app" ? "Connected · tap to change the setup token" : "A paid bridge service, run by someone else", h.running !== true)
+    + addCard("add-bank", "add-bank", "+", first ? "Connect with Plaid" : "Add a bank", plaidKeys ? "Add your Plaid keys first" : bankCost.label || "Choose your Plaid plan", helperOff || active);
+  const bk = h.bank_key;
+  const keyCard = bk && bk.missing ? `<div class="card bank-key restore tap" data-sheet="bank-key"><span class="mono plus" aria-hidden="true">⚿</span><div class="main"><div class="t">Bring back your bank key</div><div class="s">Your bank connections can't sync until you do</div></div><span class="chev" aria-hidden="true">›</span></div>`
+    : bk && !bk.saved ? `<div class="card bank-key tap" data-sheet="bank-key"><span class="mono plus" aria-hidden="true">⚿</span><div class="main"><div class="t">Save a copy of your bank key</div><div class="s">Without it, saved connections can't be opened after a reinstall</div></div><span class="chev" aria-hidden="true">›</span></div>` : "";
+  const body = first ? `<div class="card empty-state"><div class="title">Connect your money</div><p class="sub">Upload a file from your bank's website, or connect your banks through SimpleFIN or Plaid.</p></div>`
+    : d.institutions.map(inst).join("");
+  const helperNote = h.installed === false ? `<div class="banner">Not set up on the server yet: adding a bank through Plaid is off</div>`
+    : h.running === false ? `<div class="banner" role="status">Sync helper not running. Bank sync and new connections wait until it starts again.</div>` : "";
+  const html = `${band("Connections", { back: back("#/more", "More"), flat: true, info: info("Accounts & connections", ["Balances are each bank's reported figures.", "Plaid's sign-in happens in Plaid's own window; this app never sees your bank password. The server never stores your bank keys, and never holds them at all when your browser locks them."], "How connections work") })}
+    ${helperNote}${keyCard}${status}${body}${cards}`;
   state.conn = d;
   if (active) connPoll = setTimeout(() => { if (state.route.tab === "connections") route(); }, L.state === "ready" ? 5000 : 1500);
   return html;
+}
+const PLAID_PLANS = [["trial", "Trial"], ["pay-as-you-go", "Pay as you go"], ["growth", "Growth"], ["custom", "Custom"], ["unknown", "Not sure"]];
+function addBankSheet(cost, pickPlan) {
+  const c = cost.add_bank || {};
+  if (pickPlan) {
+    return openSheet(`${head("Add a bank", "Which Plaid plan do you have?")}
+      <form class="plan-form" id="plan-form"><div class="field"><label for="plaid-plan">Your Plaid plan</label><select id="plaid-plan" name="plan" required><option value="" disabled${PLAID_PLANS.some(([v]) => v === c.plan_name) ? "" : " selected"}>Choose your plan</option>${PLAID_PLANS.map(([v, l]) => `<option value="${v}"${v === c.plan_name ? " selected" : ""}>${l}</option>`).join("")}</select></div>
+      <div class="field" id="plan-used"><label for="plan-items">Banks already connected on this Plaid account</label><input id="plan-items" name="items_used" type="number" inputmode="numeric" min="0" max="1000" step="1" value="${c.plan === "trial" ? c.items_used : 0}" required></div>
+      <p class="cap">Your plan is on your Plaid dashboard. Not sure? Pick that: you can still add a bank, but the app can't estimate what Plaid will charge.</p>
+      <div class="btn-row"><button class="btn primary" type="submit">Save</button></div></form>`, (root) => {
+      const plan = $("#plaid-plan", root), used = $("#plan-items", root);
+      const show = () => { used.disabled = $("#plan-used", root).hidden = plan.value !== "trial"; };
+      plan.addEventListener("change", show); show();
+      $("#plan-form", root).addEventListener("submit", async (e) => {
+        e.preventDefault(); const save = e.target.querySelector('[type="submit"]'); save.disabled = true;
+        try { addBankSheet(await api("POST", "/api/connections/plan", { plan: plan.value, ...(plan.value === "trial" ? { items_used: +used.value } : {}) }), false); }
+        catch (err) { save.disabled = false; if (err.message !== "unauthorized") toast(err.message); }
+      });
+    });
+  }
+  const text = c.text, plan = (PLAID_PLANS.find(([v]) => v === c.plan_name) || [, "a paid plan"])[1];
+  openSheet(`${head("Add a bank", "a new connection through Plaid")}
+    <div class="cost">${c.monthly_cents ? `<div class="big">${esc(money0(c.monthly_cents))}<span class="unit"> a month</span></div>` : ""}<p class="sub" style="white-space:normal">${esc(text)}</p>
+    ${(cost.sources || []).map((s) => `<a class="srclink cap" href="${esc(s.url)}" target="_blank" rel="noopener">source ↗</a><span class="cap"> · fetched ${esc(fmt.time(s.fetched_at))}</span>`).join(" ")}</div>
+    <p class="cap">Your Plaid plan: ${esc(plan)} <button class="btn quiet small" type="button" id="change-plan">Change plan</button>${(((state.conn || {}).helper || {}).sources || {}).plaid === "app" ? ` <button class="btn quiet small" type="button" id="change-keys">Change Plaid keys</button>` : ""}</p>
+    <p class="cap">Adding accounts at a bank you already connected is free: use Add accounts on that bank instead.</p>
+    ${c.available ? `<div class="toggle"><label for="cost-ok">${c.plan === "unknown" ? "I understand the cost isn't known and want to add a bank" : "I understand the cost and want to add a bank"}</label><input id="cost-ok" type="checkbox"></div>
+    <div class="btn-row"><button class="btn primary" id="add-bank-go" disabled>Continue to Plaid</button></div>` : ""}`, (root) => {
+    $("#change-plan", root).addEventListener("click", () => addBankSheet(cost, true));
+    const keys = $("#change-keys", root);
+    if (keys) keys.addEventListener("click", () => keysSheet("plaid"));
+    if (!c.available) return;
+    $("#cost-ok", root).addEventListener("change", (e) => { $("#add-bank-go", root).disabled = !e.target.checked; });
+    $("#add-bank-go", root).addEventListener("click", async () => {
+      try { if (await startLink("add_bank", null, { confirm_cost: true, cost_text: text }) === false) { closeSheet(); route(); } } catch (err) { if (err.message !== "unauthorized") toast(err.message); }
+    });
+  });
+}
+const FILE_PATH = "/api/files/upload";
+const FILE_ERR = { 0: "No connection: not sent", 413: "Too big for the app: download a shorter date range", 415: "Not a bank file: send a CSV, OFX or QFX file" };
+const F = { file: null, id: null, preset: null, since: 0, slow: false, t: null };
+const presetLabel = (p) => p.slice(0, 1).toUpperCase() + p.slice(1).replace(/-/g, " ");
+function fileSheet(s = { phase: "pick" }) {
+  clearTimeout(F.t);
+  const name = F.file ? esc(F.file.name) : "";
+  const again = `<button class="btn" type="button" data-file-again>Upload another file</button>`;
+  let body;
+  if (s.phase === "pick") {
+    body = `${head("Upload a bank file", "CSV, OFX or QFX")}<form id="bf-form"><div class="field"><label for="bf-file">Bank file</label><input id="bf-file" type="file" accept=".csv,.ofx,.qfx,text/csv" required></div>
+      <p class="cap">OFX or QFX works best. Download it from your bank's website, usually under Statements or Export.</p>
+      <div class="btn-row"><button class="btn primary" type="submit">Upload</button></div></form>`;
+  } else if (s.phase === "busy") {
+    body = `${head(s.slow === "no-worker" ? "Not imported yet" : "Importing…", name)}<div class="banner info" role="status" data-file-busy="${s.sent ? "queued" : "sending"}"><span>${s.slow === "no-worker" ? "The app's background jobs aren't running. Start <code>moneyhub schedule</code> and the file imports on its own." : s.slow ? "Still waiting: the file is imported when the app's background jobs run." : "Importing…"}</span>${s.slow === "no-worker" ? "" : `<span class="spinner" aria-hidden="true"></span>`}</div>`;
+  } else if (s.phase === "sent-error") {
+    body = `${head("Not sent", name)}<div class="banner" role="alert" data-file-error>${esc(FILE_ERR[s.code] || `Not sent (error ${s.code})`)}</div><div class="btn-row">${again}</div>`;
+  } else if (s.r.status === "loaded") {
+    const r = s.r;
+    body = `${head("Imported", name)}<p class="sheet-p" data-file-done><b>${esc(r.added)}</b> ${r.added === 1 ? "transaction" : "transactions"} added · <b>${esc(r.skipped)}</b> already here · <b>${esc(r.accounts)}</b> ${r.accounts === 1 ? "account" : "accounts"}</p>
+      <div class="btn-row">${again}<button class="btn primary" data-act="close">Done</button></div>`;
+  } else if (s.r.status === "duplicate") {
+    body = `${head("Already imported", name)}<p class="sheet-p" data-file-done>This file was imported before. Nothing new was added.</p><div class="btn-row">${again}<button class="btn primary" data-act="close">Done</button></div>`;
+  } else {
+    const r = s.r, presets = r.presets || [];
+    body = `${head("Not imported", name)}<div class="banner" role="alert" data-file-error>${esc(r.error)}</div>
+      ${presets.length ? `<form id="bf-form"><div class="field"><label for="bf-preset">Your bank's layout</label><select id="bf-preset" required><option value="" disabled${F.preset ? "" : " selected"}>Choose a layout</option>${presets.map((p) => `<option value="${esc(p)}"${p === F.preset ? " selected" : ""}>${esc(presetLabel(p))}</option>`).join("")}</select></div>
+        <div class="btn-row">${again}<button class="btn primary" type="submit">Try again</button></div></form>` : `<div class="btn-row">${again}</div>`}`;
+  }
+  let sheet = $("#sheet-root .sheet[data-file]");
+  if (sheet) sheet.innerHTML = `<div class="grab"></div>${body}`;
+  else { openSheet(body); sheet = $("#sheet-root .sheet"); sheet.dataset.file = "1"; }
+  const form = $("#bf-form", sheet);
+  if (form) form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const pick = $("#bf-file", sheet), preset = $("#bf-preset", sheet);
+    if (pick) F.file = pick.files[0] || null;
+    if (F.file) fileUpload(preset ? preset.value : null);
+  });
+  const more = $("[data-file-again]", sheet);
+  if (more) more.addEventListener("click", () => { F.preset = null; fileSheet(); });
+}
+async function fileUpload(preset) {
+  F.preset = preset; F.slow = false;
+  fileSheet({ phase: "busy" });
+  let r;
+  try {
+    r = await window.mhSessionFetch(`${FILE_PATH}?name=${encodeURIComponent(F.file.name)}${preset ? `&preset=${encodeURIComponent(preset)}` : ""}`,
+      { method: "POST", body: F.file, headers: { "Content-Type": "application/octet-stream" }, credentials: "same-origin" });
+  } catch { return fileSheet({ phase: "sent-error", code: 0 }); }
+  if (r.status === 401) { purgeLocal(); closeSheet(); showLogin(); return; }
+  const data = await r.json().catch(() => ({}));
+  if (r.status !== 201) return fileSheet({ phase: "sent-error", code: r.status });
+  F.id = data.id; F.since = Date.now();
+  fileSheet({ phase: "busy", sent: true });
+  F.t = setTimeout(filePoll, 1000);
+}
+async function filePoll() {
+  if (!$("#sheet-root .sheet[data-file] [data-file-busy]")) return;
+  let r;
+  try { r = await get(`${FILE_PATH}?id=${encodeURIComponent(F.id)}`); } catch (e) { if (e.message !== "unauthorized") F.t = setTimeout(filePoll, 3000); return; }
+  if (r.state === "done") {
+    fileSheet({ phase: "done", r });
+    if (r.status === "loaded" && state.route.tab === "connections") route();
+    return;
+  }
+  const waited = Date.now() - F.since;
+  const slow = r.worker === false && waited > 15000 ? "no-worker" : waited > 60000;
+  if (slow !== F.slow) { F.slow = slow; fileSheet({ phase: "busy", sent: true, slow }); }
+  F.t = setTimeout(filePoll, 1000);
 }
 async function startLink(mode, inst, extra = {}) {
   const r = await api("POST", "/api/connections/link", { mode, ...(inst ? { institution: inst } : {}), ...extra });
@@ -2061,10 +2393,209 @@ async function startLink(mode, inst, extra = {}) {
   location.href = "/connect?id=" + encodeURIComponent(L.id);
 }
 
-async function categories() {
+const KEY_FORMS = {
+  simplefin: { title: "Connect with SimpleFIN", sub: "one setup token covers your banks", go: "Connect",
+    intro: "SimpleFIN Bridge is a paid service run by someone else, not by Plainbook. Make an account there, connect your banks, then copy a setup token and paste it here.",
+    fields: [["setup_token", "Setup token"]], current: "setup token",
+    cli: "MONEYHUB_SIMPLEFIN_SETUP_TOKEN", done: "SimpleFIN is connected. Your accounts arrive with the first sync, in a minute or so." },
+  plaid: { title: "Your Plaid keys", sub: "from your Plaid dashboard", go: "Save keys",
+    intro: "Plaid is a paid service run by someone else, not by Plainbook. Make a Plaid developer account and copy its client ID and secret.",
+    fields: [["client_id", "Client ID", "text"], ["secret", "Secret"]], current: "secret",
+    cli: "PLAID_CLIENT_ID and PLAID_SECRET", done: "Your Plaid keys are saved. Now you can add a bank." },
+};
+const KEY_HOW = {
+  sealed: "Your browser locks the keys with the sync helper's own key before they leave this page. The web server only passes the locked keys on and can't open them. The sync helper opens them, checks them and stores them locked with your bank key.",
+  server: "This page isn't on https, so your browser can't lock the keys itself. If you send them, the web server locks them with the sync helper's key the moment they arrive and keeps no copy: they pass through it once. On https, or at localhost on the server itself, your browser locks them instead.",
+};
+function keysSheet(kind) {
+  const f = KEY_FORMS[kind], h = (state.conn && state.conn.helper) || {};
+  const how = (h.sources || {})[kind];
+  if (how === "env") return openSheet(`${head(f.title, "set by server settings")}<p class="sheet-p">These keys are set in the sync helper's own settings (${esc(f.cli)}), so they can't be changed here. Change them there and restart the helper.</p>`);
+  const sealable = window.MHSeal && MHSeal.available();
+  const input = ([name, label, type]) => `<div class="field"><label for="k-${name}">${label}</label><input id="k-${name}" name="${name}" type="${type || "password"}" autocomplete="off" spellcheck="false" required></div>`;
+  openSheet(`${head(f.title, f.sub)}<form id="keys-form" data-keys="${kind}"><p class="cap">${f.intro}</p>${f.fields.map(input).join("")}
+    ${kind === "plaid" ? `<div class="field"><label for="k-env">Plaid environment</label><select id="k-env" name="env"><option value="sandbox">Sandbox: test banks</option><option value="production">Production: your real banks</option></select></div>
+      <div class="field"><label for="k-redirect_uri">Redirect address</label><input id="k-redirect_uri" name="redirect_uri" type="url" value="${esc(location.origin)}/connect"></div>
+      <p class="cap">Add this address to your Plaid dashboard's allowed redirect URIs. Plaid needs an https address; leave it empty if you don't use one.</p>` : ""}
+    ${how === "app" ? `${input(["current", `Current ${f.current}`])}<p class="cap">Keys are saved already. To replace them, enter the current ${f.current} too. Lost it? Run <b>moneyhub bank-settings --forget ${kind}</b> on the server, then set this up again.</p>` : ""}
+    ${sealable ? "" : `<fieldset class="field key-via"><legend>This page can't lock your keys itself</legend>
+      <label><input type="radio" name="via" value="server" required> Send the keys to your server to lock them there. They pass through the server once and are stored locked.</label>
+      <label><input type="radio" name="via" value="cli"> Set this up from the command line instead</label></fieldset>
+      <p class="cap" data-key-cli hidden>Put ${esc(f.cli)} in the sync helper's settings (<b>.env.sync</b> with Docker) and restart it. docs/bank-and-files.md in Plainbook's source has the steps.</p>`}
+    <details class="key-how"><summary>How your keys are protected</summary><p class="cap">${sealable ? KEY_HOW.sealed : KEY_HOW.server}</p></details>
+    <div class="btn-row"><button class="btn primary" type="submit">${f.go}</button></div></form>`, (root) => {
+    const form = $("#keys-form", root);
+    form.addEventListener("change", () => {
+      const cli = form.via && form.via.value === "cli";
+      const note = $("[data-key-cli]", root);
+      if (note) note.hidden = !cli;
+      form.querySelector('[type="submit"]').disabled = cli;
+    });
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const go = form.querySelector('[type="submit"]'); go.disabled = true;
+      const plain = { source: kind };
+      for (const el of form.querySelectorAll("input[name]:not([type=radio]), select[name]")) if (el.value.trim()) plain[el.name] = el.value.trim();
+      try {
+        // The helper's key and a nonce it accepts once, fetched fresh: a nonce is used up by each try.
+        const now = (await get("/api/connections")).helper || {};
+        if (now.running !== true) throw new Error(helperToast());
+        plain.nonce = now.nonce;
+        const body = sealable ? { source: kind, sealed: await MHSeal.seal(now.public_key, plain) } : { source: kind, plain };
+        const r = await api("POST", "/api/connections/setup", body);
+        if (r.error) throw new Error(r.error);
+        keysWait(kind, r.id, Date.now());
+      } catch (err) { go.disabled = false; if (err.message !== "unauthorized") toast(err.message); }
+    });
+  });
+}
+async function keysWait(kind, id, since) {
+  const f = KEY_FORMS[kind];
+  const sheet = $("#sheet-root .sheet");
+  if (!sheet) return;
+  let r;
+  try { r = await get(`/api/connections/setup?id=${encodeURIComponent(id)}`); } catch (e) { if (e.message === "unauthorized") return; r = { state: "waiting" }; }
+  if (r.state === "waiting") {
+    const slow = Date.now() - since > 60000;
+    sheet.innerHTML = `<div class="grab"></div>${head(f.title, "locking your keys")}<div class="banner info" role="status" data-keys-busy><span>${slow ? "Still waiting for the sync helper. Is it running?" : "Handing the keys to the sync helper…"}</span><span class="spinner" aria-hidden="true"></span></div>`;
+    setTimeout(() => keysWait(kind, id, since), 1000);
+    return;
+  }
+  sheet.innerHTML = `<div class="grab"></div>${r.state === "done" ? `${head(f.title, "done")}<p class="sheet-p" data-keys-done>${f.done}</p><div class="btn-row"><button class="btn primary" data-act="close">Done</button></div>`
+    : `${head(f.title, "not saved")}<div class="banner" role="alert" data-keys-error>${esc(r.error || "That didn't work.")} Nothing changed.</div><div class="btn-row"><button class="btn" data-keys-again>Try again</button></div>`}`;
+  const again = $("[data-keys-again]", sheet);
+  if (again) again.addEventListener("click", () => keysSheet(kind));
+  if (r.state === "done" && state.route.tab === "connections") route();
+}
+// The bank key's recovery code (moneyhub_oss/sources/keycopy.py, pairing.py): the browser makes the code, shows it
+// once and seals it to the sync helper, which locks a copy of the bank key with it. The first code needs the pairing
+// code from the helper's log; a new one needs the current code (or the pairing code, if it was lost).
+const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+function recoveryCode() {
+  const raw = crypto.getRandomValues(new Uint8Array(28));
+  const code = Array.from(raw, (b) => CODE_ALPHABET[b & 31]).join("");
+  return code.match(/.{4}/g).join("-");
+}
+const PAIR_NEEDED = "pairing needed";
+const plainCode = (v) => String(v || "").replace(/[^0-9A-Za-z]/g, "");
+// Sends a request sealed to the sync helper and waits for its answer.
+async function keyRequest(source, plain) {
+  const now = (await get("/api/connections")).helper || {};
+  if (now.running !== true) throw new Error(helperToast());
+  const r = await api("POST", "/api/connections/setup", { source, sealed: await MHSeal.seal(now.public_key, { source, nonce: now.nonce, ...plain }) });
+  if (r.error) throw new Error(r.error);
+  for (const since = Date.now(); Date.now() - since < 120000;) {
+    await new Promise((ok) => setTimeout(ok, 800));
+    let got;
+    try { got = await get(`/api/connections/setup?id=${encodeURIComponent(r.id)}`); } catch (e) { if (e.message === "unauthorized") throw e; continue; }
+    if (got.state === "done") return;
+    if (got.state !== "waiting") throw new Error(got.error || "That didn't work.");
+  }
+  throw new Error("The sync helper hasn't answered yet. It may still finish: keep any code you saved and check the saved date in a few minutes.");
+}
+const bankKeyBusy = (root, text) => { const s = $("[data-bk-status]", root); s.hidden = !text; s.innerHTML = text ? `<span>${esc(text)}</span><span class="spinner" aria-hidden="true"></span>` : ""; };
+const pairWhere = (k) => (k.command || "").startsWith("docker") ? `Run <b>docker compose logs sync | grep "pairing code" | tail -1</b> on your server.` : `It's in the sync helper's output on your server; look for "pairing code".`;
+const codeField = (id, label, placeholder) => `<div class="field"><label for="${id}">${label}</label><input id="${id}" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="${placeholder}"></div>`;
+const friendly = (err) => err.message === PAIR_NEEDED ? "Enter the pairing code from the sync helper's log." : err.message;
+const COPY_HOW = "Your browser locks the code to the sync helper before it leaves this page. The helper keeps only a locked copy of the bank key, with your bank data. A web server that has been taken over sees any recovery code or pairing code this page shows or takes. With either it can open the bank key, since it already has the bank data, and it can save a code of its own in place of yours. A new code doesn't make the old one harmless: the old code still opens older backups. If a code leaked, make a new bank key.";
+function bankKeySheet() {
+  const k = ((state.conn && state.conn.helper) || {}).bank_key;
+  if (!k) return;
+  if (k.missing) return restoreKeySheet(k);
+  const secure = !!(window.MHSeal && MHSeal.available()), hasCode = !!k.code_at;
+  const day = hasCode ? new Date(k.code_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+  openSheet(`${head("Save a copy of your bank key", k.saved ? "saved" : "not saved yet")}
+    <p class="sheet-p">Your bank connections are locked with this key (fingerprint <b>${esc(k.fingerprint)}</b>). With a copy, a reinstall can bring them back.</p>
+    ${hasCode ? `<div class="list bk-copies"><div class="row bk-copy"><div class="main"><div class="t">Recovery code</div><div class="s">saved ${esc(day)}</div></div><span class="spill ok">saved</span></div></div>` : ""}
+    ${secure ? `<div class="btn-col"><button class="btn primary block" id="bk-code">${hasCode ? "Make a new recovery code" : "Get a recovery code"}</button></div>
+      <p class="cap">It goes in your password manager${hasCode ? "; a new one replaces the old one" : ""}.</p>`
+    : `<div class="banner">Open Plainbook over https to save a copy here.</div>`}
+    <details class="key-how"><summary>Or copy the key on your server</summary>
+      <div class="field"><label for="bk-cmd">Run this on your server to see it</label><input id="bk-cmd" class="cmd" readonly value="${esc(k.command)}"></div>
+      <p class="cap">It shows fingerprint ${esc(k.fingerprint)}. Keep the copy away from your backups.</p>
+      <div class="btn-row"><button class="btn" id="bk-saved">I saved a copy</button></div></details>
+    <details class="key-how"><summary>How the copy is kept</summary><p class="cap">${COPY_HOW}</p></details>`, (root) => {
+    $("#bk-cmd", root).addEventListener("focus", (e) => e.target.select());
+    $("#bk-saved", root).addEventListener("click", () => bankKeyAck(k));
+    const viaCode = $("#bk-code", root);
+    if (viaCode) viaCode.addEventListener("click", () => codeCopy(k));
+  });
+}
+async function bankKeyAck(k) {
+  try { const r = await api("POST", "/api/connections/bank-key", { fingerprint: k.fingerprint }); if (r.error) return toast(r.error); closeSheet(); route(); }
+  catch (err) { if (err.message !== "unauthorized") toast(err.message); }
+}
+// A recovery code: shown first, with Copy and "I saved this code", and only then sent to the helper, so a code nobody
+// kept never becomes the only copy.
+function codeCopy(k) {
+  const code = recoveryCode(), hasCode = !!k.code_at;
+  const sheet = $("#sheet-root .sheet");
+  sheet.innerHTML = `<div class="grab"></div>${head("Your recovery code", "shown once")}
+    <p class="sheet-p">Save it in your password manager, like Passwords, Bitwarden or 1Password. You'll need it to bring your bank key back.</p>
+    <div class="field"><label for="bk-code-out">Recovery code</label><textarea id="bk-code-out" class="cmd code-out" readonly rows="2" spellcheck="false">${esc(code)}</textarea></div>
+    <div class="btn-row"><button class="btn" id="bk-copy">Copy</button></div>
+    <p class="cap">Bank key fingerprint <b>${esc(k.fingerprint)}</b>. Keep it with the code: after a reinstall, check the key that comes back has it.</p>
+    <div class="toggle"><label for="bk-kept">I saved this code</label><input id="bk-kept" type="checkbox"></div>
+    ${hasCode ? `${codeField("bk-proof", "Your current recovery code", "XXXX-XXXX-…")}<p class="cap">Lost it? Enter the pairing code from the sync helper's log instead. ${pairWhere(k)}</p>`
+      : `${codeField("bk-proof", "Pairing code", "XXXX-XXXX-XXXX")}<p class="cap">${pairWhere(k)} It works once, for 15 minutes.</p>`}
+    <div class="banner info" role="status" data-bk-status hidden></div>
+    <div class="btn-row"><button class="btn primary" id="bk-done" disabled>Save this code</button></div>`;
+  $("#bk-code-out", sheet).addEventListener("focus", (e) => e.target.select());
+  $("#bk-copy", sheet).addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(code); toast("Copied"); } catch { $("#bk-code-out", sheet).select(); toast("Select the code and copy it"); }
+  });
+  const done = $("#bk-done", sheet);
+  $("#bk-kept", sheet).addEventListener("change", (e) => (done.disabled = !e.target.checked));
+  done.addEventListener("click", async () => {
+    done.disabled = true;
+    const proof = plainCode($("#bk-proof", sheet).value);
+    const extra = !proof ? {} : proof.length === 12 ? { pairing: proof } : { current: proof };
+    try {
+      bankKeyBusy(sheet, "Locking a copy with your code…");
+      await keyRequest("key-copy", { secret: code, ...extra });
+      closeSheet(); toast("Saved. Keep your recovery code safe."); route();
+    } catch (err) {
+      bankKeyBusy(sheet, ""); done.disabled = false;
+      if (err.message !== "unauthorized") toast(friendly(err));
+    }
+  });
+}
+function restoreKeySheet(k) {
+  const secure = !!(window.MHSeal && MHSeal.available()), hasCode = !!k.code_at;
+  openSheet(`${head("Bring back your bank key", "your bank connections are locked")}
+    <p class="sheet-p">This server has your bank connections, but not the key that opens them. Use your recovery code.</p>
+    ${!secure ? `<div class="banner">Open Plainbook over https to bring it back here.</div>` : !hasCode ? `<div class="banner">No saved copy here.</div>` : ""}
+    ${secure && hasCode ? `<form id="rk-form"><div class="field"><label for="rk-code">Recovery code</label><textarea id="rk-code" class="cmd code-out" rows="2" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-…" required></textarea></div>
+      <div data-rk-pair hidden>${codeField("rk-pair", "Pairing code", "XXXX-XXXX-XXXX")}<p class="cap">The sync helper lost its own records too, so it needs this as well. ${pairWhere(k)}</p></div>
+      <div class="btn-row"><button class="btn primary" type="submit">Bring it back</button></div></form>` : ""}
+    <div class="banner info" role="status" data-bk-status hidden></div>
+    <details class="key-how"><summary>Have the key file instead?</summary><p class="cap">Put it back where the sync helper keeps it (the <b>bank-key</b> volume with Docker, or <b>~/.config/plainbook/bank.key</b>) and restart the helper. No copy at all? See "Lost the bank key" in docs/bank-and-files.md.</p></details>`, (root) => {
+    const form = $("#rk-form", root);
+    if (form) form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const go = form.querySelector("button"), pair = plainCode($("#rk-pair", root).value);
+      go.disabled = true;
+      try {
+        bankKeyBusy(root, "Opening your copy…");
+        await keyRequest("key-restore", { secret: $("#rk-code", root).value, ...(pair ? { pairing: pair } : {}) });
+        closeSheet();
+        let fp = "";
+        try { fp = (((await get("/api/connections")).helper || {}).bank_key || {}).fingerprint || ""; } catch { /* shown on Connections */ }
+        toast(fp ? `Your bank key is back: fingerprint ${fp}. Check it matches the one you saved.` : "Your bank key is back");
+        route();
+      } catch (err) {
+        bankKeyBusy(root, ""); go.disabled = false;
+        if (err.message === PAIR_NEEDED) { $("[data-rk-pair]", root).hidden = false; $("#rk-pair", root).focus(); }
+        if (err.message !== "unauthorized") toast(friendly(err));
+      }
+    });
+  });
+}
+
+async function categories(q = {}) {
   const d = await get("/api/taxonomy");
-  const rows = d.nodes.filter((n) => !n.archived).map((n) => `<div class="row node d${n.depth}" data-sheet="node-edit" data-id="${esc(n.id)}"><span class="dotc" style="--c:${catColor(n.id)}"></span><div class="main">${n.depth === 0 ? `<div class="eb">${esc(CATS.roles.find((r) => r.id === n.role)?.label || n.role)}</div>` : ""}<div class="t">${esc(n.label)}</div></div><span class="cap">${n.txn_count}</span><span class="chev" aria-hidden="true">›</span></div>`).join("");
-  const html = `${band("Categories", { back: back("#/spending", "Spending"), info: info("Categories", ["Tap one to rename, move or merge it.", "The tree is yours; the app only proposed what the data showed."], "About categories") })}
+  const rows = d.nodes.filter((n) => !n.archived).map((n) => `<div class="row node d${n.depth}" data-sheet="node-edit" data-id="${esc(n.id)}"><span class="dotc" style="--c:${catColor(n.id)}"></span><div class="main">${n.depth === 0 ? `<div class="eb">${esc(CATS.roles.find((r) => r.id === n.role)?.label || n.role)}</div>` : ""}<div class="t">${esc(n.label)}</div></div><span class="cap">${num(n.txn_count)}</span><span class="chev" aria-hidden="true">›</span></div>`).join("");
+  const html = `${band("Categories", { back: q.from === "more" ? back("#/more", "More") : back("#/spending", "Spending"), info: info("Categories", ["Tap one to rename, move or merge it.", "The tree is yours; the app only proposed what the data showed."], "About categories") })}
     <div class="card list">${rows}</div><div class="btn-row"><button class="btn" data-sheet="node-edit" data-id="">Add a category</button></div>`;
   remember("categories", html);
   return html;
@@ -2201,11 +2732,11 @@ function receiptLinesCard(c, foot = "") {
     <div class="list ritems">${c.lines.map((ln) => itemRow(c.receipt_id, ln, { teach: true, cents: ln.cents })).join("")}</div>${foot}</div>`;
 }
 
-async function receiptsView() {
+async function receiptsView(q = {}) {
   const d = await get("/api/receipts");
   const add = `<div class="card radd">${rAddBtn("Add receipt", "btn primary block")}</div>`;
   if (!d.items.length) {
-    const html = `${band("Receipts", { back: back("#/dashboard", "Home") })}<div class="card radd" data-empty="receipts"><div class="empty">No receipts yet</div>${rAddBtn("Add receipt", "btn primary block")}</div>`;
+    const html = `${band("Receipts", { back: q.from === "more" ? back("#/more", "More") : back("#/dashboard", "Home") })}<div class="card radd" data-empty="receipts"><div class="empty">No receipts yet</div>${rAddBtn("Add receipt", "btn primary block")}</div>`;
     remember("receipts", html);
     return html;
   }
@@ -2223,7 +2754,7 @@ async function receiptsView() {
       s: meta(esc(when), r.total_cents != null ? esc(fmt.money(r.total_cents, { cents: true })) : "", r.item_count ? plural(r.item_count, "item") : plural(r.photos, "photo")) });
   };
   const how = info("Receipts", ["To check: receipts that wait for your answer, or whose numbers don't add up yet.", "This month: the totals of this month's receipts, by purchase date. A duplicate, or a receipt that doesn't add up yet, doesn't count."]);
-  const html = `${band("Receipts", { back: back("#/dashboard", "Home"), info: how })}${add}${tiles}<div class="card list" id="receipt-list">${d.items.map(row).join("")}</div>`;
+  const html = `${band("Receipts", { back: q.from === "more" ? back("#/more", "More") : back("#/dashboard", "Home"), info: how })}${add}${tiles}<div class="card list" id="receipt-list">${d.items.map(row).join("")}</div>`;
   remember("receipts", html);
   return html;
 }
@@ -2325,6 +2856,9 @@ document.addEventListener("error", (e) => {
   if (img && img.tagName === "IMG" && img.closest(".rphoto")) img.closest(".rphoto").outerHTML = `<div class="rphoto-wait" data-photo-wait>${icon("receipt")}<span>not read yet</span></div>`;
 }, true);
 
+function setAppInert(on) {
+  [".top", "#view", "#tabs"].forEach((s) => { const n = $(s); if (n) n.inert = on; });
+}
 function openSheet(html, onOpen, layer = false) {
   clearToast();
   const from = document.activeElement && !document.activeElement.closest("#sheet-root, #layer-root") ? document.activeElement : state.sheetBack;
@@ -2335,7 +2869,7 @@ function openSheet(html, onOpen, layer = false) {
     root = document.createElement("div"); root.id = "layer-root"; $("#app").appendChild(root);
     $("#sheet-root").inert = true;
     root.addEventListener("click", (e) => { if (e.target.closest("[data-layer-close]")) closeLayer(); });
-  } else state.sheetBack = from;
+  } else { state.sheetBack = from; setAppInert(true); }
   const titleId = layer ? "layer-title" : "sheet-title", close = layer ? "data-layer-close" : 'data-act="close"';
   if (layer) html = html.replaceAll('data-act="close"', close);
   root.innerHTML = `<div class="sheet-back${layer ? " layer" : ""}" ${close}></div><div class="sheet${layer ? " layer" : ""}" tabindex="-1" role="dialog" aria-modal="true"${/class="title"/.test(html) ? ` aria-labelledby="${titleId}"` : ""}><div class="grab"></div>${html.replace('class="title"', `class="title" id="${titleId}"`)}</div>`;
@@ -2345,6 +2879,7 @@ function openSheet(html, onOpen, layer = false) {
 }
 function closeSheet() {
   closeLayer(); const root = $("#sheet-root"), had = !!root.innerHTML; root.innerHTML = ""; document.body.style.overflow = "";
+  setAppInert(false);
   const back = state.sheetBack; state.sheetBack = null;
   if (had && back && back.isConnected && back.focus) back.focus({ preventScroll: true });
 }
@@ -2465,8 +3000,11 @@ function fitToViewport(sheet) {
   const fit = () => {
     if (!document.body.contains(sheet)) { if (vv) { vv.removeEventListener("resize", fit); vv.removeEventListener("scroll", fit); } return; }
     const full = document.documentElement.clientHeight, h = vv ? vv.height : full, top = vv ? vv.offsetTop : 0;
-    sheet.style.height = Math.round(Math.max(240, h - Math.min(56, h * 0.08))) + "px";
-    sheet.style.bottom = Math.max(0, Math.round(full - h - top)) + "px";
+    const gap = Math.max(0, Math.round(full - h - top));
+    const pad = gap > 80 ? 16 : Math.min(56, h * 0.08);
+    sheet.style.height = Math.round(Math.max(240, h - pad) + gap) + "px";
+    sheet.style.bottom = "0px";
+    sheet.style.setProperty("--kb-gap", gap + "px");
   };
   fit();
   if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); }
@@ -2503,7 +3041,7 @@ function bindCatFields(root, specs) {
   });
 }
 const notMoneyIn = (id) => !["income", "transfer"].includes(CATS.role[id]);
-const field = (name, label, value = "", attrs = "") => `<div class="field"><label>${esc(label)}</label><input name="${name}" value="${esc(value)}" autocomplete="off" ${attrs}></div>`;
+const field = (name, label, value = "", attrs = "") => `<div class="field"><label for="f-${esc(name)}">${esc(label)}</label><input id="f-${esc(name)}" name="${name}" value="${esc(value)}" autocomplete="off" ${attrs}></div>`;
 const linkLine = (l) => l ? `<a class="srclink" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a><span class="cap"> · fetched ${esc(l.fetched)}</span>` : "";
 
 const sheets = {
@@ -2538,9 +3076,28 @@ const sheets = {
     openSheet(`${head("Paychecks")}
       <div class="toggle"><label for="carry">Carry leftover<span class="cap">into the next paycheck</span></label><input type="checkbox" role="switch" id="carry" data-act="carry" ${p.carry ? "checked" : ""}></div>
       ${p.pay.map(payRow).join("")}
-      <div class="btn-row"><button type="button" class="btn" data-sheet="add-pay">Add a paycheck</button></div>`);
+      <div class="btn-row"><button type="button" class="btn" data-sheet="pick-pay">Add a paycheck</button></div>`);
   },
-  "add-pay"() { openSheet(`${head("Add your paycheck")}${addPayForm()}`, (root) => { const f = $("#ap-date", root); if (f) f.focus(); }); },
+  async "pick-pay"(t) {
+    const d = await get("/api/pay-picks"), match = t && t.dataset ? t.dataset.match : null;
+    Object.assign(PICK, { ids: new Set(match ? d.deposits.filter((r) => r.merchant_key === match).map((r) => r.id) : []), cad: null, offer: null });
+    openSheet(`${head("Pick your paychecks", "Tick the deposits that are your pay")}
+      <div class="pick-list" id="pick-list">${d.deposits.map(pickRow).join("") || `<div class="empty">No deposits in the last 4 months</div>`}</div>
+      <div class="pick-foot"><p class="pick-sum" id="pick-sum" role="status" aria-live="polite"></p>
+        <div class="seg pcad" id="pick-cad" role="radiogroup" aria-label="How often" hidden>${PAY_CAD.map(([v, l]) => `<button type="button" role="radio" aria-checked="false" data-pcad="${v}">${l}</button>`).join("")}</div>
+        <button type="button" class="btn primary block" id="pick-save" disabled>Save</button>
+        <button type="button" class="btn quiet block" data-sheet="add-pay" data-prefill="1">Enter it by hand</button></div>`, (root) => {
+      $(".sheet", root).classList.add("pick-sheet");
+      $("#pick-list", root).addEventListener("change", (e) => { if (e.target.checked) PICK.ids.add(e.target.value); else PICK.ids.delete(e.target.value); pickRefresh(root).catch((err) => toast(err.message)); });
+      $("#pick-cad", root).addEventListener("click", (e) => { const b = e.target.closest("[data-pcad]"); if (!b) return; PICK.cad = b.dataset.pcad; pickRefresh(root).catch((err) => toast(err.message)); });
+      $("#pick-save", root).addEventListener("click", (e) => { e.currentTarget.disabled = true; savePicks().catch((err) => { toast(err.message); pickRefresh(root); }); });
+      pickRefresh(root).catch((err) => toast(err.message));
+    });
+  },
+  "add-pay"(t) {
+    const pre = t && t.dataset && t.dataset.prefill ? PICK.offer : null;
+    openSheet(`${head("Add your paycheck")}${addPayForm(pre)}`, (root) => { const f = $("#ap-date", root); if (f) f.focus(); });
+  },
   async info(el) {
     let lines = [];
     try { lines = JSON.parse(el.dataset.info || "[]"); } catch { }
@@ -2610,22 +3167,37 @@ const sheets = {
     const d = id ? await get("/api/recurring") : null;
     const b = id ? d.bills.find((x) => String(x.id) === id) : null;
     const isSub = b ? b.kind === "subscription" : el.dataset.kind === "subscription";
-    const cads = [["", b && b.keyed ? "monthly" : "monthly, on the due day"], ["weekly", "weekly"], ["biweekly", "every 2 weeks"], ["monthly", "monthly, from the next charge"], ["quarterly", "every 3 months"], ["yearly", "yearly"]];
-    openSheet(`${head(b ? esc(b.label) : isSub ? "Add a subscription" : "Add a bill", b ? esc(b.basis) : isSub ? "Your amount and dates: it feeds the calendar, safe to spend and the bars" : "A bill the bank data does not show yet, or one paid by card")}<form id="bill-form">
-      ${field("label", "Name", b ? b.label : "", "required maxlength=60")}
-      <div class="field"><label>Due day of month</label><input name="due_day" type="number" inputmode="numeric" min="1" max="31" value="${b && b.due_day ? b.due_day : ""}"></div>
-      <div class="field"><label>Amount</label><input name="amount" type="number" inputmode="decimal" step="0.01" min="0" value="${b && b.amount_cents != null ? (b.amount_cents / 100).toFixed(2) : ""}"></div>
-      <div class="field"><label>Paid from</label><select name="paid_from">${["", "checking", "card", "elsewhere"].map((v) => `<option value="${v}" ${(b ? b.paid_from || "" : "") === v ? "selected" : ""}>${v || "not sure (counted as an estimate)"}</option>`).join("")}</select></div>
-      <div class="field"><label>Repeats</label><select name="cadence">${cads.map(([v, l]) => `<option value="${v}" ${(b ? b.cadence && b.keyed ? b.cadence : "" : "") === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-      <div class="field"><label>Next charge</label><input name="next_date" type="date" value="${b && b.next_date ? esc(b.next_date) : ""}"></div>
-      ${b ? `<div class="field"><label>Cancelled: runs until</label><input name="ends_on" type="date" value="${b.ends_on ? esc(b.ends_on) : ""}"></div>` : ""}
-      <div class="toggle"><label for="bill-sub">A subscription</label><input id="bill-sub" type="checkbox" name="sub" ${isSub ? "checked" : ""}></div>
-      <div class="toggle"><label for="bill-cancel">Cancel candidate</label><input id="bill-cancel" type="checkbox" name="cancel_intent" ${b?.cancel_intent ? "checked" : ""}></div>
-      <div class="toggle"><label for="bill-trial">A free trial</label><input id="bill-trial" type="checkbox" name="trial" ${b && b.trial_state ? "checked" : ""}></div>
-      <div class="field"><label>Free trial ends</label><input name="trial_ends_on" type="date" value="${b && b.trial_ends_on ? esc(b.trial_ends_on) : ""}"></div>
+    // Four fields up front; "" is "every month" (a plain monthly bill, or monthly from the next due date when one is set).
+    const cads = [["", "Every month"], ["weekly", "Every week"], ["biweekly", "Every 2 weeks"], ["quarterly", "Every 3 months"], ["yearly", "Every year"]];
+    const cadNow = b && b.keyed && b.cadence && b.cadence !== "monthly" ? b.cadence : "";
+    // A bill kept by its day of the month shows that day up front instead of a next due date.
+    const dayBill = !!(b && b.due_day && !b.next_date), derivedDay = b && b.next_date && +b.next_date.slice(8, 10) === b.due_day;
+    const dueField = `<div class="field"><label for="bill-due">Due day of month</label><input id="bill-due" name="due_day" type="number" inputmode="numeric" min="1" max="31" value="${b && b.due_day ? b.due_day : ""}"></div>`;
+    const nextField = `<div class="field"><label for="bill-next">Next due date</label><input id="bill-next" name="next_date" type="date" value="${b && b.next_date ? esc(b.next_date) : ""}"></div>`;
+    const extras = !!b && !!((b.due_day && !dayBill && !derivedDay) || b.paid_from || b.ends_on || b.cancel_intent || b.trial_state || b.trial_ends_on || b.note);
+    openSheet(`${head(b ? esc(b.label) : isSub ? "Add a subscription" : "Add a bill", b ? esc(b.basis) : "One the app hasn't found yet")}<form id="bill-form" autocomplete="off" novalidate>
+      ${field("label", "Name", b ? b.label : "", "required maxlength=60 autocomplete=off autocorrect=off")}
+      <div class="field"><label for="bill-amt">Amount</label><input id="bill-amt" name="amount" type="number" inputmode="decimal" step="0.01" min="0" value="${b && b.amount_cents != null ? (b.amount_cents / 100).toFixed(2) : ""}"></div>
+      <div class="field"><label for="bill-cad">How often</label><select id="bill-cad" name="cadence">${cads.map(([v, l]) => `<option value="${v}" ${cadNow === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+      ${dayBill ? dueField : nextField}
+      <button type="button" class="btn quiet bill-more-toggle" aria-controls="bill-more" aria-expanded="${extras}"><span>${extras ? "Fewer options" : "More options"}</span><span class="trial-chevron" aria-hidden="true">⌄</span></button>
+      <section id="bill-more" class="bill-more" aria-label="More options"${extras ? "" : " hidden"}>
+      ${dayBill ? nextField : dueField}
+      <div class="field"><label for="bill-paid">Paid from</label><select id="bill-paid" name="paid_from">${[["", "Not sure"], ["checking", "Checking"], ["card", "Card"], ["elsewhere", "Somewhere else"]].map(([v, l]) => `<option value="${v}" ${(b ? b.paid_from || "" : "") === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+      ${b ? `<div class="field"><label for="bill-ends">Ends on</label><input id="bill-ends" name="ends_on" type="date" value="${b.ends_on ? esc(b.ends_on) : ""}"></div>` : ""}
+      <div class="toggle"><label for="bill-sub">Subscription</label><input id="bill-sub" type="checkbox" name="sub" ${isSub ? "checked" : ""}></div>
+      <div class="toggle"><label for="bill-cancel">Plan to cancel</label><input id="bill-cancel" type="checkbox" name="cancel_intent" ${b?.cancel_intent ? "checked" : ""}></div>
+      <div class="toggle"><label for="bill-trial">Free trial</label><input id="bill-trial" type="checkbox" name="trial" ${b && b.trial_state ? "checked" : ""}></div>
+      <div class="field"><label for="bill-trial-ends">Free trial ends</label><input id="bill-trial-ends" name="trial_ends_on" type="date" value="${b && b.trial_ends_on ? esc(b.trial_ends_on) : ""}"></div>
       ${field("note", "Note", b ? b.note || "" : "")}
+      </section>
       ${formErrorField}<div class="btn-row"><button class="btn primary" type="submit">Save</button></div>${b ? `<button class="btn danger block" type="button" data-act="bill-del" data-id="${b.id}" style="margin-top:var(--sp-3)">Remove</button>` : ""}</form>`, (root) => {
       const form = $("#bill-form", root), trial = $("[name=trial]", form);
+      const moreBtn = $(".bill-more-toggle", form), moreBox = $("#bill-more", form);
+      const showMore = (open) => { moreBox.hidden = !open; moreBtn.setAttribute("aria-expanded", String(open)); moreBtn.firstElementChild.textContent = open ? "Fewer options" : "More options"; };
+      moreBtn.addEventListener("click", () => showMore(moreBox.hidden));
+      // The browser can't point at a bad value it can't show: open More options first.
+      $("[type=submit]", form).addEventListener("click", () => { if (moreBox.isConnected && moreBox.hidden && !form.noValidate && [...moreBox.querySelectorAll("input,select")].some((i) => !i.validity.valid)) showMore(true); });
       const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
       if (el.dataset.trial === "1") trial.checked = true;
       const trialMode = () => {
@@ -2634,6 +3206,7 @@ const sheets = {
         form.noValidate = trial.checked;
         if (trial.checked) {
           if (!$(".trial-fields", form)) {
+            if (moreBox.isConnected) { moreBox.replaceWith(...moreBox.children); moreBtn.remove(); }
             const nodes = [...form.children], fields = Object.fromEntries([...form.querySelectorAll("[name]")].map(input => [input.name, input.closest(".field,.toggle")]));
             const body = document.createElement("div"), footer = document.createElement("footer"), advanced = document.createElement("section"), hidden = document.createElement("div"), more = document.createElement("button");
             body.className = "trial-fields"; footer.className = "trial-footer"; advanced.className = "trial-advanced"; hidden.className = "trial-hidden";
@@ -2651,11 +3224,6 @@ const sheets = {
             more.innerHTML = '<span>More options</span><span class="trial-chevron" aria-hidden="true">⌄</span>';
             more.addEventListener("click", () => { advanced.hidden = !advanced.hidden; more.setAttribute("aria-expanded", String(!advanced.hidden)); more.firstElementChild.textContent = advanced.hidden ? "More options" : "Fewer options"; });
             body.append(more, advanced, hidden); form.replaceChildren(body, footer);
-            for (const option of $("[name=cadence]", form).options) {
-              if (!option.value) { option.hidden = true; option.disabled = true; }
-              else option.textContent = { weekly: "Every week", biweekly: "Every two weeks", monthly: "Every month", quarterly: "Every three months", yearly: "Every year" }[option.value];
-            }
-            if (!$("[name=cadence]", form).value) $("[name=cadence]", form).value = "monthly";
           }
           $(".sheet-head .title", root).textContent = b ? b.label : "Track a free trial";
           let sub = $(".sheet-head .sub", root);
@@ -2701,6 +3269,13 @@ const sheets = {
             formError(root, message); price.focus(); price.scrollIntoView({ block: "center" }); return;
           }
         }
+        if (!trial.checked) {
+          if (!fd.get("label").trim()) { formError(root, "Enter a name for this bill."); $("[name=label]", form).focus(); return; }
+          const rawDue = fd.get("due_day").trim();
+          if (rawDue && (!/^\d+$/.test(rawDue) || +rawDue < 1 || +rawDue > 31)) { formError(root, "Due day must be between 1 and 31."); showMore(true); $("[name=due_day]", form).focus(); $("[data-form-error]", root).scrollIntoView({ block: "center" }); return; }
+          const rawAmt = fd.get("amount").trim();
+          if (rawAmt && (Number.isNaN(+rawAmt) || +rawAmt < 0)) { formError(root, "Enter an amount of zero or more."); $("[name=amount]", form).focus(); $("[data-form-error]", root).scrollIntoView({ block: "center" }); return; }
+        }
         const body = { label: fd.get("label").trim(), due_day: fd.get("due_day") ? +fd.get("due_day") : null, amount_cents: trial.checked ? trialPriceCents : fd.get("amount") ? Math.round(+fd.get("amount") * 100) : null, paid_from: fd.get("paid_from") || null, note: fd.get("note").trim(), cancel_intent: !!fd.get("cancel_intent") };
         const keyed = fd.get("cadence") || fd.get("next_date") || fd.get("ends_on") || fd.get("sub") || fd.get("trial") || (b && b.keyed);
         if (keyed) Object.assign(body, { kind: fd.get("sub") ? "subscription" : "bill", cadence: fd.get("cadence") || "monthly", next_date: fd.get("next_date") || null,
@@ -2722,8 +3297,8 @@ const sheets = {
       <div class="kv" style="font-weight:600"><span>= Safe to spend until ${esc(fmt.date(s.until, { short: true }))}</span><span>${s.complete === false ? "Unavailable" : esc(fmt.money(s.safe_cents))}</span></div>
       ${d.tomorrow && d.tomorrow.bills.length ? `<h2 class="section">Tomorrow</h2>${d.tomorrow.bills.map((b) => `<div class="kv"><span>${esc(b.merchant)}${b.variable ? " " + tag("varies", "grey") : ""}${b.estimate ? " " + estimate(b.basis) : ""}${b.card ? " " + tag("on your card", "grey") : ""}</span><span>${esc(pricedAmount(b.amount_cents))}</span></div>`).join("")}
       <div class="kv" style="font-weight:600"><span>Cash after tomorrow's bills${d.tomorrow.estimate ? " " + estimate(d.tomorrow.basis) : ""}<br><span class="cap plain">${esc(d.tomorrow.basis)}</span></span><span>${d.tomorrow.complete === false ? "Unavailable" : esc(fmt.money(d.tomorrow.cash_after_cents))}</span></div>` : ""}
-      <p class="cap">${esc(s.basis)}. ${s.payday_known ? `Payday comes from ${esc(s.payday_source === "deposits" ? "your deposits" : "your calendar")}.` : "No regular paycheck found, so the window is 14 days."} Savings are not counted as money to spend; a bill paid from savings counts only the part savings cannot cover.</p>
-      <div class="btn-row"><a class="btn" href="#/recurring" data-act="close">Recurring</a></div>`);
+      <p class="cap">${esc(s.basis ? s.basis[0].toUpperCase() + s.basis.slice(1) : "")}. ${s.payday_known ? `Payday comes from ${esc(s.payday_source === "deposits" ? "your deposits" : "your calendar")}.` : "No regular paycheck found, so the window is 14 days."} Savings are not counted as money to spend; a bill paid from savings counts only the part savings cannot cover.</p>
+      <div class="btn-row"><a class="btn" href="#/recurring" data-act="close">Bills</a></div>`);
   },
   period() {
     const sort = getSort();
@@ -2865,7 +3440,7 @@ const sheets = {
     const d = await get("/api/taxonomy");
     const n = id ? d.nodes.find((x) => x.id === id) : null;
     const parents = d.nodes.filter((x) => !x.archived && x.depth <= 2 && (!n || (x.id !== n.id && !x.path.startsWith(n.path + " ›"))));
-    openSheet(`${head(n ? esc(n.label) : "Add a category", n ? `${n.txn_count} transactions · ${esc(n.path)}` : "")}<form id="node-form">
+    openSheet(`${head(n ? esc(n.label) : "Add a category", n ? `${nOf(n.txn_count, "transaction", "transactions")} · ${esc(n.path)}` : "")}<form id="node-form">
       ${field("label", "Name", n ? n.label : "", "required maxlength=40")}
       ${catField("parent_id", n ? n.parent_id || "" : "", "Under", "Top level (a bucket)")}
       <div class="field"><label>Role (buckets only)</label><select name="role"><option value="">inherit</option>${CATS.roles.map((r) => `<option value="${r.id}" ${n && n.own_role === r.id ? "selected" : ""}>${esc(r.label)}</option>`).join("")}</select></div>
@@ -2890,28 +3465,36 @@ const sheets = {
       });
     });
   },
-  async settings() {
+  async settings(t) {
     const m = await refreshMeta().then((x) => x || state.meta);
     const theme = store.get("mh-theme", "auto");
-    const sy = m.sync || {};
+    const sy = m.sync || {}, busy = sy.state === "syncing" || sy.state === "requested";
     const syncLine = sy.state === "syncing" ? "syncing now…" : sy.state === "requested" ? "requested, waiting for the sync job" : sy.state === "done" ? `done ${fmt.time(sy.finished_at)}${sy.added != null ? ` · +${sy.added} new` : ""}` : sy.state === "failed" ? `failed ${fmt.time(sy.finished_at)}${sy.error ? " · " + esc(sy.error) : ""}` : "none requested yet";
-    openSheet(`${head("Data and settings", "")}
-      <div class="list quiet-list"><button type="button" class="row more-row" style="width:100%;text-align:left" data-sheet="alerts">${tile('settings','var(--ink2)')}<div class="main"><div class="t">Notifications &amp; alerts</div><div class="s">Limits, delivery and privacy</div></div><span class="chev" aria-hidden="true">›</span></button></div>
-      <div class="kv"><span>Bank data as of</span><span>${esc(fmt.time(m.as_of))}</span></div>
-      <div class="kv"><span>Age</span><span class="${m.stale ? "warn" : ""}">${esc(fmt.age(m.age_hours))}${m.stale ? " · stale" : ""}</span></div>
-      <div class="kv"><span>Last bank sync</span><span class="${m.sync_ok === false ? "neg" : ""}">${m.sync_ok === false ? "failed" + (m.error ? " · " + esc(m.error) : "") : "ok"}</span></div>
-      <div class="kv"><span>Resync now</span><span class="${sy.state === "failed" ? "neg" : ""}">${syncLine}</span></div>
-      <div class="btn-row"><button class="btn primary" data-act="resync" ${sy.cooldown || sy.state === "syncing" || sy.state === "requested" ? "disabled" : ""}>↻ Resync now</button></div>
-      ${sy.cooldown ? `<p class="cap">Available again ${esc(fmt.time(sy.cooldown_until))} (10-minute cooldown).</p>` : ""}
-      <div class="kv"><span>Numbers check</span><span class="${m.checks_ok === false ? "neg" : ""}">${m.checks_ok == null ? "not run yet" : m.checks_ok ? "all pass" : "a check failed"}${m.checks_at ? " · " + esc(fmt.time(m.checks_at)) : ""}</span></div>
-      <div class="kv"><span>Institution</span><span>${esc(m.institution || "—")}</span></div>
-      <div class="kv"><span>Transactions</span><span>${m.transactions}</span></div>
-      <h2 class="section">App ${info("About the data", ["Syncs on a schedule, plus Resync now.", "Edits you make here live in the app's own database; the bank data is never written."], "About the data")}</h2>
-      <div class="field"><label>Appearance</label><select id="theme">${["auto", "light", "dark"].map((t) => `<option value="${t}" ${theme === t ? "selected" : ""}>${t[0].toUpperCase() + t.slice(1)}</option>`).join("")}</select></div>
-      <div class="list quiet-list">${moreRow("Accounts &amp; connections", "", 'data-href="#/connections" data-act="close"')}${moreRow("Views", "pages you and your agent saved", 'data-href="#/views/home" data-act="close"')}${moreRow("What you've taught it", "with undo", 'data-sheet="taught"')}${moreRow("Numbers check", m.checks_ok === false ? `<span class="neg">a check failed</span>` : "all pass", 'data-sheet="reconcile"')}</div>
-      <div class="btn-row"><a class="btn" href="/agents">Agent access</a></div>
-      ${formErrorField}<div class="btn-row"><a class="btn" href="#/categories" data-act="close">Categories</a><button class="btn" data-act="reload">Refresh</button><button class="btn danger" data-act="logout">Sign out</button></div><div class="btn-row"><button class="btn" data-act="logout-all">Sign out everywhere</button></div>`, (root) => {
+    const syncBad = m.sync_ok === false || sy.state === "failed", checkBad = m.checks_ok === false;
+    const health = [syncBad ? '<span class="neg">Sync problem</span>' : busy ? "Syncing now" : m.stale ? '<span class="warn">Not refreshed today</span>' : `Up to date · ${esc(asofShort(m.as_of))}`,
+      checkBad ? '<span class="neg">a check failed</span>' : ""].filter(Boolean).join(" · ");
+    // Things people change first; sync and diagnostics fold into one section, opened when something is wrong
+    // or when the "as of" pill asked for it.
+    const open = (t && t.dataset && t.dataset.focus === "sync") || syncBad || checkBad;
+    const go = (href, ic, title, sub) => spRow({ href, ic, t: title, s: sub, attrs: href.startsWith("#") ? 'data-act="close"' : "" });
+    const sheet = (name, ic, title, sub) => spRow({ btn: `data-sheet="${name}"`, ic, t: title, s: sub });
+    openSheet(`${head("Settings", "")}
+      <div class="field"><label for="theme">Appearance</label><select id="theme">${["auto", "light", "dark"].map((t) => `<option value="${t}" ${theme === t ? "selected" : ""}>${t[0].toUpperCase() + t.slice(1)}</option>`).join("")}</select></div>
+      <div class="list settings-list" data-k="settings-list">${go("#/connections", "link", "Accounts &amp; connections", "Banks, files and balances")}${go("/agents", "sparkle", "AI assistants", "Keys and what they can see")}${go("#/categories", "tag", "Categories", "Rename, group and merge")}${receiptsOn() ? go("#/receipts", "receipt", "Receipts", "Photos matched to purchases") : ""}${sheet("alerts", "bell", "Notifications &amp; alerts", "Limits, delivery and privacy")}${go("#/views/home", "chart", "Views", "Pages you and your assistant saved")}${sheet("taught", "bulb", "What you've taught it", "Your fixes, with undo")}</div>
+      <details class="disc sync-status" data-k="sync-status"${open ? " open" : ""}><summary class="row more-row">${tile("repeat")}<div class="main"><div class="t">Sync and checks</div><div class="s">${health}</div></div><span class="chev" aria-hidden="true">›</span></summary><div class="disc-body">
+        <div class="kv"><span>Bank data from</span><span class="${m.stale ? "warn" : ""}">${esc(fmt.time(m.as_of))} · ${esc(fmt.age(m.age_hours))}</span></div>
+        <div class="kv"><span>Last bank sync</span><span class="${m.sync_ok === false ? "neg" : ""}">${m.sync_ok === false ? "failed" + (m.error ? " · " + esc(m.error) : "") : "ok"}</span></div>
+        <div class="kv"><span>Resync</span><span class="${sy.state === "failed" ? "neg" : ""}">${syncLine}</span></div>
+        <div class="btn-row"><button class="btn block" data-act="resync" ${sy.cooldown || busy ? "disabled" : ""}>↻ Resync now</button></div>
+        ${sy.cooldown ? `<p class="cap">Available again ${esc(fmt.time(sy.cooldown_until))} (10-minute cooldown).</p>` : ""}
+        <div class="list">${sheet("reconcile", "check", "Numbers check", `${checkBad ? '<span class="neg">a check failed</span>' : m.checks_ok == null ? "not run yet" : "all pass"}${m.checks_at ? " · " + esc(fmt.time(m.checks_at)) : ""}`)}</div>
+        <div class="kv"><span>Institution</span><span>${esc(m.institution || "—")}</span></div>
+        <div class="kv"><span>Transactions</span><span>${num(m.transactions)}</span></div>
+        <p class="cap">Syncs on a schedule, plus Resync now. Your edits live in the app's own database; bank data is never written.</p>
+      </div></details>
+      ${formErrorField}<div class="btn-row"><button class="btn" data-act="reload">Refresh</button><button class="btn danger" data-act="logout">Sign out</button></div><div class="btn-row"><button class="btn" data-act="logout-all">Sign out everywhere</button></div>`, (root) => {
       $("#theme", root).addEventListener("change", (e) => { store.set("mh-theme", e.target.value); applyTheme(); });
+      if (t && t.dataset && t.dataset.focus === "sync") $("[data-k=sync-status]", root).scrollIntoView({ block: "nearest" });
     });
   },
   async alerts() {
@@ -2920,8 +3503,8 @@ const sheets = {
     clearTimeout(toastT); $("#toast").classList.remove("show");
     openSheet(`${head("Notifications &amp; alerts") }<section class="alert-delivery">${pushSection(push, local)}</section><section data-alert-source hidden></section>${alertSection(push, accounts)}<section class="alert-history"><h2 class="section">Delivered alerts</h2><div class="list">${(push?.delivered || []).map((item, i) => {
       const [description, url, action] = {
-        'Low balance':['A balance reached your low limit.','#/more','Review balances'],
-        'High credit balance':['A credit balance reached your limit.','#/more','Review balances'],
+        'Low balance':['A balance reached your low limit.','#/networth?at=accounts','Review balances'],
+        'High credit balance':['A credit balance reached your limit.','#/networth?at=accounts','Review balances'],
         'Large charge':['A posted charge reached your limit.','#/transactions','Review activity'],
         'Budget nearing its limit':['Spending approached a budget limit.','#/plan','Review budget'],
         'Budget limit reached':['Spending reached a budget limit.','#/plan','Review budget'],
@@ -3287,7 +3870,7 @@ async function teach(kind, id) {
       <div class="cat-line"><button type="button" class="chip" data-act="t-pick" data-id="${esc(t.id)}" data-cat="${esc(t.category)}" data-many="${many ? 1 : 0}" ${split ? "disabled" : ""}>${icon("tag")}<span>${esc(catName(t.category))}</span>${icon("chev-down")}</button>${split ? tag("split", "grey") : ""}</div>
       ${t.tags && t.tags.length ? `<div class="txn-tags" aria-label="Applied tags">${t.tags.slice(0, 2).map((name) => `<span class="txn-tag" title="${esc(name)}">${esc(name)}</span>`).join("")}${t.tags.length > 2 ? `<button type="button" class="txn-tag" data-act="t-tags" aria-label="View all ${t.tags.length} tags">+${t.tags.length - 2}</button>` : ""}</div>` : ""}
       </div>
-      ${mm && mm.what ? `<p class="cap basis">Most likely: ${esc(mm.what)}${mm.confidence != null ? ` · ${Math.round(mm.confidence * 100)}% sure` : ""}${mm.reason ? ` · ${esc(mm.reason)}` : ""}</p>` : ""}
+      ${mm && mm.what ? `<p class="cap basis">Most likely: ${esc(mm.what)}${mm.reason ? ` · ${esc(mm.reason)}` : ""}</p>` : ""}
       ${quick}
       <div class="list quiet-list">
         ${disc("More actions", "", `<div class="tgrid">${other}</div>`)}
@@ -3351,6 +3934,40 @@ async function teach(kind, id) {
       <div class="btn-row"><button type="button" class="btn" ${folderPick("category", d.node.id, d.node.label)}>Add to folder…</button></div>`);
   }
 }
+// One "Worth knowing" insight: its headline and, where it helps, a meter; its basis and evidence open under it.
+const INS_SEE = { cash: "See bills", pace: "See spending", load: "See spending", subs: "See subscriptions", new: "See its charges", changed: "See its charges", fees: "See fees" };
+function insRow(i) {
+  const f = i.figures || {}, m = (c) => `<b>${esc(money0(c))}</b>`, ends = (l, r) => `<div class="meter-ends"><span>${l}</span><span>${r}</span></div>`;
+  let ic = tile("bulb", "var(--c-utilities)"), vis = "", see = INS_SEE[i.kind] || "See more";
+  if (i.kind === "cash" && f.bills_cents != null) {
+    ic = tile("wallet");
+    vis = meter(f.bills_cents, f.bills_cents + Math.max(0, f.after_cents), { thin: true, cls: f.after_cents < 0 ? "over" : "", label: `${money0(f.bills_cents)} of bills before ${f.until}` })
+      + ends(`${f.count} ${f.count === 1 ? "bill" : "bills"} ${m(f.bills_cents)}`, f.until === "payday" ? "before payday" : `next ${esc(f.until)}`);
+  } else if (i.kind === "pace" && f.projection_cents != null) {
+    ic = tile("chart", "var(--c-utilities)");
+    const max = 1.08 * Math.max(f.projection_cents, f.typical_cents, f.so_far_cents);
+    vis = meter(f.so_far_cents, max, { thin: true, cls: f.projection_cents > f.typical_cents ? "warn" : "good", markV: f.projection_cents, ticks: [f.typical_cents], label: `${money0(f.so_far_cents)} so far, on pace for ${money0(f.projection_cents)}, typical ${money0(f.typical_cents)}` })
+      + ends(`so far ${m(f.so_far_cents)}`, `typical ${m(f.typical_cents)}`);
+  } else if (i.kind === "mover" && f.category) {
+    ic = catTile(f.category); see = `See ${CATS.label[f.category] || "the category"}`;
+    vis = meter(f.so_far_cents, 1.08 * Math.max(f.so_far_cents, f.usual_cents), { thin: true, color: catColor(f.category), ticks: [f.usual_cents], label: `${money0(f.so_far_cents)} so far, usual ${money0(f.usual_cents)} by now` })
+      + ends(`so far ${m(f.so_far_cents)}`, `usual by now ${m(f.usual_cents)}`);
+  } else if (i.kind === "load" && f.income_cents) {
+    ic = tile("receipt", "var(--c-rent)");
+    vis = meter(f.bills_cents, Math.max(f.bills_cents, f.income_cents), { thin: true, cls: f.bills_cents > f.income_cents ? "over" : "", color: "var(--c-rent)", label: `${money0(f.bills_cents)} of ${money0(f.income_cents)} a month` })
+      + ends(`bills ${m(f.bills_cents)}`, `income ${m(f.income_cents)}`);
+  } else if (i.kind === "subs") {
+    ic = catTile("subscriptions"); vis = `<div class="s">${f.count} ${f.count === 1 ? "subscription" : "subscriptions"} · ${esc(money0(f.yearly_cents))} a year</div>`;
+  } else if (i.kind === "new") {
+    ic = tile("repeat", "var(--c-subscriptions)"); vis = `<div class="s">${esc(fmt.money(f.amount_cents))} ${esc(f.cadence || "")} · since ${esc(fmt.date(f.first_seen, { short: true }))}</div>`;
+  } else if (i.kind === "changed") {
+    ic = tile("trend", "var(--c-subscriptions)"); vis = `<div class="s">${esc(fmt.money(f.from_cents))} → ${esc(fmt.money(f.to_cents))}</div>`;
+  } else if (i.kind === "fees") {
+    ic = catTile("fees"); vis = `<div class="s">${f.count} ${f.count === 1 ? "charge" : "charges"} · last ${f.days} days</div>`;
+  }
+  return `<details class="disc ins" data-kind="${esc(i.kind)}"><summary class="row more-row ins-row">${ic}<div class="main"><div class="t">${i.estimate ? estMark(i.basis) : ""}${esc(i.title || i.text)}</div>${vis}</div><span class="chev" aria-hidden="true">›</span></summary>
+    <div class="disc-body ins-body"><p class="cap basis">${esc(i.basis || "")}</p><div class="btn-row"><a class="btn small" href="${esc(i.link)}" data-act="close">${esc(see)}</a></div></div></details>`;
+}
 Object.assign(sheets, {
   async txn(el) { const day = $("#sheet-root [data-calendar-day]") ? $("#sheet-root .sheet").dataset.calendarDate : null; await teach("txn", el.dataset.id); if (day) $("#sheet-root .sheet").dataset.returnDay = day; },
   async item(el) { return teachItem(el.dataset.id); },
@@ -3365,8 +3982,7 @@ Object.assign(sheets, {
   },
   async insights() {
     const d = state.lastHome || await get("/api/home");
-    openSheet(`${head("Worth knowing", "computed from your data; each with its basis")}
-      <div class="list">${d.insights.map((i) => `<div class="row ins-row" data-href="${esc(i.link)}"><div class="main"><div class="t" style="white-space:normal">${esc(i.text)}${i.estimate ? " " + estimate(i.basis) : ""}</div><div class="cap basis">${esc(i.basis || "")}</div></div><span class="chev" aria-hidden="true">›</span></div>`).join("")}</div>`);
+    openSheet(`${head("Worth knowing", "Tap one for how it's figured")}<div class="list ins-list">${d.insights.map(insRow).join("")}</div>`);
   },
   async paydays() {
     const d = await get("/api/recurring");
@@ -3380,24 +3996,18 @@ Object.assign(sheets, {
     openSheet(`${head("What you've taught it", "newest first")}
       <div class="list">${list.length ? list.map((f) => `<div class="row"><div class="main"><div class="t">${esc(f.label || f.target_id)}</div><div class="s" style="white-space:normal">${esc(f.summary || f.action)} · ${esc(fmt.time(f.created_at))}</div></div>${f.undone_at ? tag("undone", "grey") : `<button class="btn small" data-act="undo" data-id="${esc(f.id)}">Undo</button>`}</div>`).join("") : `<div class="sub">Nothing yet. Long-press any charge, bill or category to teach it.</div>`}</div>`);
   },
+  "upload-file"() { F.preset = null; fileSheet(); },
+  "bank-key"() { bankKeySheet(); },
+  simplefin(el) {
+    if (el.getAttribute("aria-disabled") === "true") return toast(helperToast());
+    keysSheet("simplefin");
+  },
   async "add-bank"(el) {
-    const conn = state.conn || {}, cur = (conn.cost && conn.cost.add_bank) || {};
-    if (el.getAttribute("aria-disabled") === "true") return toast(conn.helper && conn.helper.installed === false ? "Connections are not set up on the server yet" : LINK_ACTIVE.includes((conn.link || {}).state) ? "A connection is already in progress" : cur.label || "Cost not confirmed yet");
-    const d = await get("/api/connections");
-    const c = (d.cost && d.cost.add_bank) || {};
-    if (!c.confirmed || !c.available || !c.text) { toast(c.label || "Cost not confirmed yet"); return route(); }
-    const text = c.text;
-    openSheet(`${head("Add a bank", "a new connection through Plaid")}
-      <div class="cost">${c.monthly_cents ? `<div class="big">${esc(money0(c.monthly_cents))}<span class="unit"> a month</span></div>` : ""}<p class="sub" style="white-space:normal">${esc(text)}</p>
-      ${(d.cost && d.cost.sources || []).map((s) => `<a class="srclink cap" href="${esc(s.url)}" target="_blank" rel="noopener">source ↗</a><span class="cap"> · fetched ${esc(fmt.time(s.fetched_at))}</span>`).join(" ")}</div>
-      <p class="cap">Adding accounts at a bank you already connected is free: use Add accounts on that bank instead.</p>
-      <div class="toggle"><label for="cost-ok">I understand the cost and want to add a bank</label><input id="cost-ok" type="checkbox"></div>
-      <div class="btn-row"><button class="btn primary" id="add-bank-go" disabled>Continue to Plaid</button></div>`, (root) => {
-      $("#cost-ok", root).addEventListener("change", (e) => { $("#add-bank-go", root).disabled = !e.target.checked; });
-      $("#add-bank-go", root).addEventListener("click", async () => {
-        try { if (await startLink("add_bank", null, { confirm_cost: true, cost_text: text }) === false) { closeSheet(); route(); } } catch (err) { if (err.message !== "unauthorized") toast(err.message); }
-      });
-    });
+    const conn = state.conn || {}, h = conn.helper || {};
+    if (el.getAttribute("aria-disabled") === "true") return toast(h.installed === false || h.running === false ? helperToast() : "A connection is already in progress");
+    if (h.running === true && !(h.sources || {}).plaid) return keysSheet("plaid");
+    const cost = (await get("/api/connections")).cost || {};
+    addBankSheet(cost, !(cost.add_bank && cost.add_bank.plan));
   },
 });
 
@@ -3478,6 +4088,7 @@ document.addEventListener("click", async (e) => {
       }
     }
     else if (act === "resync") { closeSheet(); await resync(); }
+    else if (act === "page-more") showMorePaged(t.dataset.key);
     else if (act === "more") {
       t.disabled = true; const p = new URLSearchParams(ACT.params); p.set("offset", ACT.next);
       const d = await get("/api/transactions?" + p);
@@ -3493,7 +4104,6 @@ document.addEventListener("click", async (e) => {
       if (new URLSearchParams(q).toString() !== new URLSearchParams(state.route.q).toString()) nav("spending", q); else await route();
     }
     else if (act === "sp-week") { store.set("mh-week-sort", t.dataset.sort); await route(); }
-    else if (act === "sp-tab") { store.set("mh-sp-tab", t.dataset.tab); await route(); }
     else if (act === "sp-bills") { store.set("mh-bills", !!t.checked); await route(); }
     else if (act === "sp-open") { const open = t.getAttribute("aria-expanded") !== "true"; t.setAttribute("aria-expanded", String(open)); $("#sp-split").hidden = !open; $(".chev", t).textContent = open ? "⌃" : "⌄"; }
     else if (act === "subs-all") { document.querySelectorAll("[data-csub]").forEach((r) => { if (!r.dataset.ok) { r.dataset.ok = "1"; r.querySelector('[data-yn="1"]').setAttribute("aria-pressed", "true"); } }); }
@@ -3576,6 +4186,11 @@ document.addEventListener("click", async (e) => {
       const s = $("[data-edit-form]", t.closest(".sheet")), src = state.editFrom || {};
       const v = act === "e-paid" ? "paid" : t.dataset.v;
       await movePaycheck(src.key, src.orig, v, act === "e-paid" ? `${src.label}: paid early` : `${src.label} moved to ${fmt.date(v, { short: true })}`);
+    }
+    else if (act === "pay-yes" || act === "pay-no") {
+      const yes = act === "pay-yes"; t.disabled = true;
+      await api("POST", "/api/pay-series", yes ? { match_key: t.dataset.key } : { match_key: t.dataset.key, active: false });
+      toast(yes ? "Paycheck added" : "Not counted as pay"); await rerender();
     }
     else if (act === "carry") { await api("POST", "/api/planner/carry", { on: t.checked }); await rerender(); }
     else if (act === "pay-on") {
@@ -3679,7 +4294,7 @@ $("#view").addEventListener("rendered", () => {
 window.addEventListener("resize", () => fitSummary());
 document.fonts.ready.then(() => fitSummary());
 $("#view").addEventListener("rendered", () => { const q = $("#q"); if (q && state.route.q.q && document.activeElement !== q) { q.focus({ preventScroll: true }); q.setSelectionRange(q.value.length, q.value.length); } });
-$("#asof").addEventListener("click", () => sheets.settings().catch((err) => { if (err.message !== "unauthorized") toast(err.message); }));
+$("#asof").addEventListener("click", () => sheets.settings({ dataset: { focus: "sync" } }).catch((err) => { if (err.message !== "unauthorized") toast(err.message); }));
 window.addEventListener("hashchange", route);
 window.addEventListener("online", () => { state.offline = false; route(); });
 window.addEventListener("offline", () => { state.offline = true; renderAsOf(); });
@@ -3694,6 +4309,8 @@ function applyTheme() {
 }
 async function boot() {
   applyTheme();
+  // Signed out: go straight to the sign-in form instead of asking for data the server would refuse.
+  if ((await loadAuth()).signed_in === false && AUTH.auth !== "off") { purgeLocal(); showLogin(); return; }
   try {
     const [m] = await Promise.all([get("/api/meta"), loadLogos()]);
     store.set("mh-signed-in", true);

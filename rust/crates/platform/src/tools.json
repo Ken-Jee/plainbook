@@ -80,7 +80,7 @@
       "required": [],
       "additionalProperties": false
     },
-    "output": "Active bills with amounts, cadence and due dates.",
+    "output": "The bills the app counts: seen in the bank plus your list, with amounts, cadence, next dates and a monthly total.",
     "stub": false
   },
   {
@@ -114,6 +114,38 @@
     },
     "output": "Spend and income totals by top-level category for a period.",
     "stub": false
+  },
+  {
+    "name": "safe_to_spend",
+    "data_type": "bills",
+    "mode": "read",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "output": "What is safe to spend until the next payday: available on checking minus the bills due before it, the same figure as the app's This paycheck card. Needs balances and bills read on every account.",
+    "stub": false,
+    "also": [
+      "balances"
+    ]
+  },
+  {
+    "name": "paycheck_plan",
+    "data_type": "bills",
+    "mode": "read",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "output": "This paycheck and the coming paydays: pay, the bills each one covers and what is left, as on the app's Paychecks tab. Needs balances and bills read on every account.",
+    "stub": false,
+    "also": [
+      "balances"
+    ]
   },
   {
     "name": "categorize_transaction",

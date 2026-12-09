@@ -69,17 +69,27 @@ def _link_cmd(cfg, a) -> int:
 
 
 def _bank_key_cmd(a) -> int:
-    import os
     from .sources import crypto
+    if a.show:
+        try:
+            key = crypto.load_key()
+        except crypto.TokenError as e:
+            print(f"STOP: {e}")
+            return 1
+        if not key:
+            print("STOP: no bank key yet; start `moneyhub sync --watch` once to make one")
+            return 1
+        print(f"{key}\nfingerprint {crypto.TokenCipher.fingerprint(key)}; keep this copy somewhere safe, away from your backups")
+        return 0
+    if not a.out:
+        print("STOP: --out or --show is required")
+        return 2
     path = Path(a.out)
-    key = crypto.TokenCipher.generate_key()
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        key = crypto.write_new(path)
     except FileExistsError:
         print(f"STOP: {path} exists already (refusing to replace a bank key)")
         return 1
-    with os.fdopen(fd, "w") as fh:
-        fh.write(key + "\n")
     print(f"bank key written to {path} (fingerprint {crypto.TokenCipher.fingerprint(key)}); mount it as a secret into the sync "
           "process only, as MONEYHUB_BANK_KEY_FILE")
     return 0
@@ -296,16 +306,15 @@ def _intake_cmd(cfg, a) -> int:
     return 1 if refused or counts["failed"] else 0
 
 
-def _sync_run(cfg) -> tuple[dict, bool]:
+def _sync_run(cfg, only: str | None = None) -> tuple[dict, bool]:
     from . import heavylock, hubdb, sources, statements, syncer
     from .receipts import match
     conn = hubdb.open_hub(cfg.hub_db)
     try:
-        try:
-            source = sources.get(cfg.bank_source)
-        except sources.SourceNotConfigured:
-            source = None
-        syncer.publish_source(conn, source.name if source else None)
+        everything = sources.active(cfg)
+        names = [only] if only else everything
+        source = None if not names else sources.get(names[0]) if len(names) == 1 else sources.Several(names)
+        syncer.publish_source(conn, "+".join(everything) or None)
 
         def match_receipts() -> dict:
             return match.run_job(conn, cfg.bank_db)
@@ -313,23 +322,24 @@ def _sync_run(cfg) -> tuple[dict, bool]:
         def import_statements() -> dict:
             return statements.import_file(conn, cfg.statements)
         with heavylock.hold(cfg.data_dir):
-            res = syncer.run(conn, cfg.data_dir, source, cfg, receipts=match_receipts, statements=import_statements)
+            res = syncer.run(conn, cfg.data_dir, source, cfg, receipts=match_receipts, statements=import_statements,
+                             forced=bool(only))
     finally:
         conn.close()
     return res, source is not None
 
 
-def _sync_once(cfg) -> int:
+def _sync_once(cfg, only: str | None = None) -> int:
     from . import syncer
-    res, have_source = _sync_run(cfg)
+    res, have_source = _sync_run(cfg, only)
     if not have_source:
         print(f"sync: {syncer.NO_SOURCE}")
     print("sync " + json.dumps({k: v for k, v in res.items() if k != "error"} | {"error": bool(res.get("error"))}))
     return 0 if res["state"] in ("done", "skipped") and have_source else 1
 
 
-def _sync_job(cfg) -> dict:
-    res, have_source = _sync_run(cfg)
+def _sync_job(cfg, only: str | None = None) -> dict:
+    res, have_source = _sync_run(cfg, only)
     if not have_source:
         return {"state": "skipped"}
     return {"state": "ok" if res["state"] in ("done", "skipped") else "failed", "error": res.get("error"),
@@ -381,15 +391,20 @@ def _audit_job(cfg) -> dict:
         hub.close()
 
 
+def _uploads_job(cfg) -> dict:
+    from .intake import uploads
+    return uploads.run(cfg)
+
+
 def _sched_jobs(cfg, names: list[str], every: int | None = None) -> list:
     from . import scheduler
     known = {"sync": (14400 if cfg.bank_source == "simplefin" else 1800, lambda: _sync_job(cfg)), "push": (300, lambda: _push_job(cfg)),
              "receipts": (1800, lambda: _receipts_job(cfg)), "backup": (86400, lambda: _backup_job(cfg)),
-             "audit": (86400, lambda: _audit_job(cfg))}
+             "audit": (86400, lambda: _audit_job(cfg)), "uploads": (5, lambda: _uploads_job(cfg))}
     jobs = []
     for name in names:
         if name not in known:
-            raise ValueError(f"unknown job {name!r}: use sync, push, receipts, backup or audit")
+            raise ValueError(f"unknown job {name!r}: use sync, push, receipts, backup, audit or uploads")
         interval, run = known[name]
         if name == "sync" and not cfg.bank_source:
             continue
@@ -410,14 +425,14 @@ def _schedule_cmd(cfg, a) -> int:
         return 1
     if a.once or a.dry_run:
         if not jobs:
-            print("nothing to schedule: set MONEYHUB_BANK_SOURCE or MONEYHUB_RECEIPTS")
+            print("nothing to schedule: set MONEYHUB_BANK_SOURCE or MONEYHUB_RECEIPTS=1")
             return 0
         res = scheduler.run_due(jobs, cfg.data_dir, dry_run=a.dry_run)
         for name, row in res.items():
             print(f"{name}: {json.dumps(row)}")
         return 0 if all(row["state"] != "failed" for row in res.values()) else 1
     if not jobs:
-        print("scheduler: nothing to schedule yet (set MONEYHUB_BANK_SOURCE or MONEYHUB_RECEIPTS); idling")
+        print("scheduler: nothing to schedule yet (set MONEYHUB_BANK_SOURCE or MONEYHUB_RECEIPTS=1); idling")
     scheduler.loop(jobs, cfg.data_dir)
     return 0
 
@@ -480,6 +495,26 @@ def _passwd_cmd() -> int:
     return 0
 
 
+def _setup_code_cmd(cfg) -> int:
+    from . import auth, hubdb
+    from .config import check_private_dir
+    check_private_dir(cfg.data_dir)
+    if auth.configured(cfg):
+        print("STOP: sign-in is set in the server's settings (MONEYHUB_PASSWORD, _HASH or _PIN); no setup code is needed")
+        return 1
+    from .api import Hub
+    hub = Hub(cfg)
+    try:
+        made = hubdb.get_setting(hub.hub, auth.APP_PASSWORD_SETTING)
+    finally:
+        hub.close()
+    if made:
+        print("STOP: a password was created in the app already; sign in with it")
+        return 1
+    print(f"setup code {auth.make_setup_code(cfg.data_dir)} (works once; it replaces any earlier code)")
+    return 0
+
+
 def _sync_cmd(cfg, a) -> int:
     import signal
     import threading
@@ -493,12 +528,28 @@ def _sync_cmd(cfg, a) -> int:
     signal.signal(signal.SIGTERM, on_term)
     if not a.watch:
         return _sync_once(cfg)
-    jobs = _sched_jobs(cfg, ["sync"])
+    from .sources import setup, active
+    try:
+        helper = setup.Helper(cfg)
+    except Exception as e:
+        print(f"setup: the app can't hand this helper bank keys ({e})", flush=True)
+        helper = None
     worker = linkjob.LinkWorker(cfg)
     busy = threading.Event()
     while True:
+        try:
+            set_up = helper.tick() if helper else []
+        except Exception as e:  # a bad file in link/ must not end the sync loop
+            print(f"setup: {e}", flush=True)
+            set_up = []
+        for source in set_up:
+            print(f"setup: {source} saved", flush=True)
+            _sync_once(cfg, source)
         if (cfg.data_dir / syncer.MARKER).exists():
             _sync_once(cfg)
+        jobs = [scheduler.Job("sync" if name == cfg.bank_source else f"sync-{name}", 14400 if name == "simplefin" else 1800,
+                              lambda name=name: _sync_job(cfg, None if name == cfg.bank_source else name))
+                for name in active(cfg)]
         for name, res in scheduler.run_due(jobs, cfg.data_dir, state_file=SYNC_STATE).items():
             if res["state"] != "wait":
                 print(f"scheduler: {name} {res['state']}" + (f" ({res['error']})" if res.get("error") else ""), flush=True)
@@ -540,6 +591,14 @@ def _demo_cmd(cfg, a) -> int:
     return 0
 
 
+def _demo_hint(data_dir) -> str:
+    """`moneyhub demo` keeps its store under DATA_DIR/demo, so a key made there is unknown to DATA_DIR itself."""
+    demo = data_dir / "demo"
+    if (demo / "hub.sqlite").is_file():
+        return f" (the demo keeps its data in {demo}: set MONEYHUB_DATA_DIR to that folder)"
+    return ""
+
+
 def _mcp_cmd(cfg) -> int:
     from .agents import mcp, tokens
     from .api import Hub
@@ -548,7 +607,7 @@ def _mcp_cmd(cfg) -> int:
     try:
         grant = tokens.verify(hub.hub, raw)
         if grant is None:
-            sys.stderr.write("moneyhub: that agent token is unknown, expired or revoked\n")
+            sys.stderr.write("moneyhub: that agent token is unknown, expired or revoked" + _demo_hint(cfg.data_dir) + "\n")
             return 2
         return mcp.serve_stdio(hub, grant, current=lambda: tokens.verify(hub.hub, raw))
     finally:
@@ -576,7 +635,11 @@ def main(argv: list[str] | None = None) -> int:
     lk.add_argument("--bind", help="the private address to serve the link page on (with --page)")
     lk.add_argument("--port", type=int, help="the port to serve the link page on (with --page)")
     bk = sub.add_parser("bank-key", help="write a new bank-credential key for the sync process's secret")
-    bk.add_argument("--out", required=True, help="the file to write (the Docker secret)")
+    bko = bk.add_mutually_exclusive_group(required=True)
+    bko.add_argument("--out", help="the file to write (the Docker secret)")
+    bko.add_argument("--show", action="store_true", help="print the bank key the sync helper uses, to save a copy")
+    bs = sub.add_parser("bank-settings", help="remove bank keys saved in the app (when the current ones are lost)")
+    bs.add_argument("--forget", required=True, choices=("simplefin", "plaid"))
     bt = sub.add_parser("bank-token", help="encrypt a bank token from stdin into the bank store (never echoed)")
     bt.add_argument("--item", required=True, help="the item the token belongs to")
     bt.add_argument("--env", required=True, choices=("sandbox", "production"))
@@ -615,10 +678,10 @@ def main(argv: list[str] | None = None) -> int:
     pd.add_argument("anchor")
     pc = sub.add_parser("plaid-cost")
     pcg = pc.add_mutually_exclusive_group(required=True)
-    pcg.add_argument("--plan", choices=["trial", "paid"])
+    pcg.add_argument("--plan", choices=["trial", "pay-as-you-go", "growth", "custom", "unknown", "paid"])
     pcg.add_argument("--show", action="store_true")
     pcg.add_argument("--clear", action="store_true")
-    pc.add_argument("--items-used", type=int, help="lifetime Production Items (Items ever created), from the Plaid dashboard")
+    pc.add_argument("--items-used", type=int, help="lifetime Production Items (Items ever created), from the Plaid dashboard; needed with --plan trial")
     sub.add_parser("reconcile")
     ex = sub.add_parser("export-staged")
     ex.add_argument("dir")
@@ -674,16 +737,18 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("file")
     rs.add_argument("--force", action="store_true", help="replace the current files; they move to pre-restore-<time>/, never deleted")
     rs.add_argument("--dry-run", action="store_true", help="check the archive and print counts; write nothing")
-    sc = sub.add_parser("schedule", help="run the periodic jobs (sync, push, receipts, backup, audit) on a timer")
+    sc = sub.add_parser("schedule", help="run the periodic jobs (sync, push, receipts, backup, audit, uploads) on a timer")
     sc.add_argument("--once", action="store_true", help="run what is due, then exit")
     sc.add_argument("--dry-run", action="store_true", help="list what is due; nothing is run")
-    sc.add_argument("--jobs", default="sync,push,receipts,backup,audit", help="comma list of sync, push, receipts, backup, audit")
+    sc.add_argument("--jobs", default="sync,push,receipts,backup,audit,uploads",
+                    help="comma list of sync, push, receipts, backup, audit, uploads")
     sc.add_argument("--interval", type=int, help="override every job's interval, in seconds")
     sh = sub.add_parser("short", help="run a shorthand command: bal, spent, due, subs, txn, cats, trial")
     sh.add_argument("name")
     sh.add_argument("args", nargs=argparse.REMAINDER)
     sub.add_parser("aliases", help="print shell alias lines for the shorthand commands")
     sub.add_parser("passwd-hash", help="read a password from stdin and print the MONEYHUB_PASSWORD_HASH value")
+    sub.add_parser("setup-code", help="print a new one-time code for creating the password in the app (first run only)")
     mc = sub.add_parser("mcp", help="serve the agent tool table over MCP on stdin/stdout")
     mc.add_argument("--stdio", action="store_true", required=True, help="the stdio transport")
     from . import plugins as pluginmod
@@ -786,6 +851,8 @@ def main(argv: list[str] | None = None) -> int:
         return _schedule_cmd(cfg, a)
     if a.cmd == "passwd-hash":
         return _passwd_cmd()
+    if a.cmd == "setup-code":
+        return _setup_code_cmd(cfg)
     if a.cmd == "push-key":
         import os
         from . import notify, webpush
@@ -836,6 +903,12 @@ def main(argv: list[str] | None = None) -> int:
         return _link_cmd(cfg, a)
     if a.cmd == "bank-key":
         return _bank_key_cmd(a)
+    if a.cmd == "bank-settings":
+        from .sources import setup
+        gone = setup.forget(cfg.bank_db, a.forget)
+        print(f"{a.forget}: the keys saved in the app are gone; set them up again in the app" if gone
+              else f"{a.forget}: no keys were saved in the app")
+        return 0
     if a.cmd == "bank-token":
         return _bank_token_cmd(cfg, a)
     if a.cmd == "import-file":
@@ -964,15 +1037,15 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "plaid-cost":
             from . import connections, hubdb
             if a.plan:
-                if a.items_used is None or not 0 <= a.items_used <= 1000:
+                used = 0 if a.items_used is None and a.plan != "trial" else a.items_used
+                if used is None or not 0 <= used <= 1000:
                     print("STOP: --items-used N is required: the lifetime Production Items your Plaid dashboard shows")
                     return 1
-                hubdb.set_setting(hub.hub, connections.COST_SETTING, json.dumps(
-                    {"plaid_plan": a.plan, "production_items_used": a.items_used, "recorded_at": connections._now().isoformat()}))
+                hubdb.set_setting(hub.hub, connections.COST_SETTING, json.dumps(connections.plan_record(a.plan, used)))
             elif a.clear:
                 hub.hub.execute("DELETE FROM settings WHERE key=?", (connections.COST_SETTING,))
-            served = connections.current_cost(hub.hub, hub.money.items())["add_bank"]
-            print(f"plaid cost: {'recorded ' + json.dumps(connections.recorded_plan(hub.hub)) if served['confirmed'] else 'not confirmed'}; "
+            served, rec = connections.current_cost(hub.hub, hub.money.items())["add_bank"], connections.recorded_plan(hub.hub)
+            print(f"plaid cost: {'recorded ' + json.dumps(rec) if rec else 'no plan recorded'}; "
                   f"Add a bank {'on' if served['available'] else 'off'}: {served['text']}")
             return 0
         if a.cmd == "export-staged":
@@ -1031,7 +1104,7 @@ def main(argv: list[str] | None = None) -> int:
             if payload.get("paydays") and not hubdb.get_setting(hub.hub, "paydays"):
                 hubdb.set_setting(hub.hub, "paydays", payload["paydays"])
             for k, v in (payload.get("settings") or {}).items():
-                if k == "plaid.cost":
+                if k == "plaid.cost" or k.startswith("auth."):
                     continue
                 if not hubdb.get_setting(hub.hub, k):
                     hubdb.set_setting(hub.hub, k, v)

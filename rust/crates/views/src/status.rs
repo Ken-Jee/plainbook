@@ -132,8 +132,27 @@ pub fn logo_name(f: &str) -> bool {
 }
 
 const TRIAL_ITEMS: i64 = 10;
-const NOT_CONFIRMED: &str = "Cost not confirmed yet: your Plaid plan and how many bank connections it has used are not recorded, so Add a \
-bank stays off. Adding accounts at a bank you already connected is free.";
+const NOT_CONFIRMED: &str = "Your Plaid plan is not recorded yet, so the cost of another bank is not known. Add a bank asks for \
+your plan first. Adding accounts at a bank you already connected is free.";
+const UNKNOWN_PLAN: &str = "We can't estimate what Plaid will charge for another bank because your plan isn't known. Check your \
+Plaid dashboard for the price.";
+/// The plans Add a bank offers, in screen order.
+pub const PLANS: [&str; 5] = ["trial", "pay-as-you-go", "growth", "custom", "unknown"];
+
+/// How a plan bills: Pay as you go, Growth and Custom all bill each bank monthly, like the CLI's older `paid`.
+pub fn plan_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "trial" => Some("trial"),
+        "paid" | "pay-as-you-go" | "growth" | "custom" => Some("paid"),
+        "unknown" => Some("unknown"),
+        _ => None,
+    }
+}
+
+/// The `plaid.cost` setting for a plan choice.
+pub fn plan_record(name: &str, used: i64, at: &str) -> Option<Value> {
+    Some(json!({"plaid_plan": plan_kind(name)?, "plan_name": name, "production_items_used": used, "recorded_at": at}))
+}
 
 pub fn opaque(prefix: &str, raw: &str) -> String {
     let h = Sha256::digest(format!("mh:{raw}").as_bytes());
@@ -204,9 +223,9 @@ fn institutions(items: &[Row], accounts: &[Row], syncing: bool, now: &Dt) -> Res
     Ok(out)
 }
 
-fn recorded_plan(ctx: &Ctx) -> Result<Option<Value>, Fail> {
+pub fn recorded_plan(ctx: &Ctx) -> Result<Option<Value>, Fail> {
     let Some(rec) = setting_json(ctx, "plaid.cost")? else { return Ok(None) };
-    let plan_ok = matches!(rec.at("plaid_plan").as_str(), Some("trial") | Some("paid"));
+    let plan_ok = matches!(rec.at("plaid_plan").as_str(), Some("trial" | "paid" | "unknown"));
     if !rec.is_object() || !plan_ok || !rec.at("recorded_at").is_string() {
         return Ok(None);
     }
@@ -232,9 +251,18 @@ pub fn current_cost(ctx: &Ctx, items: &[Row]) -> Res {
         None => 0,
     };
     let add_accounts = json!({"monthly_cents": 0, "available": true, "text": "Free: adds accounts to the bank you already connected (no new connection)."});
-    let mut add_bank = match rec.as_ref().map(|r| r.s("plaid_plan")) {
+    Ok(json!({"add_accounts": add_accounts, "add_bank": add_bank_cost(rec.as_ref(), used), "sources": [
+        {"url": "https://plaid.com/docs/account/billing/", "fetched_at": "2026-10-11T04:20:55Z"},
+        {"url": "https://plaid.com/docs/link/update-mode/", "fetched_at": "2026-10-11T04:20:55Z"},
+        {"url": "https://plaid.com/pricing/", "fetched_at": "2026-10-11T04:20:56Z"}]}))
+}
+
+/// What one more bank costs under the recorded plan (None: no plan yet), with `used` connections counted so far.
+pub fn add_bank_cost(rec: Option<&Value>, used: i64) -> Value {
+    let kind = rec.map(|r| r.s("plaid_plan"));
+    let mut add_bank = match kind {
         None => json!({"confirmed": false, "available": false, "monthly_cents": null, "plan": null, "items_used": null,
-                       "items_limit": TRIAL_ITEMS, "label": "Cost not confirmed yet", "text": NOT_CONFIRMED}),
+                       "items_limit": TRIAL_ITEMS, "label": "Choose your Plaid plan", "text": NOT_CONFIRMED}),
         Some("trial") if used < TRIAL_ITEMS => json!({"confirmed": true, "available": true, "monthly_cents": 0, "plan": "trial",
             "items_used": used, "items_limit": TRIAL_ITEMS, "label": format!("free on the Trial plan · {used} of {TRIAL_ITEMS} used"),
             "text": format!("Free on your Plaid Trial plan; uses 1 of {TRIAL_ITEMS} bank connections ({used} used; lifetime, removing one \
@@ -243,17 +271,18 @@ does not free a slot). After that, Plaid's paid plan bills each bank monthly at 
             "items_limit": TRIAL_ITEMS, "label": format!("all {TRIAL_ITEMS} Trial connections used"),
             "text": format!("All {TRIAL_ITEMS} Trial connections are used: a new bank needs Plaid's paid plan, billed monthly per bank \
 at a price shown only in the Plaid dashboard. That is your decision, outside this app.")}),
+        Some("unknown") => json!({"confirmed": false, "available": true, "monthly_cents": null, "plan": "unknown", "items_used": used,
+            "items_limit": null, "label": "plan not known · cost can't be estimated", "text": UNKNOWN_PLAN}),
         Some(_) => json!({"confirmed": true, "available": true, "monthly_cents": null, "plan": "paid", "items_used": used, "items_limit": null,
             "label": "billed monthly by Plaid",
             "text": "Plaid bills each bank connection monthly on your paid plan, at the price shown in your Plaid dashboard. This adds one more."}),
     };
+    let name = rec.and_then(|r| r.at("plan_name").as_str()).filter(|n| plan_kind(n) == kind).or(kind);
     let o = add_bank.as_object_mut().unwrap();
+    o.insert("plan_name".into(), name.map_or(Value::Null, Value::from));
     o.insert("after_trial_monthly_cents".into(), Value::Null);
-    o.insert("recorded_at".into(), rec.as_ref().map_or(Value::Null, |r| r.at("recorded_at").clone()));
-    Ok(json!({"add_accounts": add_accounts, "add_bank": add_bank, "sources": [
-        {"url": "https://plaid.com/docs/account/billing/", "fetched_at": "2026-10-11T04:20:55Z"},
-        {"url": "https://plaid.com/docs/link/update-mode/", "fetched_at": "2026-10-11T04:20:55Z"},
-        {"url": "https://plaid.com/pricing/", "fetched_at": "2026-10-11T04:20:56Z"}]}))
+    o.insert("recorded_at".into(), rec.map_or(Value::Null, |r| r.at("recorded_at").clone()));
+    add_bank
 }
 
 fn link_dir(data_dir: &Path) -> std::path::PathBuf {
@@ -267,11 +296,7 @@ pub fn session(ctx: &Ctx) -> Res {
     let Some(req) = rows(ctx.hub, "SELECT * FROM link_requests ORDER BY requested_at DESC, id DESC LIMIT 1", [])?.into_iter().next() else {
         return Ok(json!({"state": "idle"}));
     };
-    let st: Value = std::fs::read(link_dir(&ctx.cfg.data_dir).join("state.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    let st: Value = crate::json::read_state(&link_dir(&ctx.cfg.data_dir).join("state.json")).unwrap_or_else(|| json!({}));
     let result = if req.is("result") {
         serde_json::from_str(req.s("result")).map_err(|_| Fail::Crash("JSONDecodeError"))?
     } else {
@@ -328,6 +353,65 @@ pub fn session(ctx: &Ctx) -> Res {
     Ok(out)
 }
 
+/// Seconds a helper heartbeat stays fresh; the helper writes one every 30.
+pub const HELPER_FRESH_S: f64 = 90.0;
+
+/// The commands the app shows for printing the bank key. The helper only says which applies: text it
+/// wrote is never shown as a command.
+pub const BANK_KEY_DOCKER: &str = "docker compose exec sync moneyhub bank-key --show";
+pub const BANK_KEY_LOCAL: &str = "moneyhub bank-key --show";
+
+/// Where the sync helper publishes `helper.json`: `MONEYHUB_HELPER_DIR`, else `~/.config/plainbook/helper`.
+/// The app reads it; only the sync helper should be able to write it (a read-only mount under Compose).
+pub fn helper_dir() -> std::path::PathBuf {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    match std::env::var("MONEYHUB_HELPER_DIR").ok().filter(|v| !v.is_empty()) {
+        Some(v) if v == "~" || v.starts_with("~/") => home.join(v.trim_start_matches('~').trim_start_matches('/')),
+        Some(v) => v.into(),
+        None => home.join(".config/plainbook/helper"),
+    }
+}
+
+fn hexes(v: &Value, len: usize) -> bool {
+    v.as_str().is_some_and(|s| s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// When the helper saved the recovery code copy it lists, or null.
+fn code_at(key: &Value) -> Value {
+    key.at("code_at").as_str().filter(|s| (1..=40).contains(&s.len())).map_or(Value::Null, Value::from)
+}
+
+/// The sync helper as its heartbeat file (`helper.json` in `helper_dir()`) shows it. `running` is null
+/// when there is no heartbeat file, which an older helper behind `MONEYHUB_LINK_HELPER=1` never writes.
+pub fn helper(ctx: &Ctx) -> Res {
+    let Some(file) = crate::json::read_state(&helper_dir().join("helper.json")) else {
+        return Ok(json!({"installed": ctx.cfg.link_helper, "running": null, "heartbeat_at": null, "public_key": null,
+            "nonce": null, "sources": {}, "bank_key": null}));
+    };
+    let age = file.at("heartbeat_at").as_str().and_then(Dt::parse).and_then(|at| Dt::now_utc().minus(&at)).map(dt::seconds);
+    let running = age.is_some_and(|a| (-HELPER_FRESH_S..=HELPER_FRESH_S).contains(&a));
+    let key = file.at("bank_key");
+    let command = if key.at("docker") == &Value::Bool(true) { BANK_KEY_DOCKER } else { BANK_KEY_LOCAL };
+    let bank_key = if running && key.at("missing") == &Value::Bool(true) {
+        json!({"fingerprint": null, "missing": true, "command": command, "saved": false, "code_at": code_at(key)})
+    } else if running && hexes(key.at("fingerprint"), 12) {
+        let kept = code_at(key);
+        // The helper lists only a recovery code copy it made itself (platform::pairing), sent only after the owner
+        // said they kept the code. Or the owner copied the key file with the server command.
+        let saved = db::get_setting(ctx.hub, "bank_key.saved")?.as_deref() == key.at("fingerprint").as_str() || !kept.is_null();
+        json!({"fingerprint": key.at("fingerprint"), "missing": false, "command": command, "saved": saved, "code_at": kept})
+    } else {
+        Value::Null
+    };
+    let sources: Map<String, Value> = ["simplefin", "plaid"]
+        .iter()
+        .map(|k| (k.to_string(), file.at("sources").at(k).as_str().filter(|v| ["env", "app"].contains(v)).map_or(Value::Null, Value::from)))
+        .collect();
+    let live = |name: &str| if running { file.at(name).as_str().filter(|v| v.len() <= 128).map_or(Value::Null, Value::from) } else { Value::Null };
+    Ok(json!({"installed": true, "running": running, "heartbeat_at": file.at("heartbeat_at"),
+        "public_key": live("public_key"), "nonce": live("nonce"), "sources": sources, "bank_key": bank_key}))
+}
+
 pub fn connections(ctx: &Ctx) -> Res {
     let items = rows(ctx.money, "SELECT item_id, env, institution_id, institution_name, last_sync_at, last_sync_ok, last_error_code, \
                                  item_error_code, bank_last_success FROM items ORDER BY institution_name, item_id", [])?;
@@ -336,7 +420,7 @@ pub fn connections(ctx: &Ctx) -> Res {
     let env = items.first().map_or(Value::Null, |i| i.at("env").clone());
     let now = Dt::now_utc().drop_micros();
     Ok(json!({"env": env, "institutions": institutions(&items, &money_accounts(ctx)?, syncing, &now)?, "link": link,
-        "cost": current_cost(ctx, &items)?, "helper": {"installed": ctx.cfg.link_helper}}))
+        "cost": current_cost(ctx, &items)?, "helper": helper(ctx)?}))
 }
 
 #[repr(C)]
@@ -455,4 +539,49 @@ pub fn notification_prefs(conn: &rusqlite::Connection) -> rusqlite::Result<Map<S
         out.insert(k.into(), stored.as_ref().and_then(|s| s.get(k)).cloned().unwrap_or(default));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cost(name: Option<&str>, used: i64) -> Value {
+        let rec = name.map(|n| plan_record(n, 0, "2030-01-01T00:00:00+00:00").expect("known plan"));
+        add_bank_cost(rec.as_ref(), used)
+    }
+
+    #[test]
+    fn each_plan_says_what_another_bank_costs() {
+        let paid = "Plaid bills each bank connection monthly on your paid plan, at the price shown in your Plaid dashboard. This adds one more.";
+        for (name, plan, confirmed, available, start) in [
+            (None, Value::Null, false, false, "Your Plaid plan is not recorded yet"),
+            (Some("trial"), "trial".into(), true, true, "Free on your Plaid Trial plan; uses 1 of 10 bank connections (3 used;"),
+            (Some("pay-as-you-go"), "paid".into(), true, true, paid),
+            (Some("growth"), "paid".into(), true, true, paid),
+            (Some("custom"), "paid".into(), true, true, paid),
+            (Some("paid"), "paid".into(), true, true, paid),
+            (Some("unknown"), "unknown".into(), false, true,
+             "We can't estimate what Plaid will charge for another bank because your plan isn't known. Check your Plaid dashboard for the price."),
+        ] {
+            let c = cost(name, 3);
+            assert_eq!((&c["plan"], &c["confirmed"], &c["available"]), (&plan, &Value::from(confirmed), &Value::from(available)), "{name:?}");
+            assert_eq!(c["plan_name"], name.map_or(Value::Null, Value::from), "{name:?}");
+            assert!(c["text"].as_str().unwrap().starts_with(start), "{name:?}: {}", c["text"]);
+        }
+        let c = cost(None, 0);
+        assert_eq!(c["label"], "Choose your Plaid plan");
+    }
+
+    #[test]
+    fn trial_turns_add_a_bank_off_at_ten_connections() {
+        let c = cost(Some("trial"), 10);
+        assert_eq!((&c["available"], &c["label"]), (&Value::Bool(false), &Value::from("all 10 Trial connections used")));
+    }
+
+    #[test]
+    fn only_listed_plans_make_a_record() {
+        assert!(plan_record("free", 0, "x").is_none());
+        assert_eq!(plan_record("growth", 0, "x").unwrap()["plaid_plan"], "paid");
+        assert_eq!(PLANS.iter().filter_map(|p| plan_kind(p)).count(), PLANS.len());
+    }
 }

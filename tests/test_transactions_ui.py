@@ -220,7 +220,7 @@ class _Browser:
                     page.click(".fcell[data-k=amount]"); page.wait_for_selector(".sheet"); page.click(".sheet [data-v=out]")
                     page.wait_for_function("() => document.querySelector('.fcell[data-k=amount] b').textContent === 'Charges'")
                     out = self.api("GET", "/api/category/dining", query={"sort": "old", "amount": "out"})
-                    self.assertEqual(len(page.query_selector_all(".catrows .row.tx")), min(300, out["transactions_total"]))
+                    self.assertEqual(len(page.query_selector_all(".catrows .row.tx")), min(50, out["transactions_total"]))
                     bb = page.query_selector(".nav-back").bounding_box()
                     self.assertGreaterEqual(min(bb["width"], bb["height"]), 44)
                     page.click(".cat-more summary >> text=Per month"); page.wait_for_selector(".cat-hero .hero", state="visible")

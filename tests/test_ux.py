@@ -97,7 +97,7 @@ class MarkMaths(unittest.TestCase):
         s = engine.safe_to_spend(accts, series, date(2030, 6, 15))
         self.assertEqual(([b["merchant"] for b in s["bills"]], s["bills_cents"], s["safe_cents"]), (["power", "box"], 9700, 90300))
         ins = engine.insights([], [dict(r, yearly_cents=r["typical_cents"] * 12) for r in series], accts, date(2030, 6, 15), TAX)
-        self.assertIn("1 subscriptions", next(i["text"] for i in ins if i["kind"] == "subs"))
+        self.assertIn("1 subscription adds up", next(i["text"] for i in ins if i["kind"] == "subs"))
 
 
 class FeedbackApi(unittest.TestCase):

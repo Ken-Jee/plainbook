@@ -23,6 +23,7 @@ class Tool:
     output: str
     handler: object
     stub: bool = False
+    also: tuple[str, ...] = ()  # more data types the grant must also read
 
 
 def _schema(properties: dict | None = None, required: tuple[str, ...] = ()) -> dict:
@@ -60,6 +61,14 @@ def _read_subscriptions(q, args):
 
 def _read_spend(q, args):
     return q.spending_summary(args.get("period"))
+
+
+def _read_safe(q, args):
+    return q.safe_to_spend()
+
+
+def _read_plan(q, args):
+    return q.paycheck_plan()
 
 
 def _write_category(hub, q, args):
@@ -104,7 +113,7 @@ def _mask_layout(q, layout: dict) -> dict:
             scopes = q._scopes(data_type)
             if any(s.redaction == "full" and (not s.accounts or account in s.accounts) for s in scopes):
                 continue
-            filt["account"] = query_mod.mask_account(account)
+            filt["account"] = q.masked_id(account)
     return layout
 
 
@@ -162,11 +171,18 @@ _add(Tool("search_transactions", "transactions", "read",
                    "limit": LIMIT}),
           "Transactions inside the grant window and accounts, newest first.", _read_transactions))
 _add(Tool("list_bills", "bills", "read", _schema(),
-          "Active bills with amounts, cadence and due dates.", _read_bills))
+          "The bills the app counts: seen in the bank plus your list, with amounts, cadence, next dates and a monthly total.", _read_bills))
 _add(Tool("list_subscriptions", "bills", "read", _schema(),
           "Subscriptions detected from transactions inside the grant.", _read_subscriptions))
 _add(Tool("spending_summary", "transactions", "read", _schema({"period": PERIOD}),
           "Spend and income totals by top-level category for a period.", _read_spend))
+_add(Tool("safe_to_spend", "bills", "read", _schema(),
+          "What is safe to spend until the next payday: available on checking minus the bills due before it, the same "
+          "figure as the app's This paycheck card. Needs balances and bills read on every account.", _read_safe,
+          also=("balances",)))
+_add(Tool("paycheck_plan", "bills", "read", _schema(),
+          "This paycheck and the coming paydays: pay, the bills each one covers and what is left, as on the app's "
+          "Paychecks tab. Needs balances and bills read on every account.", _read_plan, also=("balances",)))
 _add(Tool("categorize_transaction", "transactions", "write",
           _schema({"transaction_id": {"type": "string", "minLength": 1, "maxLength": 200},
                    "category": CATEGORY, "scope": {"type": "string", "enum": ["this", "merchant"], "default": "this"}},
@@ -209,8 +225,9 @@ def allowed(grant, tool: Tool) -> bool:
     if not grant:
         return False
     if grant.scopes:
-        return any(s.data_type == tool.data_type and s.mode == tool.mode for s in grant.scopes)
-    return (tool.data_type, tool.mode) in grant.allowed
+        return all(any(s.data_type == kind and s.mode == mode for s in grant.scopes)
+                   for kind, mode in [(tool.data_type, tool.mode), *((k, "read") for k in tool.also)])
+    return all(need in grant.allowed for need in [(tool.data_type, tool.mode), *((k, "read") for k in tool.also)])
 
 
 def listed(grant) -> list[Tool]:
@@ -307,6 +324,7 @@ def openapi() -> dict:
             **paths,
         },
         "x-tools": [{"name": t.name, "data_type": t.data_type, "mode": t.mode, "stub": t.stub,
-                     "input_schema": t.input_schema, "output": t.output} for t in TOOLS.values()],
+                     "input_schema": t.input_schema, "output": t.output, **({"also": list(t.also)} if t.also else {})}
+                    for t in TOOLS.values()],
         "components": {"schemas": {t.name: t.input_schema for t in TOOLS.values()}},
     }

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import functools
+import json
 import re
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from .taxonomy import OUTFLOW_ROLES, Taxonomy
 
@@ -14,16 +17,58 @@ def plaid_category(primary: str | None, detailed: str | None, tax: Taxonomy | No
     return (tax or Taxonomy.default()).leaf_for_plaid(primary, detailed)
 
 
-_NOISE = re.compile(r"\b(pos|debit|credit|card|purchase|ach|pmt|autopay|billpay|dir dep|web|tst|sq|dd|ppd|ccd|des|id|online|recurring|xfer)\b", re.I)
-_STORE_NO = re.compile(r"[#*]\s*\w+|\b\d{3,}\b|\b[A-Z]{2}\s*\d{5}\b")
+_NOISE = re.compile(r"\b(pos|debit|credit|card|purchase|ach|pmt|autopay|billpay|dir dep|web|tst|sq|dd|ppd|ccd|des|id|online|recurring|xfer|pending|www|com)\b", re.I)
+_STORE_NO = re.compile(r"[#*]\s*\w+|\+?\b\d{3,}\b|\b[A-Z]{2}\s*\d{5}\b")
 _DATES = re.compile(r"\b\d{1,2}/\d{1,2}(/\d{2,4})?\b")
 _MULTI = re.compile(r"[\s\-_.,]+")
 _SMALL = {"and", "of", "the", "to", "from", "for", "at", "a", "an", "in", "on", "by"}
+_STATES = set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT "
+              "VT VA WA WV WI WY".split())
+_SORT_DROP = re.compile(r"['\u2019&]")
+_SORT_SEP = re.compile(r"[^a-z0-9]+")
+
+
+def sort_words(text: str) -> list[str]:
+    return _SORT_SEP.sub(" ", _SORT_DROP.sub("", text.lower())).split()
+
+
+@functools.cache
+def _sort_table() -> tuple[dict[str, tuple[int, str, str | None]], int]:
+    data = json.loads(Path(__file__).with_name("builtin_sort.json").read_text())
+    table: dict[str, tuple[int, str, str | None]] = {}
+    for g in data["groups"]:
+        for name, phrases in [*g.get("merchants", {}).items(), (None, g.get("keywords", []))]:
+            for p in phrases:
+                table.setdefault(p, (len(table), g["category"], name))
+    return table, max(len(p.split()) for p in table)
+
+
+@functools.lru_cache(maxsize=8192)
+def builtin_match(text: str | None) -> tuple[str, str | None] | None:
+    table, longest = _sort_table()
+    words = sort_words(text or "")
+    for n in range(min(longest, len(words)), 0, -1):
+        hits = [table[p] for p in (" ".join(words[i:i + n]) for i in range(len(words) - n + 1)) if p in table]
+        if hits:
+            return min(hits)[1:]
+    return None
+
+
+def builtin_category(name: str | None, merchant_name: str | None, inflow: bool, tax: Taxonomy | None = None) -> str | None:
+    tax = tax or Taxonomy.default()
+    hit = builtin_match(f"{name or ''} {merchant_name or ''}")
+    cat = tax.normalise(hit[0]) if hit else "other"
+    if cat == "other" or (inflow and tax.role(cat) != "transfer"):
+        return None
+    return cat
 
 
 def clean_merchant(name: str | None, merchant_name: str | None) -> str:
     if merchant_name and merchant_name.strip():
         return merchant_name.strip()
+    hit = builtin_match(name)
+    if hit and hit[1]:
+        return hit[1]
     s = name or ""
     s = s.split("*", 1)[1] if "*" in s and len(s.split("*", 1)[1]) > 3 else s
     s = _DATES.sub(" ", s)
@@ -33,6 +78,8 @@ def clean_merchant(name: str | None, merchant_name: str | None) -> str:
     if not s:
         s = (name or "").strip()
     words = s.split(" ")
+    if len(words) > 1 and words[-1] in _STATES:
+        words.pop()
     out = []
     for i, w in enumerate(words):
         lw = w.lower()
@@ -90,6 +137,12 @@ def apply_overlays(txns: list[dict], merchants: dict[str, dict], overrides: dict
         cat = tax.normalise(tax.leaf_for_plaid(t.get("category_primary"), t.get("category_detailed")))
         src = "plaid"
         confirmed = False
+        # A named merchant on the built-in list beats Plaid's catch-all codes (GENERAL_SERVICES_OTHER_GENERAL_SERVICES and the like).
+        vague = cat == "other" or "_OTHER_" in (t.get("category_detailed") or "")
+        hit = builtin_match(f"{t.get('name') or ''} {t.get('merchant_name') or ''}") if vague else None
+        guess = builtin_category(t.get("name"), t.get("merchant_name"), t["amount_cents"] > 0, tax) if cat == "other" or (hit and hit[1]) else None
+        if guess:
+            cat, src = guess, "builtin"
         if t.get("entry_category"):
             cat, src, confirmed = tax.normalise(t["entry_category"]), "entry", bool(t.get("entry_confirmed"))
         m = merchants.get(key)
@@ -182,6 +235,7 @@ SUBSCRIPTION_ROLES = {"subscription", "discretionary"}
 BILL_ROLES = {"fixed"}
 BILL_LIKE_ROLES = ("fixed", "subscription", "debt")
 FLEX_ROLES = ("essential", "discretionary", "fees", "unsorted")
+ONE_OFF_FLOOR_CENTS = 20000  # a single flexible charge this size, or a fifth of a typical month's flexible spending if more, is a one-off
 SILENT_STATUSES = ("notbill", "cancelled")
 
 
@@ -437,6 +491,7 @@ def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int
     income: dict[str, int] = defaultdict(int)
     transfers: dict[str, int] = defaultdict(int)
     pending_cents: dict[str, int] = defaultdict(int)
+    cur_charges: list[tuple[str, int]] = []
     for t in txns:
         m = month_of(t["date"])
         if m not in leaf:
@@ -453,6 +508,8 @@ def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int
                 leaf_to_day[m][t["category"]] += -t["amount_cents"]
             if t.get("pending"):
                 pending_cents[m] += -t["amount_cents"]
+            if m == cur and t["amount_cents"] < 0:
+                cur_charges.append((t["category"], -t["amount_cents"]))
     by_month = {m: rollup(leaf[m], tax) for m in months}
     count_by_month = {m: rollup(counts[m], tax) for m in months}
     full = [m for m in months if m < cur]
@@ -483,7 +540,18 @@ def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int
     spend_total = sum(v for n, v in by_month[cur].items() if tax.depth(n) == 0 and tax.role(n) in OUTFLOW_ROLES)
     typ_total_vals = [sum(v for n, v in by_month[m].items() if tax.depth(n) == 0 and tax.role(n) in OUTFLOW_ROLES) for m in typ_src]
     typ_income = [income[m] for m in typ_src]
-    fixed_part = flex_part = 0
+    # A single charge this big is a one-off: it counts once instead of being stretched across the month
+    # (a $2,000 purchase on day 3 is not $20,000 of spending by month end).
+    flex = [b for b in tax.buckets() if tax.role(b) in OUTFLOW_ROLES and tax.role(b) not in BILL_LIKE_ROLES]
+    one_off_floor = max(ONE_OFF_FLOOR_CENTS, sum(nodes[b]["typical_cents"] or 0 for b in flex) // 5)
+    one_leaf: dict[str, int] = defaultdict(int)
+    one_n: dict[str, int] = defaultdict(int)
+    for cat, c in cur_charges:
+        if c >= one_off_floor:
+            one_leaf[cat] += c
+            one_n[cat] += 1
+    one_by, one_count = rollup(one_leaf, tax), rollup(one_n, tax)
+    fixed_part = flex_part = one_off_cents = one_off_n = 0
     for b in tax.buckets():
         role = tax.role(b)
         if role not in OUTFLOW_ROLES:
@@ -493,7 +561,12 @@ def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int
             typ = nodes[b]["typical_cents"] or 0
             fixed_part += max(this, typ)
         else:
-            flex_part += int(this * days / day) if day else 0
+            one = min(one_by.get(b, 0), max(this, 0))
+            flex_part += (int((this - one) * days / day) if day else 0) + one
+            one_off_cents += one
+            one_off_n += one_count.get(b, 0)
+    one_off_basis = (f"; {one_off_n} charge{'s' if one_off_n > 1 else ''} of {_fmt(one_off_floor)} or more ({_fmt(one_off_cents)}) counted once, "
+                     "not spread over the month" if one_off_n else f"; any single charge of {_fmt(one_off_floor)} or more counts once")
     return {
         "months": months, "current": cur, "last_full": last_full, "typical_from": typ_src, "thin_months": thin, "recent3": recent3,
         "by_month": {m: dict(by_month[m]) for m in months},
@@ -518,7 +591,7 @@ def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int
             "typical_to_day": f"median of what the last {len(typ_src)} full months had spent by day {day}" if len(typ_src) >= 2 else "not enough full months yet",
             "avg3": f"average of {len(recent3)} full months" if recent3 else "no full month yet",
             "projection": f"fixed bills, subscriptions and debt payments at their typical month (or what is already paid, if more) "
-                          f"+ flexible spending so far ÷ {day} days × {days} days: an estimate",
+                          f"+ flexible spending so far ÷ {day} days × {days} days{one_off_basis}: an estimate",
         },
     }
 
@@ -1271,28 +1344,40 @@ def _pct(a: int, b: int) -> int:
     return round(100 * (a / b - 1)) if b else 0
 
 
+INSIGHT_MIN_BASE_CENTS = 10000  # a typical month or income under $100 is too thin to compare against
+
+
 def insights(txns: list[dict], recurring: list[dict], accounts: list[dict], as_of: date, tax: Taxonomy | None = None,
              ts: dict | None = None, safe: dict | None = None) -> list[dict]:
+    """Each insight: a short `title` (the headline), `figures` (the numbers behind it, for a visual), the full `text`,
+    a `basis` and a `link` to the evidence."""
     tax = tax or Taxonomy.default()
     ts = ts or true_spend(txns, tax, as_of)
     out = []
-    cur, day, days = ts["current"], as_of.day, ts["totals"]["days"]
+    cur, day = ts["current"], as_of.day
     if safe:
         if safe["bills_count"]:
-            out.append({"kind": "cash", "text": f"{safe['bills_count']} bill{'s' if safe['bills_count'] > 1 else ''} ({_fmt(safe['bills_cents'])}) come out before "
-                        f"{'payday' if safe['payday_known'] else 'the 14-day mark'}; cash after them is {_fmt(safe['safe_cents'])}.",
+            n, after = safe["bills_count"], safe["safe_cents"]
+            out.append({"kind": "cash", "title": f"{_fmt(after)} left after bills" if after >= 0 else f"{_fmt(-after)} short for bills",
+                        "text": f"{n} bill{'s' if n > 1 else ''} ({_fmt(safe['bills_cents'])}) come out before "
+                        f"{'payday' if safe['payday_known'] else 'the 14-day mark'}; cash after them is {_fmt(after)}.",
+                        "figures": {"bills_cents": safe["bills_cents"], "count": n, "after_cents": after, "until": "payday" if safe["payday_known"] else "14 days"},
                         "link": "#/bills", "basis": safe["basis"], "estimate": safe.get("estimates", 0) > 0})
     tot = ts["totals"]
-    if tot["typical_cents"] and day >= 5 and tot["projection_cents"] is not None:
+    typ = tot["typical_cents"]
+    if typ and typ >= INSIGHT_MIN_BASE_CENTS and day >= 5 and tot["projection_cents"] is not None:
         proj = tot["projection_cents"]
-        diff = _pct(proj, tot["typical_cents"])
+        diff = _pct(proj, typ)
         if abs(diff) >= 8:
-            out.append({"kind": "pace", "text": f"At this pace the month lands near {_fmt(proj)}, {abs(diff)}% {'above' if diff > 0 else 'below'} a typical month ({_fmt(tot['typical_cents'])}).",
+            out.append({"kind": "pace", "title": f"On pace for {_fmt(proj)}",
+                        "text": f"At this pace the month lands near {_fmt(proj)}, {abs(diff)}% {'above' if diff > 0 else 'below'} a typical month ({_fmt(typ)}).",
+                        "figures": {"so_far_cents": tot["this_month_cents"], "projection_cents": proj, "typical_cents": typ},
                         "link": "#/spend", "basis": ts["basis"]["projection"], "estimate": True})
     movers = []
     for nid, n in ts["nodes"].items():
         expected = n.get("typical_to_day_cents")
-        if expected is None or n["role"] not in FLEX_ROLES or n["depth"] == 0:
+        # by-day comparisons are noise in the first days of a month or with under 3 months to compare
+        if expected is None or n["role"] not in FLEX_ROLES or n["depth"] == 0 or day < 5 or n["typical_months"] < 3:
             continue
         diff = n["this_month_cents"] - expected
         if expected >= 2000 and abs(diff) >= max(2500, 0.3 * expected):
@@ -1300,35 +1385,50 @@ def insights(txns: list[dict], recurring: list[dict], accounts: list[dict], as_o
     movers.sort(reverse=True)
     for _, nid, diff, expected in movers[:2]:
         n = ts["nodes"][nid]
-        out.append({"kind": "mover", "text": f"{n['label']} is {_fmt(abs(int(diff)))} {'above' if diff > 0 else 'below'} its usual by day {day} ({_fmt(n['this_month_cents'])} so far; a typical month had {_fmt(int(expected))} by this day).",
+        out.append({"kind": "mover", "title": f"{n['label']}: {_fmt(abs(int(diff)))} {'more' if diff > 0 else 'less'} than usual",
+                    "text": f"{n['label']} is {_fmt(abs(int(diff)))} {'above' if diff > 0 else 'below'} its usual by day {day} ({_fmt(n['this_month_cents'])} so far; a typical month had {_fmt(int(expected))} by this day).",
+                    "figures": {"category": nid, "so_far_cents": n["this_month_cents"], "usual_cents": int(expected), "day": day},
                     "link": f"#/category?id={nid}&month={cur}", "basis": f"usual by day {day} = {ts['basis']['typical_to_day']}", "estimate": False})
-    if tot["typical_income_cents"]:
+    ti = tot["typical_income_cents"]
+    if ti:
         fixed = sum(n["typical_cents"] or 0 for n in ts["nodes"].values() if n["depth"] == 0 and n["role"] in ("fixed", "subscription", "debt"))
-        if fixed:
-            share = round(100 * fixed / tot["typical_income_cents"])
-            out.append({"kind": "load", "text": f"Fixed bills, subscriptions and debt payments take about {share}% of a typical month's income ({_fmt(fixed)} of {_fmt(tot['typical_income_cents'])}).",
-                        "link": "#/spend", "basis": "typical = median of recent full months, for both sides", "estimate": False})
+        # income under $100, or under half the bills, means paychecks are not being seen: a share of it would mislead
+        if fixed and ti >= INSIGHT_MIN_BASE_CENTS and fixed <= 2 * ti:
+            share = round(100 * fixed / ti)
+            out.append({"kind": "load", "title": f"Bills take {share}% of income",
+                        "text": f"Fixed bills, subscriptions and debt payments take about {share}% of a typical month's income ({_fmt(fixed)} of {_fmt(ti)}).",
+                        "figures": {"bills_cents": fixed, "income_cents": ti},
+                        "link": "#/spend", "basis": "typical = median of recent full months, for both sides; shown only when typical income is $100 or more and at least half the bills", "estimate": False})
     subs = [r for r in recurring if is_subscription(r) and r["active"] and counts_as_due(r)]
     if subs:
         monthly = sum(r["yearly_cents"] for r in subs) // 12
-        out.append({"kind": "subs", "text": f"{len(subs)} subscriptions add up to {_fmt(monthly)} a month ({_fmt(monthly * 12)} a year).",
+        out.append({"kind": "subs", "title": f"Subscriptions: {_fmt(monthly)} a month",
+                    "text": f"{len(subs)} subscription{'s add' if len(subs) > 1 else ' adds'} up to {_fmt(monthly)} a month ({_fmt(monthly * 12)} a year).",
+                    "figures": {"count": len(subs), "monthly_cents": monthly, "yearly_cents": monthly * 12},
                     "link": "#/bills?view=subs", "basis": "active recurring charges with a steady amount", "estimate": False})
     since60 = (as_of - timedelta(days=75)).isoformat()
     fresh = [r for r in recurring if r["active"] and r["kind"] != "income" and (r.get("first_seen") or "") >= since60]
     changed = [r for r in recurring if r["active"] and r.get("price_change")]
     if fresh:
         r = fresh[0]
-        out.append({"kind": "new", "text": f"New recurring charge: {r['merchant']} ({_fmt(r['typical_cents'])} {r['cadence']}), first seen {r['first_seen']}.",
+        out.append({"kind": "new", "title": f"New repeat charge: {r['merchant']}",
+                    "text": f"New recurring charge: {r['merchant']} ({_fmt(r['typical_cents'])} {r['cadence']}), first seen {r['first_seen']}.",
+                    "figures": {"amount_cents": r["typical_cents"], "cadence": r["cadence"], "first_seen": r["first_seen"]},
                     "link": f"#/merchant?key={r.get('merchant_key', '')}", "basis": "a merchant that started repeating in the last 75 days", "estimate": False})
     for r in changed[:1]:
         pc = r["price_change"]
-        out.append({"kind": "changed", "text": f"{r['merchant']} changed from {_fmt(pc['from_cents'])} to {_fmt(pc['to_cents'])} ({'+' if pc['to_cents'] > pc['from_cents'] else ''}{_pct(pc['to_cents'], pc['from_cents'])}%).",
+        up = pc["to_cents"] > pc["from_cents"]
+        out.append({"kind": "changed", "title": f"{r['merchant']} went {'up' if up else 'down'} {abs(_pct(pc['to_cents'], pc['from_cents']))}%",
+                    "text": f"{r['merchant']} changed from {_fmt(pc['from_cents'])} to {_fmt(pc['to_cents'])} ({'+' if up else ''}{_pct(pc['to_cents'], pc['from_cents'])}%).",
+                    "figures": {"from_cents": pc["from_cents"], "to_cents": pc["to_cents"]},
                     "link": f"#/merchant?key={r.get('merchant_key', '')}", "basis": "median of the last 3 charges vs the 3 before", "estimate": False})
     since = (as_of - timedelta(days=90)).isoformat()
     fees = [t for t in txns if role_of(t, tax) == "fees" and t["amount_cents"] < 0 and t["date"] >= since]
     if fees:
         total = -sum(t["amount_cents"] for t in fees)
-        out.append({"kind": "fees", "text": f"Fees and interest cost {_fmt(total)} in the last 90 days ({len(fees)} charges).",
+        out.append({"kind": "fees", "title": f"Fees and interest: {_fmt(total)}",
+                    "text": f"Fees and interest cost {_fmt(total)} in the last 90 days ({len(fees)} charge{'s' if len(fees) > 1 else ''}).",
+                    "figures": {"total_cents": total, "count": len(fees), "days": 90},
                     "link": "#/category?id=fees", "basis": "charges in Fees & interest, last 90 days", "estimate": False})
     return out
 

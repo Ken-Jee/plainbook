@@ -243,6 +243,19 @@ fn invoke(
             json!({"id":view.at("id"),"name":view.at("name"),"revision":view.at("revision")});
         return Ok((data, json!({})));
     }
+    if matches!(name, "safe_to_spend" | "paycheck_plan") {
+        q.whole_household()?;
+        let view = hub.data().map_err(|_| Error {
+            status: 500,
+            message: "the tool failed".into(),
+        })?;
+        let result = if name == "safe_to_spend" {
+            q.safe_to_spend(view.d.at("safe"))
+        } else {
+            q.paycheck_plan(view.d.at("planner"))
+        };
+        return result.map(|r| (r, json!({})));
+    }
     if tool.s("mode") != "write" {
         return tools::read(&q, name, args).map(|r| (r, json!({})));
     }
@@ -723,9 +736,17 @@ pub fn stdio() -> Result<(), String> {
         }
         raw
     };
-    let mut hub = Hub::open(hub_store::config::Config::from_env()?)?;
+    let cfg = hub_store::config::Config::from_env()?;
+    // `moneyhub demo` keeps its store under DATA_DIR/demo, so a key made there is unknown to DATA_DIR itself.
+    let demo = cfg.data_dir.join("demo");
+    let hint = if demo.join("hub.sqlite").is_file() {
+        format!(" (the demo keeps its data in {}: set MONEYHUB_DATA_DIR to that folder)", demo.display())
+    } else {
+        String::new()
+    };
+    let mut hub = Hub::open(cfg)?;
     if verify(&hub, &raw)?.is_none() {
-        return Err("moneyhub: that agent token is unknown, expired or revoked".into());
+        return Err(format!("moneyhub: that agent token is unknown, expired or revoked{hint}"));
     }
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {

@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import sys
+import threading
 import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,16 +18,17 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .api import ApiError, Hub
 from .config import Config
-from . import auth, logos
+from . import auth, hubdb, logos
 from .agents import audit as agent_audit, mcp as agent_mcp, query as agent_query, scopes as agent_scopes
 from .agents import tokens as agent_tokens, tools as agent_tools
+from .intake import uploads as fuploads
 from .receipts import upload as rupload
 from .views import queries as views_queries, store as views_store
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "mh_session"
 COOKIE_DAYS = 400
-PUBLIC_PATHS = {"/", "/index.html", "/manifest.webmanifest", "/sw.js", "/tokens.css", "/app.css", "/app.js", "/session.js", "/charts.css", "/charts.js", "/catsearch.js",
+PUBLIC_PATHS = {"/", "/index.html", "/manifest.webmanifest", "/sw.js", "/tokens.css", "/app.css", "/app.js", "/session.js", "/charts.css", "/charts.js", "/catsearch.js", "/seal.js",
                 "/agents.html", "/agents.js",
                 "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico", "/connect.js",
                 "/fonts/Inter-latin-var.woff2"}
@@ -52,6 +54,7 @@ OWNER_GRANT = agent_scopes.Grant.of(
 _ROUTE_RE = [(re.compile(r"^/api/views/[^/]+/(data|undo|reset|revisions)$"), r"/api/views/:id/\1"),
              (re.compile(r"^/api/views/[^/]+$"), "/api/views/:id"),
              (re.compile(r"^/api/receipts/(upload|tokens)$"), r"/api/receipts/\1"),
+             (re.compile(r"^/api/files/upload$"), "/api/files/upload"),
              (re.compile(r"^/api/receipts/tokens/[^/]+/revoke$"), "/api/receipts/tokens/:id/revoke"),
              (re.compile(r"^/api/receipts/[^/]+/(photo|delete)$"), r"/api/receipts/:id/\1"),
              (re.compile(r"^/api/receipts/[^/]+$"), "/api/receipts/:id"),
@@ -59,6 +62,14 @@ _ROUTE_RE = [(re.compile(r"^/api/views/[^/]+/(data|undo|reset|revisions)$"), r"/
              (re.compile(r"^/api/agents/tokens/[^/]+/revoke$"), "/api/agents/tokens/:id/revoke"),
              (re.compile(r"^/api/(transactions|merchants|merchant|category|folders|recurring|accounts|rules|goals|plan|bills|checks|taxonomy)/[^/]+$"), r"/api/\1/:id"),
              (re.compile(r"^/api/push/(subscribe|unsubscribe|prefs|test)$"), r"/api/push/\1")]
+
+
+def _import_uploads(cfg: Config) -> None:
+    """No jobs worker is running, so import waiting bank files here (the worker's lock keeps one importer at a time)."""
+    try:
+        fuploads.run(cfg)
+    except Exception as e:  # the upload's result file says what went wrong; this only keeps the server quiet
+        print(f"uploads: {type(e).__name__}", file=sys.stderr)
 
 
 def route_template(path: str) -> str:
@@ -123,6 +134,13 @@ APP_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-i
            "script-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'")
 
 
+def _loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class RateLimiter:
     def __init__(self, limit: int, window: int):
         self.limit, self.window = limit, window
@@ -157,8 +175,30 @@ class App:
         self.pin_hash = auth.pin_digest(cfg.pin) if cfg.pin else None
         self.password = auth.verifier(cfg)
         self.auth_mode = auth.mode(cfg)
-        self.key = self._load_key()
+        self.setup_lock = threading.Lock()
+        overridden = False
+        with self.hub.lock:
+            made = hubdb.get_setting(self.hub.hub, auth.APP_PASSWORD_SETTING)
+            if made and auth.configured(cfg):
+                # A sign-in in the server's settings wins, and the app's password is removed for good: if that
+                # setting is later emptied, the server asks for a new password with a setup code instead of quietly
+                # going back to an old one. Every sign-in made with the old password ends.
+                self.hub.hub.execute("DELETE FROM settings WHERE key=?", (auth.APP_PASSWORD_SETTING,))
+                self.hub.hub.commit()
+                overridden = True
+        if overridden:
+            sys.stderr.write("moneyhub: sign-in is set in the server's settings, so the password made in the app was "
+                             "removed and everyone signed in with it was signed out\n")
+        if not auth.configured(cfg):
+            # No sign-in in the server's settings: a password made in the app, or first-run setup.
+            self.password, self.auth_mode = (made, "password") if made else (None, "setup")
+        if self.auth_mode != "setup":
+            auth.clear_setup_code(cfg.data_dir)
+        self.key = self._load_key(fresh=overridden)
         self.limiter = RateLimiter(limit=6, window=60)
+        # Wrong setup codes are only slowed down, per address and never from this computer: a 60-bit code can't be
+        # guessed at that pace, and a lock would let anyone keep the owner from setting up a fresh server.
+        self.setup_limiter = RateLimiter(limit=10, window=60)
         self.agent_limiter = RateLimiter(limit=cfg.agent_rate, window=60)
         self.lockout = auth.Lockout(self.hub.hub)
         self.pages = {}
@@ -166,10 +206,10 @@ class App:
             if (STATIC / name).is_file():
                 self.pages[name] = (STATIC / name).read_text().replace("__VERSION__", self.version).encode()
 
-    def _load_key(self) -> bytes:
+    def _load_key(self, fresh: bool = False) -> bytes:
         p = self.cfg.session_key
         p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if p.exists():
+        if p.exists() and not fresh:
             return p.read_bytes()
         key = secrets.token_bytes(32)
         fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -187,6 +227,8 @@ class App:
     def valid(self, token: str | None) -> bool:
         if self.cfg.no_auth:
             return True
+        if self.auth_mode == "setup":
+            return False
         if not token or token.count(".") != 2:
             return False
         ts, nonce, sig = token.split(".")
@@ -203,6 +245,26 @@ class App:
 
     def check_password(self, password: str) -> bool:
         return auth.check(password, self.password)
+
+    def create_password(self, code, password) -> tuple[int, dict]:
+        """First run: the setup code proves the visitor can see the server; the password is kept only as a hash."""
+        if not isinstance(password, str) or len(password) < auth.MIN_PASSWORD:
+            return 400, {"error": f"use at least {auth.MIN_PASSWORD} characters"}
+        if len(password) > 1024:
+            return 400, {"error": "that password is too long"}
+        with self.setup_lock:
+            if self.auth_mode != "setup":
+                return 409, {"error": "a password is set already; sign in"}
+            if not auth.check_setup_code(self.cfg.data_dir, code):
+                return 401, {"error": "wrong setup code"}
+            verifier = auth.hash_password(password)
+            with self.hub.lock:
+                hubdb.set_setting(self.hub.hub, auth.APP_PASSWORD_SETTING, verifier)
+                self.hub.hub.commit()
+            self.password, self.auth_mode = verifier, "password"
+            auth.clear_setup_code(self.cfg.data_dir)
+            self.key = self._load_key(fresh=True)  # sign-ins from before (another password) stay ended
+        return 200, {"ok": True, "auth": "password"}
 
     def check_secret(self, value: str) -> bool:
         if self.auth_mode == "password":
@@ -300,6 +362,8 @@ class Handler(BaseHTTPRequestHandler):
             value = value or ""
         except (ValueError, json.JSONDecodeError) as e:
             return self._json(400, {"error": str(e)})
+        if self.app.auth_mode == "setup":
+            return self._json(409, {"error": "no password yet; create one first"})
         if self.app.cfg.no_auth or self.app.check_secret(value):
             with self.app.hub.lock:
                 self.app.lockout.clear(ip)
@@ -312,6 +376,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._locked(ip, wait, f"too many attempts; try again in {wait}s")
         sys.stderr.write(f"moneyhub: wrong {self.app.auth_mode} from {ip}\n")
         return self._json(401, {"error": "wrong password" if self.app.auth_mode == "password" else "wrong PIN"})
+
+    def _setup_attempt(self, ip: str) -> None:
+        """Setup codes are paced per address (not from this computer) and never lock anyone out."""
+        if not _loopback(ip) and not self.app.setup_limiter.allow(ip):
+            return self._locked(ip, self.app.setup_limiter.retry_after(ip), "too many attempts; wait a minute")
+        try:
+            body = self._body()
+        except (ValueError, json.JSONDecodeError) as e:
+            return self._json(400, {"error": str(e)})
+        status, out = self.app.create_password(body.get("code"), body.get("password"))
+        if status == 200:
+            sys.stderr.write("moneyhub: a password was created in the app; first-run setup is closed\n")
+            return self._json(200, out, {"Set-Cookie": self._cookie_header(self.app.issue())})
+        if status == 401:
+            sys.stderr.write(f"moneyhub: wrong setup code from {ip}\n")
+        return self._json(status, out)
 
     def _cookie_header(self, token: str, clear: bool = False) -> str:
         age = 0 if clear else COOKIE_DAYS * 86400
@@ -419,6 +499,42 @@ class Handler(BaseHTTPRequestHandler):
         except TimeoutError:
             return self._json(408, {"error": "upload timed out"})
         return self._json(201, res)
+
+    def _file_upload(self, query: dict) -> None:
+        from .sources import presets
+        cfg = self.app.cfg
+        if not self.app.valid(self._token()):
+            return self._json(401, {"error": "sign in"})
+        ok, reason = self._origin_check(allow_none=False)
+        if not ok:
+            return self._refuse(403, "cross-site request refused", reason)
+        name = query.get("name") or ""
+        if not fuploads.kind(name):
+            return self._json(415, {"error": "send a CSV, OFX or QFX file"})
+        preset = query.get("preset") or None
+        if preset is not None and preset not in presets.BY_NAME:
+            return self._json(400, {"error": "unknown preset"})
+        if self.headers.get("Transfer-Encoding"):
+            return self._json(411, {"error": "length required"})
+        try:
+            length = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._json(411, {"error": "length required"})
+        if length <= 0:
+            return self._json(400, {"error": "empty upload"})
+        if length > cfg.intake_max_mb * 1024 * 1024:
+            return self._json(413, {"error": f"a bank file can be at most {cfg.intake_max_mb} MB"})
+        try:
+            self.connection.settimeout(120)
+            rid = fuploads.receive(self.rfile, length, name, preset, cfg.data_dir)
+        except fuploads.UploadError as e:
+            return self._json(e.status, {"error": e.message})
+        except TimeoutError:
+            return self._json(408, {"error": "upload timed out"})
+        worker = fuploads.worker_running(cfg.data_dir)
+        if not worker:
+            threading.Thread(target=_import_uploads, args=(cfg,), daemon=True).start()
+        return self._json(201, {"id": rid, "state": "queued", "worker": worker})
 
     def _agent_token(self):
         header = self.headers.get("Authorization")
@@ -617,11 +733,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._agent(path, query)
         if path.startswith("/api/") and self.headers.get("Authorization") is not None:
             return self._json(401, {"error": "upload tokens work only for receipt uploads"})
+        if path == fuploads.PATH and self.command == "POST":
+            return self._file_upload(query)
         if path == "/api/health":
             return self._json(200, {"ok": True, "version": self.app.version})
+        if path == "/api/passkeys/status" and self.command == "GET":
+            # Passkeys exist only in the native server (rust/crates/server/src/passkey.rs); the page asks either way.
+            return self._json(200, {"enabled": False, "registered": False})
         if path == "/api/login":
             if self.command == "GET":
-                return self._json(200, {"auth": self.app.auth_mode, "min_length": auth.MIN_PASSWORD})
+                return self._json(200, {"auth": self.app.auth_mode, "min_length": auth.MIN_PASSWORD,
+                                        "signed_in": self.app.valid(self._token())})
             if self.command == "POST":
                 ok, reason = self._login_origin_check()
                 if not ok:
@@ -629,6 +751,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not (self.headers.get("Content-Type") or "").startswith("application/json"):
                     return self._refuse(415, "json only", "the body is not json")
                 return self._login_attempt(ip)
+        if path == "/api/setup" and self.command == "POST":
+            ok, reason = self._login_origin_check()
+            if not ok:
+                return self._refuse(403, "cross-site request refused", reason)
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self._refuse(415, "json only", "the body is not json")
+            return self._setup_attempt(ip)
         if path == "/api/logout" and self.command == "POST":
             ok, reason = self._origin_check()
             if not ok:
@@ -700,6 +829,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self): self._safe()
 
 
+def setup_banner(code: str) -> str:
+    return (f"moneyhub: no password yet. Open the app and enter this setup code to create one: {code}\n"
+            "moneyhub: (it works once; `moneyhub setup-code` makes a new one)")
+
+
 def make_server(cfg: Config) -> ThreadingHTTPServer:
     app = App(cfg)
     handler = type("BoundHandler", (Handler,), {"app": app})
@@ -714,6 +848,8 @@ def serve(cfg: Config) -> None:
     srv = make_server(cfg)
     host, port = srv.server_address[:2]
     print(f"moneyhub listening on http://{host}:{port} (assets v{srv.app.version}, auth={srv.app.auth_mode})", flush=True)
+    if srv.app.auth_mode == "setup":
+        print(setup_banner(auth.make_setup_code(cfg.data_dir)), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

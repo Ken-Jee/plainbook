@@ -149,7 +149,7 @@ pub fn seed_fixture(conn: &Connection, txns: &[Value], calls: &Value) -> R<()> {
         let key=c.key.strip_suffix("|in").unwrap_or(&c.key);
         let fallback=json!(["other",0.3,"unknown merchant","spend"]);
         let row=calls.get(key).unwrap_or(&fallback);
-        json!({"key":c.key,"category":row[0],"confidence":row[1],"what":row[2],"reason":"fixture","kind":row[3]})
+        json!({"key":c.key,"category":row[0],"confidence":row[1],"what":row[2],"reason":"","kind":row[3]})
     }).collect::<Vec<_>>();
     apply_classification(conn, &items, &tax, &by_key)?;
     Ok(())

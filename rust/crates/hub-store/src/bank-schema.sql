@@ -21,3 +21,7 @@ CREATE INDEX IF NOT EXISTS transactions_account_date ON transactions(account_id,
 CREATE TABLE IF NOT EXISTS sync_runs(
   id INTEGER PRIMARY KEY, item_id TEXT, started_at TEXT, finished_at TEXT, ok INTEGER,
   added INTEGER, modified INTEGER, removed INTEGER, error_code TEXT);
+CREATE TABLE IF NOT EXISTS source_settings(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, secret TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS key_copies(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, fingerprint TEXT NOT NULL, blob TEXT NOT NULL, created_at TEXT NOT NULL);

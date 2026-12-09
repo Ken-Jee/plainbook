@@ -5,6 +5,7 @@ pub mod entries;
 pub mod folders;
 mod hub;
 pub use hub::classified_accounts;
+pub mod paysuggest;
 pub mod planner;
 pub mod py;
 mod pyclass;
@@ -57,6 +58,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub use hub::bank_view;
+pub use hub::project_bills;
 
 pub fn rebuild(stores: &Stores, as_of: Day) -> Result<HubData, Error> {
     serde_json::from_value(rebuild_value(stores, as_of, true)?).map_err(Error::Contract)

@@ -325,6 +325,19 @@ pub fn mask(account: &str) -> String {
     }
 }
 
+/// The masked id an agent sees: the last four characters, plus -2, -3... when other accounts share them,
+/// numbered in account id order. It never reveals more than the last four characters.
+pub fn alias(account: &str, known: &[String]) -> String {
+    let masked = mask(account);
+    let mut peers: Vec<&String> = known.iter().filter(|a| mask(a) == masked).collect();
+    peers.sort();
+    peers.dedup();
+    match peers.iter().position(|a| a.as_str() == account) {
+        Some(at) if at > 0 && peers.len() > 1 => format!("{masked}-{}", at + 1),
+        _ => masked,
+    }
+}
+
 fn setting_json(conn: &Connection, key: &str) -> Result<Value> {
     Ok(hub_store::hubdb::get_setting(conn, key)
         .map_err(|e| e.to_string())?
@@ -550,4 +563,20 @@ pub fn prune(conn: &Connection, days: i64) -> Result<usize> {
     set_state(&tx, &latest)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn masked_ids_are_distinct_and_stable() {
+        let known: Vec<String> = ["acc_sav_synthetic", "acc_chk_synthetic", "acc_card_synthetic", "plaid_1234"]
+            .map(String::from)
+            .to_vec();
+        let got: Vec<String> = known.iter().map(|a| alias(a, &known)).collect();
+        assert_eq!(got, ["****etic-3", "****etic-2", "****etic", "****1234"]);
+        assert_eq!(alias("acc_chk_synthetic", &known), "****etic-2");
+        assert_eq!(alias("acc_unknown_synthetic", &known), "****etic");
+    }
 }

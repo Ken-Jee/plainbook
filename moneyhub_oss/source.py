@@ -4,7 +4,12 @@ import sqlite3
 from pathlib import Path
 
 
-def _ro_authorizer(action, *_):
+SYNC_ONLY = {("items", "token_item"), ("source_settings", "secret"), ("key_copies", "blob")}
+
+
+def _ro_authorizer(action, table, column, *_):
+    if action == sqlite3.SQLITE_READ and (table, column) in SYNC_ONLY:
+        return sqlite3.SQLITE_DENY
     if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY

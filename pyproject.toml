@@ -30,4 +30,4 @@ test = ["pyyaml>=6", "playwright>=1.45"]
 include = ["moneyhub_oss*"]
 
 [tool.setuptools.package-data]
-moneyhub_oss = ["static/**"]
+moneyhub_oss = ["static/**", "builtin_sort.json"]

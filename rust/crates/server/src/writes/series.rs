@@ -422,11 +422,117 @@ fn with_needs_pay(hub: &mut Hub, row: Value) -> R<Value> {
     Ok(json!({"pay_series": row, "needs_pay": view.d["planner"].at("needs_pay")}))
 }
 
+/// The paycheck from the deposits the user ticked (twin of Hub._save_picks). Like Yes on a suggestion, every deposit from
+/// that payer, past and future, counts as pay; when the planner sees no rhythm in them, the picked one is kept by hand.
+fn save_picks(hub: &mut Hub, o: &Value, stamp: &str) -> R<Value> {
+    let skey = o.s("series_key").to_string();
+    let mut pick = Map::new();
+    pick.insert("category".into(), json!(rebuild::paysuggest::INCOME_CATEGORY));
+    super::txn::patch_merchant(hub, &skey, &pick)?;
+    let cad_text = o.s("cadence").to_string();
+    let cad = cad_text.split(':').next().unwrap_or("").to_string();
+    hub.hub.execute(
+        "INSERT INTO pay_series(label, cadence, amount_cents, source, active, series_key, created_at, updated_at) \
+         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(series_key) WHERE series_key IS NOT NULL DO UPDATE SET active=excluded.active, \
+         updated_at=excluded.updated_at",
+        params_from_iter([
+            sql_value(o.at("label")),
+            sql_value(&json!(cad)),
+            sql_value(o.at("amount_cents")),
+            sql_value(&json!("detected")),
+            sql_value(&json!(1)),
+            sql_value(&json!(skey)),
+            sql_value(&json!(stamp)),
+            sql_value(&json!(stamp)),
+        ]),
+    )?;
+    hub.bump();
+    let seen = {
+        let view = hub.data()?;
+        arr(&view.d["pay"]["series"]).iter().any(|p| is_str(p.at("key"), &skey) && truthy(p.at("active")))
+    };
+    if seen {
+        return pay_row(hub, "SELECT * FROM pay_series WHERE series_key=?", rusqlite::types::Value::Text(skey));
+    }
+    hub.hub.execute("UPDATE pay_series SET active=0 WHERE series_key=?", [&skey])?;
+    let days = if cad == "semimonthly" { cad_text.split_once(':').map(|(_, d)| d.to_string()) } else { None };
+    let anchor = if days.is_some() { Value::Null } else { o.at("last").clone() };
+    hub.hub.execute(
+        "INSERT INTO pay_series(label, cadence, anchor_date, amount_cents, source, active, days, created_at, updated_at) \
+         VALUES(?,?,?,?,'hand',1,?,?,?)",
+        params_from_iter([
+            sql_value(o.at("label")),
+            sql_value(&json!(cad)),
+            sql_value(&anchor),
+            sql_value(o.at("amount_cents")),
+            sql_value(&json!(days)),
+            sql_value(&json!(stamp)),
+            sql_value(&json!(stamp)),
+        ]),
+    )?;
+    let id = hub.hub.last_insert_rowid();
+    pay_row(hub, "SELECT * FROM pay_series WHERE id=?", rusqlite::types::Value::Integer(id))
+}
+
 pub fn add_pay_series(hub: &mut Hub, body: &Body) -> R<Value> {
     let view = hub.data()?;
     let key = str_field(body, "series_key", 200)?.unwrap_or_default();
     let stamp = super::now();
-    let row = if !key.is_empty() {
+    let matched = str_field(body, "match_key", 200)?.unwrap_or_default();
+    let row = if !matched.is_empty() && body.contains_key("picks") {
+        let ids: Option<Vec<String>> = match body.get("picks") {
+            Some(Value::Array(a)) if !a.is_empty() && a.len() <= 200 => a.iter().map(|x| x.as_str().map(String::from)).collect(),
+            _ => None,
+        };
+        let Some(ids) = ids else {
+            return api(400, "picks: the ids of the deposits that are pay");
+        };
+        let cadence = str_field(body, "cadence", 20)?;
+        let pick = views::pick_paychecks(&view.d, &ids, cadence.as_deref())?;
+        drop(view);
+        let p = &pick["pick"];
+        if p.is_null() || p["payers"].as_i64() != Some(1) {
+            return api(400, "picks: deposits from one payer");
+        }
+        let o = &p["offer"];
+        if o.is_null() {
+            return api(400, format!("cadence: {}", rebuild::paysuggest::PICK_CADENCES.join(", ")));
+        }
+        if !is_str(o.at("merchant_key"), &matched) {
+            return api(400, "match_key: the payer of the picks");
+        }
+        save_picks(hub, o, &stamp)?
+    } else if !matched.is_empty() {
+        let sug = views::pay_suggestions(&view.d, &hub.hub, false)?.into_iter().find(|p| is_str(p.at("merchant_key"), &matched));
+        drop(view);
+        let Some(sug) = sug else {
+            return api(404, "no such paycheck to confirm");
+        };
+        let on = body.get("active").is_none_or(truthy);
+        let skey = sug.s("series_key").to_string();
+        if on {
+            let mut pick = Map::new();
+            pick.insert("category".into(), json!(rebuild::paysuggest::INCOME_CATEGORY));
+            super::txn::patch_merchant(hub, &skey, &pick)?;
+        }
+        let cad = sug.s("cadence").split(':').next().unwrap_or("").to_string();
+        hub.hub.execute(
+            "INSERT INTO pay_series(label, cadence, amount_cents, source, active, series_key, created_at, updated_at) \
+             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(series_key) WHERE series_key IS NOT NULL DO UPDATE SET active=excluded.active, \
+             updated_at=excluded.updated_at",
+            params_from_iter([
+                sql_value(sug.at("label")),
+                sql_value(&json!(cad)),
+                sql_value(sug.at("amount_cents")),
+                sql_value(&json!("detected")),
+                sql_value(&json!(on as i64)),
+                sql_value(&json!(skey)),
+                sql_value(&json!(stamp)),
+                sql_value(&json!(stamp)),
+            ]),
+        )?;
+        pay_row(hub, "SELECT * FROM pay_series WHERE series_key=?", rusqlite::types::Value::Text(skey))?
+    } else if !key.is_empty() {
         let det = arr(&view.d["pay"]["series"]).iter().find(|p| is_str(p.at("key"), &key) && is_str(p.at("source"), "detected")).cloned();
         drop(view);
         let Some(det) = det else {

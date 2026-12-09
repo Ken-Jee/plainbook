@@ -34,13 +34,14 @@ pub fn write_json(path: &Path, payload: &Value) -> Result<()> {
         .map_err(|e| e.to_string())?;
     file.write_all(views::json::dumps_spaced(payload).as_bytes())
         .map_err(|e| e.to_string())?;
-    std::fs::rename(temp, path).map_err(|e| e.to_string())
+    std::fs::rename(&temp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        e.to_string()
+    })
 }
+/// A small JSON object from `link/`: a regular file of at most 64 KB (see `views::json::read_state`).
 pub fn read_json(path: &Path) -> Option<Value> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|s| serde_json::from_slice::<Value>(&s).ok())
-        .filter(Value::is_object)
+    views::json::read_state(path)
 }
 pub struct Worker {
     pub cfg: Config,
@@ -130,7 +131,7 @@ impl Worker {
     ) -> Result<String> {
         let id = req.s("id");
         let mode = req.s("mode");
-        let client = Client::from_env()?;
+        let client = Client::configured(&self.cfg.money_db)?;
         let cipher = TokenCipher::from_env()?;
         let store = Store::open(&self.cfg.money_db)?;
         self.state(id, "preparing", json!({"message":"Preparing Plaid"}))?;
@@ -151,9 +152,7 @@ impl Worker {
         } else {
             None
         };
-        let redirect = std::env::var("PLAID_REDIRECT_URI")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let redirect = client.redirect.clone();
         let session = client
             .link_session(
                 &opaque("u", self.cfg.data_dir.to_str().ok_or("invalid data path")?),

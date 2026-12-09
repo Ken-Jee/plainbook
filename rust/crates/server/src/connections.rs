@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use views::status::{current_cost, opaque, session};
+use views::status::{PLANS, current_cost, helper, opaque, plan_record, session};
 use views::{Ctx, Fail};
 
 const MODES: [&str; 3] = ["add_accounts", "add_bank", "reconnect"];
@@ -62,12 +62,16 @@ fn items(ctx: &Ctx) -> Result<Vec<views::db::Row>, Fail> {
 }
 
 fn request(ctx: &Ctx, body: &Map<String, Value>) -> Res {
-    if !ctx.cfg.link_helper {
+    let h = helper(ctx)?;
+    if h["installed"] != Value::Bool(true) {
         return Err(link_err(
             503,
             "connections are not set up on the server yet",
             None,
         ));
+    }
+    if h["running"] == Value::Bool(false) {
+        return Err(link_err(503, NOT_RUNNING, None));
     }
     let mode = body
         .get("mode")
@@ -106,12 +110,8 @@ fn request(ctx: &Ctx, body: &Map<String, Value>) -> Res {
             ));
         };
         let served = current_cost(ctx, &items)?["add_bank"].clone();
-        if served["confirmed"] != Value::Bool(true) {
-            return Err(link_err(
-                409,
-                "the cost of a new bank is not confirmed yet",
-                None,
-            ));
+        if served["plan"].is_null() {
+            return Err(link_err(409, "choose your Plaid plan first", None));
         }
         if served["available"] != Value::Bool(true) {
             return Err(link_err(409, served["text"].as_str().unwrap_or(""), None));
@@ -168,6 +168,118 @@ fn request(ctx: &Ctx, body: &Map<String, Value>) -> Res {
         "cost_confirmed_at": cost_at, "cost_text": cost_text}),
     )?;
     Ok((202, session(ctx)?))
+}
+
+/// Records the Plaid plan the owner picked; the answer is the cost Add a bank shows next.
+fn save_plan(ctx: &Ctx, body: &Map<String, Value>) -> Res {
+    let Some(name) = body.get("plan").and_then(Value::as_str).filter(|p| PLANS.contains(p)) else {
+        return Err(link_err(400, "plan must be trial, pay-as-you-go, growth, custom or unknown", None));
+    };
+    let used = match body.get("items_used") {
+        None | Some(Value::Null) if name != "trial" => 0,
+        Some(v) if v.as_i64().is_some_and(|u| (0..=1000).contains(&u)) => v.as_i64().unwrap_or(0),
+        _ => {
+            return Err(link_err(400, "items_used: the banks already connected on this Plaid account, 0 to 1000", None));
+        }
+    };
+    let rec = plan_record(name, used, &hub_store::hubdb::now()).ok_or(Fail::Crash("ValueError"))?;
+    hub_store::hubdb::set_setting(ctx.hub, "plaid.cost", &views::json::dumps_spaced(&rec))?;
+    Ok((200, current_cost(ctx, &items(ctx)?)?))
+}
+
+const NOT_RUNNING: &str = "the sync helper is not running; start it and try again";
+
+fn setup_name(id: &str) -> Option<String> {
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| format!("setup-{id}"))
+}
+
+/// Relays bank keys to the sync helper. The browser seals them to the helper's public key; on a page
+/// that can't (plain http on a LAN address), `plain` keys are sealed here on arrival and never stored.
+fn setup(ctx: &Ctx, body: &Map<String, Value>) -> Res {
+    let Some(kind) = body.get("source").and_then(Value::as_str)
+        .filter(|k| platform::setup::KINDS.contains(k) || platform::setup::KEY_REQUESTS.contains(k)) else {
+        return Err(link_err(400, "source must be simplefin or plaid", None));
+    };
+    // The bank key's copies are locked by the browser only: the web server never sees a recovery code.
+    if platform::setup::KEY_REQUESTS.contains(&kind) && !(body.contains_key("sealed") && !body.contains_key("plain")) {
+        return Err(link_err(400, "your browser must lock this itself; open Plainbook over https", None));
+    }
+    let plain = match (body.get("sealed"), body.get("plain")) {
+        (Some(sealed), None) => {
+            platform::setup::check(sealed).map_err(|(status, msg)| link_err(status, msg, None))?;
+            None
+        }
+        (None, Some(Value::Object(keys)))
+            if keys.len() <= 8 && keys.values().all(|v| v.as_str().is_some_and(|s| s.len() <= 4096)) =>
+        {
+            Some(keys.clone())
+        }
+        _ => return Err(link_err(400, "send the keys sealed, or as plain text to seal on the server", None)),
+    };
+    let h = helper(ctx)?;
+    if h["running"] != Value::Bool(true) {
+        return Err(link_err(503, NOT_RUNNING, None));
+    }
+    if h["sources"][kind] == "env" {
+        return Err(link_err(409, "set by server settings", None));
+    }
+    let dir = ctx.cfg.data_dir.join("link");
+    let waiting = |n: &str| {
+        n.strip_prefix(".claimed-")
+            .or_else(|| n.strip_prefix("setup-").and_then(|rest| rest.strip_suffix(".json")))
+            .is_some_and(|id| setup_name(id).is_some())
+    };
+    let pending = std::fs::read_dir(&dir)
+        .map_or(0, |entries| entries.flatten().filter(|e| e.file_name().to_str().is_some_and(waiting)).count());
+    if pending >= platform::setup::MAX_PENDING {
+        return Err(link_err(429, "Too many keys are waiting for the sync helper. Try again in a minute.", None));
+    }
+    let (sealed, by) = match plain {
+        None => (body["sealed"].clone(), "browser"),
+        Some(mut keys) => {
+            if !keys.contains_key("nonce") {
+                keys.insert("nonce".into(), h["nonce"].clone());
+            }
+            let text = Value::Object(keys).to_string();
+            if text.len() > platform::setup::MAX_PLAIN {
+                return Err(link_err(413, "the keys are too large", None));
+            }
+            let public = h["public_key"].as_str().unwrap_or("");
+            (platform::setup::seal(public, &text).map_err(|_| link_err(503, NOT_RUNNING, None))?, "server")
+        }
+    };
+    let id = crate::auth::random_hex(16);
+    write_link(ctx, &format!("setup-{id}.json"),
+        &json!({"id": id, "source": kind, "sealed": sealed, "sealed_by": by, "requested_at": hub_store::hubdb::now()}))?;
+    Ok((202, json!({"id": id, "source": kind, "state": "waiting", "sealed_by": by, "error": null})))
+}
+
+/// Where a setup request stands: waiting for the helper, done, or failed with a plain reason.
+pub fn setup_status(ctx: &Ctx, id: &str) -> Res {
+    let dir = ctx.cfg.data_dir.join("link");
+    let Some(name) = setup_name(id) else { return Err(link_err(404, "no such setup request", None)) };
+    let done = dir.join(format!("{name}.result.json"));
+    if let Some(result) = platform::link_job::read_json(&done) {
+        // Read once: the browser stops asking after an answer.
+        let _ = std::fs::remove_file(&done);
+        return Ok((200, json!({"id": id, "source": result["source"], "state": result["state"], "error": result["error"]})));
+    }
+    let waiting = [format!("{name}.json"), format!(".claimed-{id}")].iter().find_map(|f| platform::link_job::read_json(&dir.join(f)));
+    let Some(waiting) = waiting else {
+        return Err(link_err(404, "no such setup request", None));
+    };
+    Ok((200, json!({"id": id, "source": waiting["source"], "state": "waiting", "error": null})))
+}
+
+/// Records that the owner saved a copy of the bank key with this fingerprint.
+fn bank_key_saved(ctx: &Ctx, body: &Map<String, Value>) -> Res {
+    let h = helper(ctx)?;
+    let current = h["bank_key"]["fingerprint"].as_str();
+    if current.is_none() || body.get("fingerprint").and_then(Value::as_str) != current {
+        return Err(link_err(409, "the bank key changed; look at it again", None));
+    }
+    hub_store::hubdb::set_setting(ctx.hub, "bank_key.saved", current.unwrap_or(""))?;
+    Ok((200, helper(ctx)?))
 }
 
 fn id_ok(rid: &str) -> bool {
@@ -298,6 +410,9 @@ pub fn select<'a>(
     }
     let step: fn(&Ctx, &str, &Map<String, Value>) -> Res =
         match path.strip_prefix("/api/connections/link") {
+            None if path == "/api/connections/plan" => |ctx, _, body| save_plan(ctx, body),
+            None if path == "/api/connections/setup" => |ctx, _, body| setup(ctx, body),
+            None if path == "/api/connections/bank-key" => |ctx, _, body| bank_key_saved(ctx, body),
             Some("") => |ctx, _, body| request(ctx, body),
             Some(rest) => match rest.strip_prefix('/')?.split_once('/')? {
                 (rid, "result") if !rid.is_empty() => result,

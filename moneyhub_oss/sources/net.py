@@ -21,6 +21,13 @@ PLAID_PATHS = frozenset({
 SANDBOX_PATHS = frozenset({"/sandbox/public_token/create"})
 SIMPLEFIN_PATHS = frozenset({"/accounts"})
 SIMPLEFIN_LOOPBACK = ("127.0.0.1", "::1", "localhost")
+LOOPBACK_TEST_FLAG = "MONEYHUB_TEST_LOOPBACK_BANKS"
+
+
+def loopback_stand_ins() -> bool:
+    """Whether bank requests may go to a plain-http loopback stand-in. Only the test suites set this
+    (see platform::net::LOOPBACK_TEST_FLAG); a real install refuses plain http for bank traffic."""
+    return os.environ.get(LOOPBACK_TEST_FLAG) == "1"
 ONLY_PRODUCTS = ["transactions"]
 PRODUCT_FIELDS = {"/link/token/create": "products", "/sandbox/public_token/create": "initial_products"}
 EXTRA_PRODUCT_FIELDS = ("required_if_supported_products", "optional_products",
@@ -57,6 +64,8 @@ def plaid_base(env: str) -> str:
         raise Refused(f"unknown Plaid env {env!r}")
     test = os.environ.get(TEST_URL_ENV)
     if test:
+        if not loopback_stand_ins():
+            raise Refused(f"{TEST_URL_ENV} is a test setting; it is refused unless {LOOPBACK_TEST_FLAG}=1")
         if env != "sandbox":
             raise Refused(f"{TEST_URL_ENV} is only honoured in sandbox")
         parts = urllib.parse.urlsplit(test)
@@ -140,7 +149,7 @@ def simplefin_parts(access_url: str) -> tuple[str, str]:
     host = parts.hostname or ""
     if parts.scheme not in ("https", "http") or parts.query or parts.fragment or not parts.path:
         raise Refused("the SimpleFIN access URL must be https with a path")
-    if parts.scheme == "http" and host not in SIMPLEFIN_LOOPBACK:
+    if parts.scheme == "http" and (host not in SIMPLEFIN_LOOPBACK or not loopback_stand_ins()):
         raise Refused("SimpleFIN credentials must travel over https")
     if not parts.username or not parts.password:
         raise Refused("the SimpleFIN access URL carries no user and password")
@@ -155,7 +164,7 @@ def simplefin_claim(claim_url: str) -> str:
     if (parts is None or parts.scheme not in ("https", "http") or parts.query or parts.fragment
             or not parts.path or parts.username or parts.password):
         raise Refused("the SimpleFIN setup token does not name a claim URL")
-    if parts.scheme == "http" and parts.hostname not in SIMPLEFIN_LOOPBACK:
+    if parts.scheme == "http" and (parts.hostname not in SIMPLEFIN_LOOPBACK or not loopback_stand_ins()):
         raise Refused("the SimpleFIN setup token must be redeemed over https")
     status, raw = _send("POST", claim_url, b"", {"Content-Length": "0"})
     if status != 200:

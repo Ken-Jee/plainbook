@@ -112,7 +112,7 @@ class Admin(AgentCase):
     def test_the_agents_page_is_served_and_uses_text_not_inner_html(self):
         st, body, headers = self.req("GET", "/agents")
         self.assertEqual(st, 200)
-        self.assertIn(b"Agent access", body)
+        self.assertIn(b"AI assistants", body)
         self.assertTrue(headers["content-type"].startswith("text/html"))
         self.assertIn("content-security-policy", headers)
         st, script, headers = self.req("GET", "/agents.js")

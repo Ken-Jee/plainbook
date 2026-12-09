@@ -194,6 +194,59 @@ fn project(hub: &Connection, recurring: &mut [Value], listed: &mut [Value], txns
     Ok(Projected { proj, pay, days, n, drifts, rule_rows })
 }
 
+/// The bills the app shows: detected series with your marks applied, matched to your bill list.
+/// The app (`data`) and the agent tool list_bills both use this.
+pub fn project_bills(
+    mut recurring: Vec<Value>,
+    tv: &[Tx],
+    marks: &FastIndexMap<String, Value>,
+    bill_rows: &[Value],
+    as_of: Day,
+) -> Result<(Vec<Value>, bills::BillsRecon), Error> {
+    for r in recurring.iter_mut() {
+        let m = marks.get(r.s("series_key"));
+        let o = py::obj_mut(r);
+        let status = match m {
+            Some(m) if m.t("status") => m.at("status").clone(),
+            _ => Value::Null,
+        };
+        o.insert("status".into(), status);
+        o.insert("note".into(), m.map_or(Value::Null, |m| m.at("note").clone()));
+        let cancelled = match m {
+            Some(m) if m.at("status").as_str() == Some("cancelled") => {
+                if m.t("cancelled_on") { m.at("cancelled_on").clone() } else { json!(py::head(m.s("updated_at"), 10)) }
+            }
+            _ => Value::Null,
+        };
+        let after = py::truthy(&cancelled) && o.s("last_seen") > py::head(cancelled.as_str().unwrap_or(""), 10);
+        o.insert("cancelled_at".into(), cancelled);
+        o.insert("charged_after_cancel".into(), json!(after));
+        if let Some(m) = m.filter(|m| m.at("kind").as_str().is_some_and(|k| bills::BILL_KINDS.contains(&k))) {
+            let detected = o.get("kind").cloned().unwrap_or(Value::Null);
+            o.insert("detected_kind".into(), detected);
+            o.insert("kind".into(), m.at("kind").clone());
+        }
+        let counted = engine::counts_as_due(r);
+        py::obj_mut(r).insert("counted".into(), json!(counted));
+    }
+    recurring.retain(|r| r.at("status").as_str() != Some("dismiss"));
+    let mut merchant_text: py::FastIndexMap<String, String> = py::FastIndexMap::default();
+    for t in tv {
+        let mk = t.merchant_key_v.as_str().map_or_else(|| value_str(t.merchant_key_v).into(), std::borrow::Cow::Borrowed);
+        if !merchant_text.contains_key(mk.as_ref()) {
+            let text = format!("{} {} {}", value_str(t.v.at("merchant")), t.targets.name, t.targets.merchant_name);
+            merchant_text.insert(mk.into_owned(), text);
+        }
+    }
+    let mut recon_bills = bills::reconcile_bills(bill_rows, &recurring, &merchant_text)?;
+    bills::apply_keyed(&mut recon_bills, &mut recurring, tv, &merchant_text, as_of)?;
+    for r in recurring.iter_mut() {
+        let counted = engine::counts_as_due(r);
+        py::obj_mut(r).insert("counted".into(), json!(counted));
+    }
+    Ok((recurring, recon_bills))
+}
+
 pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Result<Value, Error> {
     let (hub, money) = (stores.hub, stores.money);
     let tax = Taxonomy::new(rows(hub, "SELECT * FROM taxonomy ORDER BY sort, label", [])?);
@@ -237,50 +290,10 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
             Cow::Owned(v) => Tx::new(v),
         })
         .collect();
-    let (mut recurring, recurring_members) = engine::detect_with_members(&mv, as_of)?;
+    let (recurring, recurring_members) = engine::detect_with_members(&mv, as_of)?;
     let marks = keyed(rows(hub, "SELECT * FROM recurring_marks", [])?, "series_key");
-    for r in recurring.iter_mut() {
-        let m = marks.get(r.s("series_key"));
-        let o = py::obj_mut(r);
-        let status = match m {
-            Some(m) if m.t("status") => m.at("status").clone(),
-            _ => Value::Null,
-        };
-        o.insert("status".into(), status);
-        o.insert("note".into(), m.map_or(Value::Null, |m| m.at("note").clone()));
-        let cancelled = match m {
-            Some(m) if m.at("status").as_str() == Some("cancelled") => {
-                if m.t("cancelled_on") { m.at("cancelled_on").clone() } else { json!(py::head(m.s("updated_at"), 10)) }
-            }
-            _ => Value::Null,
-        };
-        let after = py::truthy(&cancelled) && o.s("last_seen") > py::head(cancelled.as_str().unwrap_or(""), 10);
-        o.insert("cancelled_at".into(), cancelled);
-        o.insert("charged_after_cancel".into(), json!(after));
-        if let Some(m) = m.filter(|m| m.at("kind").as_str().is_some_and(|k| bills::BILL_KINDS.contains(&k))) {
-            let detected = o.get("kind").cloned().unwrap_or(Value::Null);
-            o.insert("detected_kind".into(), detected);
-            o.insert("kind".into(), m.at("kind").clone());
-        }
-        let counted = engine::counts_as_due(r);
-        py::obj_mut(r).insert("counted".into(), json!(counted));
-    }
-    recurring.retain(|r| r.at("status").as_str() != Some("dismiss"));
-    let mut merchant_text: py::FastIndexMap<String, String> = py::FastIndexMap::default();
-    for t in &tv {
-        let mk = t.merchant_key_v.as_str().map_or_else(|| value_str(t.merchant_key_v).into(), std::borrow::Cow::Borrowed);
-        if !merchant_text.contains_key(mk.as_ref()) {
-            let text = format!("{} {} {}", value_str(t.v.at("merchant")), t.targets.name, t.targets.merchant_name);
-            merchant_text.insert(mk.into_owned(), text);
-        }
-    }
     let bill_rows = rows(hub, "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id", [])?;
-    let mut recon_bills = bills::reconcile_bills(&bill_rows, &recurring, &merchant_text)?;
-    bills::apply_keyed(&mut recon_bills, &mut recurring, &tv, &merchant_text, as_of)?;
-    for r in recurring.iter_mut() {
-        let counted = engine::counts_as_due(r);
-        py::obj_mut(r).insert("counted".into(), json!(counted));
-    }
+    let (mut recurring, mut recon_bills) = project_bills(recurring, &tv, &marks, &bill_rows, as_of)?;
     let stmt_rows = statements::load(hub)?;
     statements::attach(&mut recon_bills.bills, &stmt_rows)?;
     let stmt_nt = statements::not_tracked(hub)?;

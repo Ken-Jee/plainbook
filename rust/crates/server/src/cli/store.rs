@@ -96,64 +96,31 @@ pub fn paydays(hub: &mut Hub, a: &Ns) -> Run {
 }
 
 const COST_SETTING: &str = "plaid.cost";
-const TRIAL_ITEMS: i64 = 10;
-
-fn recorded_plan(conn: &Connection) -> Result<Option<Map<String, Value>>, Stop> {
-    let Some(raw) = get_setting(conn, COST_SETTING)?.filter(|r| !r.is_empty()) else { return Ok(None) };
-    let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(&raw) else { return Ok(None) };
-    if !matches!(rec.s("plaid_plan"), "trial" | "paid") || !rec.at("recorded_at").is_string() {
-        return Ok(None);
-    }
-    match rec.at("production_items_used").as_i64() {
-        Some(u) if (0..=1000).contains(&u) => Ok(Some(rec)),
-        _ => Ok(None),
-    }
-}
-
-fn add_bank(hub: &Hub) -> Result<(bool, bool, String), Stop> {
-    let Some(rec) = recorded_plan(&hub.hub)? else {
-        return Ok((false, false, "Cost not confirmed yet: your Plaid plan and how many bank connections it has used are not recorded, so Add a \
-                                   bank stays off. Adding accounts at a bank you already connected is free.".into()));
-    };
-    let envs = rows(&hub.money.conn, "SELECT env FROM items ORDER BY institution_name, item_id", [])?;
-    let store_items = envs.iter().filter(|r| r.at("env").as_str() == Some("production")).count() as i64;
-    let added: i64 = hub.hub.query_row(
-        "SELECT count(*) FROM link_requests WHERE mode='add_bank' AND state='done' AND requested_at > ?",
-        [rec.s("recorded_at")],
-        |r| r.get(0),
-    )?;
-    let used = (rec.i("production_items_used") + added).max(store_items);
-    Ok(match rec.s("plaid_plan") {
-        "trial" if used < TRIAL_ITEMS => (true, true, format!(
-            "Free on your Plaid Trial plan; uses 1 of {TRIAL_ITEMS} bank connections ({used} used; lifetime, removing one \
-             does not free a slot). After that, Plaid's paid plan bills each bank monthly at a price shown only in the Plaid dashboard.")),
-        "trial" => (true, false, format!(
-            "All {TRIAL_ITEMS} Trial connections are used: a new bank needs Plaid's paid plan, billed monthly per bank \
-             at a price shown only in the Plaid dashboard. That is your decision, outside this app.")),
-        _ => (true, true, "Plaid bills each bank connection monthly on your paid plan, at the price shown in your Plaid dashboard. \
-                           This adds one more.".into()),
-    })
-}
 
 pub fn plaid_cost(hub: &mut Hub, a: &Ns) -> Run {
     if let Some(plan) = s(a, "plan") {
-        let used = a.get("items_used").and_then(|v| v.int());
-        let Some(used) = used.filter(|u| (0..=1000).contains(u)) else {
-            println!("STOP: --items-used N is required: the lifetime Production Items your Plaid dashboard shows");
-            return Ok(1);
+        let used = match a.get("items_used").and_then(|v| v.int()) {
+            None if plan != "trial" => 0,
+            Some(u) if (0..=1000).contains(&u) => u as i64,
+            _ => {
+                println!("STOP: --items-used N is required: the lifetime Production Items your Plaid dashboard shows");
+                return Ok(1);
+            }
         };
-        let v = json!({"plaid_plan": plan, "production_items_used": used as i64, "recorded_at": now()});
+        let v = views::status::plan_record(plan, used, &now()).ok_or_else(|| Stop(format!("ValueError: {plan}")))?;
         set_setting(&hub.hub, COST_SETTING, &dumps(&v))?;
     } else if on(a, "clear") {
         hub.hub.execute("DELETE FROM settings WHERE key=?", [COST_SETTING])?;
     }
-    let (confirmed, available, text) = add_bank(hub)?;
-    let rec = if confirmed {
-        format!("recorded {}", recorded_plan(&hub.hub)?.map_or("null".into(), |r| dumps(&Value::Object(r))))
-    } else {
-        "not confirmed".into()
+    let ctx = hub.ctx(crate::hub::today_fail()?);
+    let items = rows(&hub.money.conn, "SELECT env FROM items", [])?;
+    let served = views::status::current_cost(&ctx, &items)?["add_bank"].clone();
+    let rec = match views::status::recorded_plan(&ctx)? {
+        Some(r) => format!("recorded {}", dumps(&r)),
+        None => "no plan recorded".into(),
     };
-    println!("plaid cost: {rec}; Add a bank {}: {text}", if available { "on" } else { "off" });
+    let available = served["available"] == Value::Bool(true);
+    println!("plaid cost: {rec}; Add a bank {}: {}", if available { "on" } else { "off" }, served.s("text"));
     Ok(0)
 }
 
@@ -305,7 +272,7 @@ pub fn import_staged(hub: &mut Hub, a: &Ns) -> Run {
     match payload.get("settings") {
         Some(Value::Object(m)) => {
             for (k, v) in m {
-                if k == "plaid.cost" {
+                if k == "plaid.cost" || k.starts_with("auth.") {
                     continue;
                 }
                 if setting_unset(k)? {

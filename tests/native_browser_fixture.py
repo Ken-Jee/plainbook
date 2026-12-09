@@ -21,7 +21,10 @@ def ensure_native(cls):
     env = {k: v for k, v in os.environ.items() if not k.startswith('MONEYHUB_')}
     env.update(MONEYHUB_BANK_DB=str(cfg.bank_db), MONEYHUB_DATA_DIR=str(cfg.data_dir),
                MONEYHUB_NO_AUTH='1', MONEYHUB_NOTIFIER='none', MONEYHUB_TODAY=cls._native_today,
-               MONEYHUB_STATIC=str(Path(__file__).resolve().parents[1]/'moneyhub_oss/static'))
+               MONEYHUB_STATIC=str(Path(__file__).resolve().parents[1]/'moneyhub_oss/static'),
+               MONEYHUB_HELPER_DIR=str(Path(cls.tmp.name)/'helper'))
+    if getattr(cfg, 'link_helper_env', None):
+        env['MONEYHUB_LINK_HELPER'] = cfg.link_helper_env
     port = urllib.parse.urlsplit(cls.base).port
     with (Path(cls.tmp.name)/'native-server.log').open('a') as log:
         cls._native_process = subprocess.Popen([binary, 'serve', '--bind', '127.0.0.1', '--port', str(port)], env=env, stdout=log, stderr=log)

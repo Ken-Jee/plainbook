@@ -7,7 +7,7 @@ from tests.test_browser_ux import _Server, _available, sync_playwright
 TABS = [("dashboard", "Home"), ("spending", "Spending"), ("recurring", "Bills"), ("transactions", "Activity"), ("more", "More")]
 OLD = [("#/home", "#/dashboard", "dashboard"), ("#/bills?view=subs", "#/recurring?view=subs", "recurring"),
        ("#/spend?view=plan", "#/spending?view=plan", "spending"), ("#/activity?q=taco", "#/transactions?q=taco", "transactions"),
-       ("#/accounts", "#/more", "more"), ("#/category?id=groceries", "#/category?id=groceries", "spending")]
+       ("#/accounts", "#/networth", "more"), ("#/more?period=3m", "#/networth?period=3m", "more"), ("#/category?id=groceries", "#/category?id=groceries", "spending")]
 
 
 class _Shell:
@@ -120,7 +120,7 @@ class _Shell:
             text = page.inner_text("#asof")
             self.assertNotIn("\u202f", text); self.assertNotIn("\u00a0", text)
             asof = page.get_attribute("#asof", "aria-label")
-            self.assertRegex(asof, r"^(Up to date|Not refreshed today|Bank sync problem|Bank sync running|Offline), (showing )?bank data from .+\. Opens settings$")
+            self.assertRegex(asof, r"^(Up to date|Not refreshed today|Bank sync problem|Bank sync running|Offline), (showing )?bank data from .+\. Shows sync status$")
             self.assertEqual(page.get_attribute("#asof", "title"), asof)
             ck = page.get_attribute("#checks-badge", "aria-label")
             self.assertRegex(ck, r"^(Totals match your bank|A total doesn't match your bank|Totals not checked against your bank yet)\. Opens the numbers check$")

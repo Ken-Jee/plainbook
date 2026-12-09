@@ -125,7 +125,7 @@ class ShorthandTest(unittest.TestCase):
         table = self.run_short("due", "7")
         self.assertEqual(table.returncode, 0, table.stderr)
         self.assertIn("DUE", table.stdout)
-        self.assertIn("Electricity Sunshine", table.stdout)
+        self.assertIn("Cellwave Wireless", table.stdout)
         body = self.payload(self.run_short("due", "7", "--json"))
         self.assertGreaterEqual(body["count"], 1)
         self.assertEqual(body["from"], AS_OF.isoformat())
@@ -135,6 +135,17 @@ class ShorthandTest(unittest.TestCase):
             self.assertIn(item["due_on"], window)
             for key, value in expected[item["id"]].items():
                 self.assertEqual(item[key], value)
+
+    def test_list_bills_matches_the_apps_bills(self):
+        app = self.hub.recurring()
+        body = self.agent("list_bills", {})
+        bank = sorted(r["series_key"] for r in app["series"]
+                      if r["kind"] in ("bill", "debt_payment") and r["active"] and r["counted"])
+        self.assertEqual(sorted(b["id"] for b in body["bills"] if b["origin"] == "bank"), bank)
+        self.assertTrue(any(b["origin"] == "list" for b in body["bills"]))
+        self.assertEqual(body["monthly_cents"], app["summary"]["bills_total"]["monthly_cents"], "the agent sees the app's one bills total")
+        for b in body["bills"]:
+            self.assertTrue(b["cadence"] and b["next_date"], b)
 
     def test_subs_table_and_agent_json(self):
         table = self.run_short("subs")

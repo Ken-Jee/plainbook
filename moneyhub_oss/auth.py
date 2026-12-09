@@ -153,3 +153,61 @@ class Lockout:
 
     def reset(self) -> None:
         self.conn.execute("DELETE FROM login_attempts")
+
+
+# First run: with no password in the server's settings, the first visitor creates one in the app. To stop
+# someone else who reaches a fresh server first from claiming it, they must also enter a one-time setup
+# code the server prints at start (`moneyhub setup-code` makes a new one). Only a hash of the code is kept,
+# in the data folder (see server::first_run in Rust).
+APP_PASSWORD_SETTING = "auth.app_password"
+SETUP_CODE_FILE = "setup-code.json"
+CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # 32 symbols: no 0/O, 1/I
+SETUP_CODE_LEN = 12  # 60 bits; guesses are rate-limited like sign-in
+
+
+def group(code: str, size: int = 4) -> str:
+    return "-".join(code[i:i + size] for i in range(0, len(code), size))
+
+
+def normalize_code(text) -> str:
+    return "".join(c for c in str(text or "") if c.isascii() and c.isalnum()).upper()
+
+
+def _code_digest(code: str) -> str:
+    return hashlib.sha256(b"plainbook setup code v1:" + normalize_code(code).encode()).hexdigest()
+
+
+def make_setup_code(data_dir) -> str:
+    """A fresh setup code, replacing any earlier one. Returned grouped (XXXX-XXXX-XXXX) for showing once."""
+    import json
+    import os
+    from pathlib import Path
+    code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(SETUP_CODE_LEN))
+    folder = Path(data_dir)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = folder / f".{SETUP_CODE_FILE}.{secrets.token_hex(4)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"sha256": _code_digest(code), "made_at": _iso(time.time())}, fh)
+    os.replace(tmp, folder / SETUP_CODE_FILE)
+    return group(code)
+
+
+def check_setup_code(data_dir, code) -> bool:
+    from pathlib import Path
+    from .connections import read_json
+    saved = read_json(Path(data_dir) / SETUP_CODE_FILE) or {}
+    want = saved.get("sha256")
+    given = _code_digest(code if isinstance(code, str) else "")
+    return isinstance(want, str) and len(normalize_code(code if isinstance(code, str) else "")) == SETUP_CODE_LEN \
+        and hmac.compare_digest(given, want)
+
+
+def clear_setup_code(data_dir) -> None:
+    from pathlib import Path
+    (Path(data_dir) / SETUP_CODE_FILE).unlink(missing_ok=True)
+
+
+def configured(cfg) -> bool:
+    """A sign-in set in the server's own settings; it always wins over a password made in the app."""
+    return bool(cfg.no_auth or cfg.password or cfg.password_hash or cfg.pin)

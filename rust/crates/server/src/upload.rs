@@ -95,7 +95,7 @@ impl Authority {
     }
 }
 
-async fn receive(mut body: Body, length: usize, mime: &str, inbox: &Path) -> std::io::Result<Got> {
+async fn receive(body: Body, length: usize, mime: &str, inbox: &Path) -> std::io::Result<Got> {
     hub_store::hubdb::private_dir(inbox)?;
     let name = format!("{}.part", crate::auth::random_hex(16));
     let tmp = inbox.join(&name);
@@ -104,45 +104,17 @@ async fn receive(mut body: Body, length: usize, mime: &str, inbox: &Path) -> std
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    let mut h = Sha256::new();
-    let (mut got, mut head) = (0usize, Vec::with_capacity(12));
-    let res: std::io::Result<Option<(u16, &'static str)>> = async {
-        while got < length {
-            let frame = match tokio::time::timeout(Duration::from_secs(120), body.frame()).await {
-                Err(_) => return Ok(Some((408, "upload timed out"))),
-                Ok(None) | Ok(Some(Err(_))) => return Ok(Some((400, "upload cut short"))),
-                Ok(Some(Ok(fr))) => fr,
-            };
-            let Ok(chunk) = frame.into_data() else {
-                continue;
-            };
-            let chunk = &chunk[..chunk.len().min(length - got)];
-            if head.len() < 12 {
-                head.extend_from_slice(&chunk[..chunk.len().min(12 - head.len())]);
-                if (head.len() >= 12 || got + chunk.len() >= length) && !magic_ok(mime, &head) {
-                    return Ok(Some((415, "the file is not the type it says")));
-                }
-            }
-            got += chunk.len();
-            tokio::task::block_in_place(|| {
-                h.update(chunk);
-                f.write_all(chunk)
-            })?;
-        }
-        Ok(None)
-    }
-    .await;
-    match res {
-        Ok(None) => {
+    match stream(body, length, 12, |head| magic_ok(mime, head), &mut f).await {
+        Ok(Ok(sha)) => {
             if mime == "image/jpeg" {
                 if let Err(e) = tokio::task::block_in_place(|| strip_file(&tmp)) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
             }
-            Ok(Got::Ok(name, crate::auth::hex(&h.finalize())))
+            Ok(Got::Ok(name, sha))
         }
-        Ok(Some((s, m))) => {
+        Ok(Err((s, m))) => {
             let _ = std::fs::remove_file(&tmp);
             Ok(Got::Fail(s, m))
         }
@@ -151,6 +123,42 @@ async fn receive(mut body: Body, length: usize, mime: &str, inbox: &Path) -> std
             Err(e)
         }
     }
+}
+
+/// Copies exactly `length` bytes of an upload into `f`, refusing it when its first `head_len` bytes
+/// fail `ok`. Returns the SHA-256 of what was written, or the status and message to answer with.
+pub(crate) async fn stream(
+    mut body: Body,
+    length: usize,
+    head_len: usize,
+    ok: impl Fn(&[u8]) -> bool,
+    f: &mut std::fs::File,
+) -> std::io::Result<Result<String, (u16, &'static str)>> {
+    let mut h = Sha256::new();
+    let (mut got, mut head) = (0usize, Vec::with_capacity(head_len));
+    while got < length {
+        let frame = match tokio::time::timeout(Duration::from_secs(120), body.frame()).await {
+            Err(_) => return Ok(Err((408, "upload timed out"))),
+            Ok(None) | Ok(Some(Err(_))) => return Ok(Err((400, "upload cut short"))),
+            Ok(Some(Ok(fr))) => fr,
+        };
+        let Ok(chunk) = frame.into_data() else {
+            continue;
+        };
+        let chunk = &chunk[..chunk.len().min(length - got)];
+        if head.len() < head_len {
+            head.extend_from_slice(&chunk[..chunk.len().min(head_len - head.len())]);
+            if (head.len() >= head_len || got + chunk.len() >= length) && !ok(&head) {
+                return Ok(Err((415, "the file is not the type it says")));
+            }
+        }
+        got += chunk.len();
+        tokio::task::block_in_place(|| {
+            h.update(chunk);
+            f.write_all(chunk)
+        })?;
+    }
+    Ok(Ok(crate::auth::hex(&h.finalize())))
 }
 
 /// Rewrites an uploaded JPEG without its metadata (EXIF with GPS location, XMP, IPTC), keeping
@@ -262,7 +270,7 @@ fn marker(data_dir: &Path, stamp: &str) -> std::io::Result<()> {
     writeln!(f, "{stamp}")
 }
 
-async fn locked<T: Send + 'static>(
+pub(crate) async fn locked<T: Send + 'static>(
     app: &Arc<App>,
     f: impl FnOnce(&App) -> T + Send + 'static,
 ) -> Option<T> {

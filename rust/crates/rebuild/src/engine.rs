@@ -14,6 +14,8 @@ pub const CADENCES: [(&str, i64, i64); 5] =
 pub const SUBSCRIPTION_ROLES: [&str; 2] = ["subscription", "discretionary"];
 pub const BILL_ROLES: [&str; 1] = ["fixed"];
 pub const BILL_LIKE_ROLES: [&str; 3] = ["fixed", "subscription", "debt"];
+/// A single flexible charge this size, or a fifth of a typical month's flexible spending if more, is a one-off.
+const ONE_OFF_FLOOR_CENTS: i64 = 20000;
 pub const FLEX_ROLES: [&str; 4] = ["essential", "discretionary", "fees", "unsorted"];
 pub const SILENT_STATUSES: [&str; 2] = ["notbill", "cancelled"];
 pub const ROLL_BACK_CADENCES: [&str; 2] = ["semimonthly", "monthly"];
@@ -746,14 +748,71 @@ pub fn project(series: &[Value], rules: &[Value], as_of: Day, horizon: Day) -> R
 
 
 static NOISE: std::sync::LazyLock<py::Re> = std::sync::LazyLock::new(|| {
-    py::Re::new(r"(?i)\b(pos|debit|credit|card|purchase|ach|pmt|autopay|billpay|dir dep|web|tst|sq|dd|ppd|ccd|des|id|online|recurring|xfer)\b")
+    py::Re::new(r"(?i)\b(pos|debit|credit|card|purchase|ach|pmt|autopay|billpay|dir dep|web|tst|sq|dd|ppd|ccd|des|id|online|recurring|xfer|pending|www|com)\b")
 });
 static STORE_NO: std::sync::LazyLock<py::Re> =
-    std::sync::LazyLock::new(|| py::Re::new(r"[#*]\s*\w+|\b\d{3,}\b|\b[A-Z]{2}\s*\d{5}\b"));
+    std::sync::LazyLock::new(|| py::Re::new(r"[#*]\s*\w+|\+?\b\d{3,}\b|\b[A-Z]{2}\s*\d{5}\b"));
 static DATES: std::sync::LazyLock<py::Re> = std::sync::LazyLock::new(|| py::Re::new(r"\b\d{1,2}/\d{1,2}(/\d{2,4})?\b"));
 static MULTI: std::sync::LazyLock<py::Re> = std::sync::LazyLock::new(|| py::Re::new(r"[\s\-_.,]+"));
 static NON_KEY: std::sync::LazyLock<py::Re> = std::sync::LazyLock::new(|| py::Re::new(r"[^a-z0-9 ]"));
-const SMALL: [&str; 12] = ["and", "of", "the", "to", "from", "for", "at", "a", "an", "in", "on", "by"];
+pub(crate) const SMALL: [&str; 12] = ["and", "of", "the", "to", "from", "for", "at", "a", "an", "in", "on", "by"];
+const STATES: [&str; 51] = ["AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA",
+    "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD",
+    "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY"];
+
+pub fn sort_words(text: &str) -> Vec<String> {
+    let mut s = String::with_capacity(text.len());
+    for c in text.to_lowercase().chars() {
+        match c {
+            '\'' | '\u{2019}' | '&' => {}
+            'a'..='z' | '0'..='9' => s.push(c),
+            _ => s.push(' '),
+        }
+    }
+    s.split_whitespace().map(str::to_string).collect()
+}
+
+struct SortTable {
+    phrases: HashMap<String, (usize, String, Option<String>)>,
+    longest: usize,
+}
+
+static SORT_TABLE: std::sync::LazyLock<SortTable> = std::sync::LazyLock::new(|| {
+    let data: Value = serde_json::from_str(include_str!("../../../../moneyhub_oss/builtin_sort.json")).expect("builtin sort list");
+    let mut phrases: HashMap<String, (usize, String, Option<String>)> = HashMap::new();
+    for g in data.at("groups").as_array().into_iter().flatten() {
+        let cat = g.s("category").to_string();
+        let named = g.at("merchants").as_object().into_iter().flatten().map(|(n, ps)| (Some(n.clone()), ps));
+        for (name, ps) in named.chain([(None, g.at("keywords"))]) {
+            for p in ps.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let next = phrases.len();
+                phrases.entry(p.to_string()).or_insert_with(|| (next, cat.clone(), name.clone()));
+            }
+        }
+    }
+    let longest = phrases.keys().map(|p| p.split(' ').count()).max().unwrap_or(0);
+    SortTable { phrases, longest }
+});
+
+pub fn builtin_match(text: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let table = &*SORT_TABLE;
+    let words = sort_words(text);
+    for n in (1..=table.longest.min(words.len())).rev() {
+        if let Some(e) = words.windows(n).filter_map(|w| table.phrases.get(&w.join(" "))).min_by_key(|e| e.0) {
+            return Some((e.1.as_str(), e.2.as_deref()));
+        }
+    }
+    None
+}
+
+fn builtin_pick(hit: Option<&str>, inflow: bool, tax: &Taxonomy) -> Option<String> {
+    let cat = tax.normalise(Some(hit?));
+    (cat != "other" && (!inflow || tax.role(&cat) == "transfer")).then_some(cat)
+}
+
+pub fn builtin_category(name: Option<&str>, merchant_name: Option<&str>, inflow: bool, tax: &Taxonomy) -> Option<String> {
+    builtin_pick(builtin_match(&format!("{} {}", name.unwrap_or(""), merchant_name.unwrap_or(""))).map(|h| h.0), inflow, tax)
+}
 
 pub fn clean_merchant(name: Option<&str>, merchant_name: Option<&str>) -> String {
     if let Some(m) = merchant_name
@@ -761,6 +820,9 @@ pub fn clean_merchant(name: Option<&str>, merchant_name: Option<&str>) -> String
             return py::strip(m).to_string();
         }
     let name = name.unwrap_or("");
+    if let Some((_, Some(n))) = builtin_match(name) {
+        return n.to_string();
+    }
     let mut s = match name.split_once('*') {
         Some((_, tail)) if tail.chars().count() > 3 => tail.to_string(),
         _ => name.to_string(),
@@ -772,8 +834,12 @@ pub fn clean_merchant(name: Option<&str>, merchant_name: Option<&str>) -> String
     if s.is_empty() {
         s = py::strip(name).to_string();
     }
+    let mut words: Vec<&str> = s.split(' ').collect();
+    if words.len() > 1 && words.last().is_some_and(|w| STATES.contains(w)) {
+        words.pop();
+    }
     let mut out: Vec<String> = Vec::new();
-    for (i, w) in s.split(' ').enumerate() {
+    for (i, w) in words.into_iter().enumerate() {
         let lw = w.to_lowercase();
         if i > 0 && SMALL.contains(&lw.as_str()) {
             out.push(lw);
@@ -852,7 +918,7 @@ pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Val
         .map(|t|((t.s("account_id").to_owned(),t.s("pending_transaction_id").to_owned()),t.s("transaction_id").to_owned())).collect();
     let rules: Vec<Rule> = rules.iter().map(Rule::new).collect();
     let edits: HashMap<&str, MerchantEdit> = merchants.iter().map(|(k, r)| (k.as_str(), MerchantEdit::new(r, tax))).collect();
-    type Named<'e> = (String, String, Option<&'e MerchantEdit>, Option<&'e MerchantEdit>);
+    type Named<'e> = (String, String, Option<&'e MerchantEdit>, Option<&'e MerchantEdit>, Option<(&'static str, Option<&'static str>)>);
     let mut names: HashMap<(Option<&str>, Option<&str>), Named> = HashMap::new();
     let mut plaid: HashMap<(Option<&str>, Option<&str>), String> = HashMap::new();
     let mut picker = py::Picker::new([
@@ -864,17 +930,26 @@ pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Val
         .map(|t| {
             let f = picker.pick(t).map(|x| x.unwrap_or(&py::NULL));
             let (name, mname) = (f[0].as_str(), f[1].as_str());
-            let (key, label, m, m_in) = names.entry((name, mname)).or_insert_with(|| {
+            let (key, label, m, m_in, hit) = names.entry((name, mname)).or_insert_with(|| {
                 let key = merchant_key(name, mname);
                 let (m, m_in) = (edits.get(key.as_str()), edits.get(format!("{key}|in").as_str()));
-                (key, clean_merchant(name, mname), m, m_in)
+                let hit = builtin_match(&format!("{} {}", name.unwrap_or(""), mname.unwrap_or("")));
+                (key, clean_merchant(name, mname), m, m_in, hit)
             });
-            let (key, mut label, m) = (key.clone(), label.clone(), *m);
-            let m_in = if Cents(py::int_of(f[6])) > Cents::ZERO { *m_in } else { None };
+            let (key, mut label, m, hit) = (key.clone(), label.clone(), *m, *hit);
+            let inflow = Cents(py::int_of(f[6])) > Cents::ZERO;
+            let m_in = if inflow { *m_in } else { None };
             let (primary, detailed) = (f[2].as_str(), f[3].as_str());
             let mut cat = plaid.entry((primary, detailed)).or_insert_with(|| tax.normalise(Some(tax.leaf_for_plaid(primary, detailed)))).clone();
             let mut src = "plaid";
             let mut confirmed = false;
+            // A named merchant on the built-in list beats Plaid's catch-all codes (GENERAL_SERVICES_OTHER_GENERAL_SERVICES and the like).
+            let named = detailed.is_some_and(|d| d.contains("_OTHER_")) && hit.is_some_and(|h| h.1.is_some());
+            if (cat == "other" || named)
+                && let Some(guess) = builtin_pick(hit.map(|h| h.0), inflow, tax) {
+                    cat = guess;
+                    src = "builtin";
+                }
             if truthy(f[4]) {
                 cat = tax.normalise(f[4].as_str());
                 src = "entry";
@@ -1082,7 +1157,7 @@ fn price_change(items: &[&Tx]) -> Result<Value, Error> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn series(key: &str, inflow: bool, items: &[&Tx], pend: &[Day], as_of: Day, min_occ: usize, band: bool) -> Result<Option<Value>, Error> {
+pub(crate) fn series(key: &str, inflow: bool, items: &[&Tx], pend: &[Day], as_of: Day, min_occ: usize, band: bool) -> Result<Option<Value>, Error> {
     let mut items: Vec<&Tx> = items.to_vec();
     items.sort_by(|a, b| a.date.cmp(b.date));
     let uniq = uniq_dates(&items)?;
@@ -1353,6 +1428,7 @@ pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Erro
     let mut leaf_to_day: Vec<Counter> = vec![Counter::default(); months.len()];
     let mut counts: Vec<Counter<i64>> = vec![Counter::default(); months.len()];
     let (mut income, mut transfers, mut pending) = (Counter::default(), Counter::default(), Counter::default());
+    let mut cur_charges: Vec<(&str, Cents)> = Vec::new();
     for t in txns {
         let d = t.date;
         let m = month_of(d);
@@ -1372,6 +1448,9 @@ pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Erro
             }
             if t.pending {
                 bump(&mut pending, m, py::neg(amt)?)?;
+            }
+            if m == cur && amt < Cents::ZERO {
+                cur_charges.push((t.category, py::neg(amt)?));
             }
         }
     }
@@ -1432,7 +1511,20 @@ pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Erro
     let spend_total = top(&by_month[ci])?;
     let typ_total_vals: Vec<Cents> = typ_src.iter().map(|&i| top(&by_month[i])).collect::<Result<_, _>>()?;
     let typ_income: Vec<Cents> = typ_src.iter().map(|&i| get(&income, &months[i])).collect();
-    let (mut fixed_part, mut flex_part) = (Cents::ZERO, Cents::ZERO);
+    // A single charge this big is a one-off: it counts once instead of being stretched across the month
+    // (a $2,000 purchase on day 3 is not $20,000 of spending by month end).
+    let is_flex = |b: &str| OUTFLOW_ROLES.contains(&tax.role(b)) && !BILL_LIKE_ROLES.contains(&tax.role(b));
+    let typ_flex = py::sum(tax.buckets().iter().filter(|b| is_flex(b)).map(|b| node_typical.get(b).copied().flatten().unwrap_or(Cents::ZERO)))?;
+    let one_off_floor = Cents(ONE_OFF_FLOOR_CENTS.max(typ_flex.0.div_euclid(5)));
+    let (mut one_leaf, mut one_n): (Counter, Counter<i64>) = (Counter::default(), Counter::default());
+    for &(cat, c) in &cur_charges {
+        if c >= one_off_floor {
+            bump(&mut one_leaf, cat, c)?;
+            bump(&mut one_n, cat, 1)?;
+        }
+    }
+    let (one_by, one_count) = (rollup(&one_leaf, tax)?, rollup(&one_n, tax)?);
+    let (mut fixed_part, mut flex_part, mut one_off_cents, mut one_off_n) = (Cents::ZERO, Cents::ZERO, Cents::ZERO, 0i64);
     for b in tax.buckets() {
         let role = tax.role(&b);
         if !OUTFLOW_ROLES.contains(&role) {
@@ -1443,9 +1535,19 @@ pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Erro
             let typ = node_typical.get(&b).copied().flatten().unwrap_or(Cents::ZERO);
             fixed_part = py::add(fixed_part, this.max(typ))?;
         } else {
-            flex_part = py::add(flex_part, Cents(((this.0 as f64 * days as f64) / day as f64).trunc() as i64))?;
+            let one = get(&one_by, &b).min(this.max(Cents::ZERO));
+            let regular = py::sub(this, one)?;
+            flex_part = py::add(flex_part, py::add(Cents(((regular.0 as f64 * days as f64) / day as f64).trunc() as i64), one)?)?;
+            one_off_cents = py::add(one_off_cents, one)?;
+            one_off_n += one_count.get(&b).copied().unwrap_or(0);
         }
     }
+    let one_off_basis = if one_off_n != 0 {
+        format!("; {one_off_n} charge{} of {} or more ({}) counted once, not spread over the month",
+            if one_off_n > 1 { "s" } else { "" }, py::fmt_dollars(one_off_floor), py::fmt_dollars(one_off_cents))
+    } else {
+        format!("; any single charge of {} or more counts once", py::fmt_dollars(one_off_floor))
+    };
     let names = |v: &[usize]| -> Vec<String> { v.iter().map(|&i| months[i].clone()).collect() };
     let thin_names = names(&thin);
     let n_typ = typ_src.len();
@@ -1480,7 +1582,7 @@ pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Erro
             "typical": typical_basis,
             "typical_to_day": if n_typ >= 2 { format!("median of what the last {n_typ} full months had spent by day {day}") } else { "not enough full months yet".to_string() },
             "avg3": if recent3.is_empty() { "no full month yet".to_string() } else { format!("average of {} full months", recent3.len()) },
-            "projection": format!("fixed bills, subscriptions and debt payments at their typical month (or what is already paid, if more) + flexible spending so far ÷ {day} days × {days} days: an estimate"),
+            "projection": format!("fixed bills, subscriptions and debt payments at their typical month (or what is already paid, if more) + flexible spending so far ÷ {day} days × {days} days{one_off_basis}: an estimate"),
         },
     });
     let o = py::obj_mut(&mut out);

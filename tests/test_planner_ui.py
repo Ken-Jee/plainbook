@@ -579,7 +579,7 @@ class _Planner:
             self.assertEqual(errors, [])
             b.close()
 
-    def test_add_your_paycheck_in_three_taps(self):
+    def test_add_your_paycheck_by_ticking_the_deposits(self):
         pay = next(x for x in self.plan()["pay"] if x["active"])
         self.api("POST", "/api/pay-series", {"series_key": pay["key"], "active": False})
         self.hub._bump()
@@ -587,17 +587,22 @@ class _Planner:
             self.assertTrue(self.plan()["needs_pay"])
             with sync_playwright() as pw:
                 b, page, errors = self.open(pw)
-                page.wait_for_selector("[data-k=add-pay]")
-                self.assertEqual(page.get_attribute("[data-cad][aria-checked=true]", "data-cad"), "biweekly")
-                day = self.plan()["as_of"][:8] + "26"
-                page.fill("#ap-date", day)
-                page.fill("#ap-amt", "2,100")
-                page.click("[data-addpay] [type=submit]")
+                page.click("[data-k=add-pay] [data-sheet=pick-pay]")
+                rows = page.locator(".pick-row", has_text=pay["label"])
+                rows.first.wait_for()
+                self.assertTrue(page.is_disabled("#pick-save"))
+                for i in range(3):
+                    rows.nth(i).click()
+                page.wait_for_function("() => !document.querySelector('#pick-save').disabled")
+                summary = page.inner_text("#pick-sum")
+                for part in (pay["label"], "every 2 weeks", "about $", "next "):
+                    self.assertIn(part, summary)
+                page.click("#pick-save")
                 page.wait_for_selector("[data-k=add-pay]", state="detached")
                 page.wait_for_selector(".pcols")
                 q = self.plan()
                 self.assertFalse(q["needs_pay"])
-                self.assertEqual(q["columns"][0]["pay_cents"], 210000)
+                self.assertEqual(next(x for x in q["pay"] if x["active"])["key"], pay["key"], "the same payer, tracked from its deposits")
                 self.assertEqual(errors, [])
                 b.close()
         finally:
@@ -616,6 +621,132 @@ class PlannerChromium(_Planner, _Server):
 @unittest.skipUnless(_available("webkit"), "Playwright WebKit not available (set MONEYHUB_WEBKIT_EXEC)")
 class PlannerWebKit(_Planner, _Server):
     engine = "webkit"
+
+
+class _PayData:
+    """The fixture's paycheck reported as a plain transfer in, so none is set and one is found in the deposits."""
+    engine = "chromium"
+
+    @classmethod
+    def edit_bank(cls, path):
+        from tests.test_paysuggest import transfer_labelled_pay
+        transfer_labelled_pay(path)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.hub.hub.execute("DELETE FROM merchants WHERE source='model' AND category='other'")  # the fixture's stand-in model files unknowns as "other"
+        cls.hub._bump()
+
+
+class _PayFound(_PayData):
+    def test_a_paycheck_found_in_the_deposits_takes_one_tap(self):
+        found = self.api("GET", "/api/planner")["pay_suggestion"]
+        with sync_playwright() as pw:
+            b = _launch(pw, self.engine)
+            page = b.new_context(viewport={"width": 390, "height": 844}).new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(self.base + "/" + PLAN)
+            card = page.locator("[data-k=pay-found]")
+            card.wait_for()
+            self.assertEqual(page.locator("[data-k=add-pay]").count(), 0)
+            text = card.inner_text()
+            for part in ("Is this your paycheck?", "Northwind Staffing", "Every 2 weeks", "next Jun 28", money0(found["amount_cents"])):
+                self.assertIn(part, text)
+            page.click("[data-k=pay-found] [data-sheet=pick-pay]")
+            page.wait_for_selector(".pick-row")
+            ticked = page.locator(".pick-row:has(input:checked)")
+            self.assertGreater(ticked.count(), 3)
+            self.assertEqual(ticked.count(), page.locator(".pick-row", has_text="Northwind Staffing").count(), "that payer's deposits come ticked")
+            page.wait_for_function("() => !document.querySelector('#pick-save').disabled")
+            self.assertIn("Northwind Staffing · every 2 weeks", page.inner_text("#pick-sum"))
+            page.click(".sheet [data-sheet=add-pay]")
+            page.wait_for_selector(".sheet #ap-date")
+            self.assertEqual(page.input_value(".sheet #ap-date"), "2030-06-28", "by hand starts from the picks")
+            self.assertEqual(page.get_attribute(".sheet [data-cad][aria-checked=true]", "data-cad"), "biweekly")
+            page.click(".sheet [data-act=close]")
+            page.wait_for_selector(".sheet", state="detached")
+            page.click("[data-act=pay-no]")
+            page.locator("[data-k=pay-found]", has_text="Lumen Tutoring").wait_for()
+            self.assertNotIn("Northwind", card.inner_text())
+            page.click("[data-act=pay-yes]")
+            page.wait_for_selector("[data-k=pay-found]", state="detached")
+            self.assertEqual(page.locator("[data-k=pay-found]").count() + page.locator("[data-k=add-pay]").count(), 0)
+            q = self.api("GET", "/api/planner")
+            self.assertFalse(q["needs_pay"])
+            self.assertEqual(q["columns"][0]["pay_cents"], 42000)
+            self.assertIn(money0(42000), page.locator(".pcol").first.inner_text())
+            self.assertEqual(errors, [])
+            b.close()
+
+
+@unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
+class PayFoundChromium(_PayFound, _Server):
+    pass
+
+
+class _PayHome(_PayData):
+    def test_home_asks_for_the_paycheck_first_and_the_rest_waits(self):
+        self.assertTrue(self.api("GET", "/api/planner")["needs_pay"])  # also starts the native server when one is under test
+        with sync_playwright() as pw:
+            b = _launch(pw, self.engine)
+            page = b.new_context(viewport={"width": 390, "height": 844}).new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(self.base + "/#/dashboard")
+            card = page.locator("[data-k=pay-found]")
+            card.wait_for()
+            self.assertLess(card.bounding_box()["y"], page.locator("[data-k=balance]").bounding_box()["y"], "the question comes first on Home")
+            text = card.inner_text()
+            for part in ("Is this your paycheck?", "Northwind Staffing", "Every 2 weeks", "Yes, it's my pay", "No", "Pick them myself"):
+                self.assertIn(part, text)
+            self.assertNotIn("Deposit", text)
+            waiting = page.locator(".card.action", has_text="to confirm")
+            self.assertEqual(waiting.count(), 0, "one question at a time")
+            self.assertIn("Check these", page.locator(".db-more").inner_text(), "what waits stays one tap away")
+
+            page.click("[data-k=pay-found] [data-act=pay-no]")
+            page.locator("[data-k=pay-found]", has_text="Lumen Tutoring").wait_for()
+            page.click("[data-k=pay-found] [data-act=pay-no]")
+            page.wait_for_selector("[data-k=pay-found]", state="detached")
+            ask = page.locator("[data-k=add-pay-ask]")
+            ask.wait_for()
+            self.assertIn("Add your paycheck", ask.inner_text())
+            self.assertLess(ask.bounding_box()["y"], page.locator("[data-k=balance]").bounding_box()["y"])
+            self.assertEqual(waiting.count(), 0)
+
+            ask.click()
+            page.wait_for_selector(".pick-row")
+            self.assertEqual(page.locator(".pick-row input:checked").count(), 0)
+            dates = [d.split("\n")[-1] for d in page.locator(".pick-row .s").all_inner_texts()]
+            self.assertEqual(dates[0], "Jun 14", "newest first")
+            side = page.locator(".pick-row", has_text="Lumen Tutoring")
+            side.first.click()
+            page.wait_for_selector("#pick-cad:not([hidden])")
+            self.assertIn("No clear rhythm", page.inner_text("#pick-sum"))
+            self.assertTrue(page.is_disabled("#pick-save"))
+            page.locator(".pick-row", has_text="Northwind Staffing").first.click()
+            page.wait_for_function("() => /different payers/.test(document.querySelector('#pick-sum').textContent)")
+            side.first.click()
+            rows = page.locator(".pick-row", has_text="Northwind Staffing")
+            for i in range(1, 4):
+                rows.nth(i).click()
+            page.wait_for_function("() => !document.querySelector('#pick-save').disabled")
+            self.assertEqual(page.inner_text("#pick-sum").split(" · ")[:2], ["Northwind Staffing", "every 2 weeks"])
+            self.assertTrue(page.locator("#pick-cad").is_hidden())
+            page.click("#pick-save")
+            page.wait_for_selector("[data-k=add-pay-ask]", state="detached")
+            waiting.wait_for()
+            self.assertEqual(page.locator("[data-k=pay-found]").count(), 0)
+            self.assertFalse(self.api("GET", "/api/planner")["needs_pay"])
+            self.assertEqual(errors, [])
+            b.close()
+
+
+@unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
+class PayHomeChromium(_PayHome, _Server):
+    pass
 
 
 if __name__ == "__main__":

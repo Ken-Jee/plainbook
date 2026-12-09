@@ -1,4 +1,4 @@
-use crate::agents::{Scope, mask, scopes};
+use crate::agents::{Scope, alias, mask, scopes};
 use money_core::{Cents, Day};
 use rebuild::py::FastIndexMap;
 use rusqlite::{Connection, params_from_iter};
@@ -115,12 +115,48 @@ fn untrusted(row: &Value, keys: &[&str]) -> Value {
     )
 }
 
+fn label(value: &Value) -> Value {
+    if truthy(value) { json!({"label": value}) } else { json!({}) }
+}
+/// One bill inside safe to spend; its name came from a bank or the user, so it stays untrusted. Twin of query._due.
+fn due(b: &Value) -> Value {
+    json!({"date": b.at("date"), "amount_cents": b.at("amount_cents"), "bill_cents": b.at("bill_cents"),
+        "covered_cents": if truthy(b.at("covered_cents")) { b.at("covered_cents").clone() } else { json!(0) },
+        "late": truthy(b.at("late")), "estimate": truthy(b.at("estimate")), "untrusted": label(b.at("merchant"))})
+}
+/// Twin of query._planned.
+fn planned(r: &Value) -> Value {
+    json!({"date": r.at("date"), "amount_cents": r.at("amount_cents"), "kind": r.at("kind"), "category": r.at("category"),
+        "late": truthy(r.at("late")), "estimate": truthy(r.at("estimate")) || truthy(r.at("uncertain")),
+        "untrusted": label(r.at("label"))})
+}
+fn complete(v: &Value) -> bool {
+    v.at("complete") != &json!(false)
+}
+fn or_zero(v: &Value) -> Value {
+    if v.is_null() { json!(0) } else { v.clone() }
+}
+fn each(v: &Value, f: fn(&Value) -> Value) -> Value {
+    Value::Array(v.as_array().into_iter().flatten().map(f).collect())
+}
+
+/// Date, then list bills by number, then bank bills by key.
+pub fn bill_sort_key(item: &Value, date_key: &str) -> (String, i64, String) {
+    let id = item.at("id");
+    (
+        item.at(date_key).as_str().unwrap_or("9999-12-31").to_string(),
+        id.as_i64().unwrap_or(0),
+        id.as_str().unwrap_or("").to_string(),
+    )
+}
+
 pub struct Query<'a> {
     pub hub: &'a Connection,
     pub bank: &'a Connection,
     pub tax: Taxonomy,
     pub today: Day,
     pub grant: Vec<Scope>,
+    ids: std::cell::OnceCell<Vec<String>>,
 }
 
 impl<'a> Query<'a> {
@@ -136,7 +172,22 @@ impl<'a> Query<'a> {
             tax: Taxonomy::load(hub)?,
             today,
             grant: scopes(grant)?,
+            ids: std::cell::OnceCell::new(),
         })
+    }
+    /// The masked id for an account: distinct for every account and the same on every call.
+    pub fn masked_id(&self, account: &str) -> String {
+        let known = self.ids.get_or_init(|| {
+            let Ok(mut stmt) = self.bank.prepare("SELECT account_id FROM accounts") else {
+                return Vec::new();
+            };
+            let ids: rusqlite::Result<Vec<String>> = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+                Ok(rows) => rows.collect(),
+                Err(e) => Err(e),
+            };
+            ids.unwrap_or_default()
+        });
+        alias(account, known)
     }
     fn granted(&self, kind: &str, mode: &str) -> Result<Vec<&Scope>> {
         let found: Vec<_> = self
@@ -429,7 +480,7 @@ impl<'a> Query<'a> {
                 if redaction == "full" {
                     row.at("account_id").clone()
                 } else {
-                    json!(mask(row.s("account_id")))
+                    json!(self.masked_id(row.s("account_id")))
                 },
             );
             out.insert(
@@ -501,7 +552,7 @@ impl<'a> Query<'a> {
                 row.at("date").as_str(),
             )?;
             let category = row.s("category");
-            items.push(json!({"id":row.at("transaction_id"),"account_id":if redaction=="full"{row.at("account_id").clone()}else{json!(mask(row.s("account_id")))},
+            items.push(json!({"id":row.at("transaction_id"),"account_id":if redaction=="full"{row.at("account_id").clone()}else{json!(self.masked_id(row.s("account_id")))},
                 "date":row.at("date"),"amount_cents":row.at("amount_cents"),"currency":row.at("currency"),"category":row.at("category"),"category_path":if self.tax.has(category){json!(self.tax.path(category))}else{row.at("category").clone()},
                 "role":row.at("role"),"pending":truthy(row.at("pending")),"confirmed":truthy(row.at("confirmed")),"spend":rebuild::engine::is_spend(&row),"split_of":row.at("split_of"),"redaction":redaction,"untrusted":untrusted(&row,&["merchant","name","merchant_name","note"])}));
         }
@@ -562,46 +613,114 @@ impl<'a> Query<'a> {
             json!({"count":rows.len(),"value":if metric=="sum"{total}else{rows.len()as i64},"groups":groups.into_iter().map(|(k,(total,count))|json!({"key":k,"value":if metric=="sum"{total.0}else{count},"count":count})).collect::<Vec<_>>()}),
         )
     }
+    /// The bills the app counts: bills and debt payments seen in the bank, plus bills on your list the
+    /// bank doesn't show. A bill on your list that the bank shows appears once, as the bank's.
     pub fn bills(&self) -> Result<Value> {
         let scopes = self.granted("bills", "read")?;
-        let mut items = Vec::new();
-        for row in sql(
+        let floor = self
+            .today
+            .add_days(-800)
+            .map_err(|_| Error::from("date overflow"))?
+            .iso();
+        let today = self.today.iso();
+        let start = scopes
+            .iter()
+            .map(|s| s.date_from.as_deref().unwrap_or(&floor))
+            .max()
+            .unwrap_or(&floor);
+        let end = scopes
+            .iter()
+            .map(|s| s.date_to.as_deref().unwrap_or(&today))
+            .min()
+            .unwrap_or(&today);
+        // A grant that starts after today sees no history (the Python twin's _merge_window returns no rows).
+        let raw = if start > end { Vec::new() } else { self.raw("bills", &json!({"from":start,"to":end}))? };
+        let rows: Vec<Value> = self
+            .overlays(raw)?
+            .into_iter()
+            .filter(|r| {
+                self.redaction(&scopes, r.at("account_id").as_str(), r.at("date").as_str())
+                    .is_ok()
+            })
+            .collect();
+        let detected = rebuild::engine::detect_recurring(&rows, self.today)?;
+        let marks = keyed(
+            sql(self.hub, "SELECT * FROM recurring_marks", &[])?,
+            "series_key",
+        );
+        let bill_rows = sql(
             self.hub,
-            "SELECT * FROM bills WHERE active=1 ORDER BY due_day,id",
+            "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id",
             &[],
-        )? {
-            let date = row
+        )?;
+        let (recurring, recon) = rebuild::project_bills(
+            detected,
+            &rebuild::tx::view(&rows),
+            &marks,
+            &bill_rows,
+            self.today,
+        )?;
+        let mut items = Vec::new();
+        let (mut bank, mut added) = (Vec::new(), Vec::new());
+        for r in &recurring {
+            if !rebuild::bills::bank_bill(r) {
+                continue;
+            }
+            let Ok(redaction) = self.redaction(
+                &scopes,
+                r.at("account_id").as_str(),
+                r.at("last_seen").as_str(),
+            ) else {
+                continue;
+            };
+            bank.push(r);
+            let label = if truthy(r.at("merchant")) {
+                json!({"label": r.at("merchant")})
+            } else {
+                json!({})
+            };
+            items.push(json!({
+                "id": r.at("series_key"), "origin": "bank", "kind": r.at("kind"),
+                "cadence": r.at("cadence"), "amount_cents": r.at("typical_cents"),
+                "variable": truthy(r.at("variable")), "due_day": r.at("due_day"),
+                "next_date": r.at("next_expected"), "category": r.at("category"),
+                "paid_from": null, "ends_on": null, "active": true,
+                "redaction": redaction, "untrusted": label,
+            }));
+        }
+        for b in &recon.bills {
+            if !rebuild::bills::added_bill(b, today.as_str()) {
+                continue;
+            }
+            let date = b
                 .at("next_date")
                 .as_str()
-                .or_else(|| row.at("created_at").as_str().and_then(|s| s.get(..10)));
-            let redaction = match self.redaction(&scopes, None, date) {
-                Ok(r) => r,
-                Err(_) => continue,
+                .filter(|s| !s.is_empty())
+                .or_else(|| b.at("created_at").as_str().and_then(|s| s.get(..10)));
+            let Ok(redaction) = self.redaction(&scopes, None, date) else {
+                continue;
             };
-            let mut out = Map::new();
-            for k in [
-                "id",
-                "due_day",
-                "amount_cents",
-                "category",
-                "paid_from",
-                "kind",
-                "cadence",
-                "next_date",
-                "ends_on",
-            ] {
-                out.insert(k.into(), row.at(k).clone());
-            }
-            out.insert("variable".into(), json!(truthy(row.at("variable"))));
-            out.insert("active".into(), json!(truthy(row.at("active"))));
-            out.insert("redaction".into(), json!(redaction));
-            out.insert(
-                "untrusted".into(),
-                untrusted(&row, &["label", "note", "source"]),
-            );
-            items.push(Value::Object(out));
+            let next_date = if truthy(b.at("next_date")) {
+                b.at("next_date").clone()
+            } else if truthy(b.at("due_day")) {
+                json!(rebuild::engine::next_due(b.i("due_day"), self.today)?.iso())
+            } else {
+                Value::Null
+            };
+            added.push(b);
+            items.push(json!({
+                "id": b.at("id"), "origin": "list",
+                "kind": if truthy(b.at("kind")) { b.at("kind").clone() } else { json!("bill") },
+                "cadence": if truthy(b.at("cadence")) { b.at("cadence").clone() } else { json!("monthly") },
+                "amount_cents": b.at("amount_cents"), "variable": truthy(b.at("variable")),
+                "due_day": b.at("due_day"), "next_date": next_date, "category": b.at("category"),
+                "paid_from": b.at("paid_from"), "ends_on": b.at("ends_on"), "active": true,
+                "redaction": redaction, "untrusted": untrusted(b, &["label", "note", "source"]),
+            }));
         }
-        Ok(json!({"count":items.len(),"bills":items}))
+        items.sort_by(|a, b| bill_sort_key(a, "next_date").cmp(&bill_sort_key(b, "next_date")));
+        let monthly = rebuild::bills::bills_total(&bank, &added)["monthly_cents"].clone();
+        Ok(json!({"count": items.len(), "bills": items, "monthly_cents": monthly}))
     }
     pub fn period(&self, key: Option<&str>) -> Result<(String, String, String)> {
         let key = key.unwrap_or("this_month").trim();
@@ -777,5 +896,56 @@ impl<'a> Query<'a> {
         Ok(
             json!({"count":items.len(),"subscriptions":items,"monthly_cents":yearly.div_euclid(12),"yearly_cents":yearly}),
         )
+    }
+
+    /// Safe to spend and the paycheck plan add up every checking account and every bill, so they need balances and
+    /// bills read with no account or date limits: a narrower key would learn totals from outside its grant.
+    pub fn whole_household(&self) -> Result<()> {
+        for kind in ["balances", "bills"] {
+            let found = self.granted(kind, "read")?;
+            if !found.iter().any(|s| s.accounts.is_empty() && s.date_from.is_none() && s.date_to.is_none()) {
+                return Err(Error::denied("safe to spend counts every account and bill, and this token sees only some"));
+            }
+        }
+        Ok(())
+    }
+    /// Home's This paycheck card, from the app's own `safe`. Twin of Query.safe_to_spend.
+    pub fn safe_to_spend(&self, s: &Value) -> Result<Value> {
+        self.whole_household()?;
+        let whole = complete(s);
+        Ok(json!({
+            "safe_cents": if whole { s.at("safe_cents").clone() } else { Value::Null }, "complete": whole,
+            "available_cents": s.at("available_cents"), "bills_cents": s.at("bills_cents"), "bills_count": s.at("bills_count"),
+            "unknown_bills_count": or_zero(s.at("unknown_bills_count")), "estimates": or_zero(s.at("estimates")),
+            "until": s.at("until"), "payday_known": truthy(s.at("payday_known")), "payday_source": s.at("payday_source"),
+            "bills": each(s.at("bills"), due), "basis": s.at("basis"),
+        }))
+    }
+    /// The Paychecks tab, from the app's own `planner`. Twin of Query.paycheck_plan.
+    pub fn paycheck_plan(&self, p: &Value) -> Result<Value> {
+        self.whole_household()?;
+        let cur = p.at("current");
+        let whole = complete(cur);
+        let paychecks: Vec<Value> = p.at("columns").as_array().into_iter().flatten().map(|c| {
+            let mut out = Map::new();
+            for k in ["payday", "next_payday", "pay_cents", "carry_in_cents", "start_cents", "bills_cents", "left_cents", "short_cents", "state"] {
+                out.insert(k.into(), c.at(k).clone());
+            }
+            out.insert("pay_known".into(), json!(truthy(c.at("pay_known"))));
+            out.insert("complete".into(), json!(complete(c)));
+            out.insert("estimate".into(), json!(truthy(c.at("estimate"))));
+            out.insert("bills".into(), each(c.at("bills"), planned));
+            Value::Object(out)
+        }).collect();
+        Ok(json!({
+            "as_of": p.at("as_of"), "needs_pay": truthy(p.at("needs_pay")), "carry": truthy(p.at("carry")),
+            "this_paycheck": {
+                "from": cur.at("from"), "until": cur.at("until"), "now_cents": cur.at("now_cents"),
+                "bills_cents": cur.at("bills_cents"), "safe_cents": if whole { cur.at("safe_cents").clone() } else { Value::Null },
+                "state": cur.at("state"), "complete": whole, "estimate": truthy(cur.at("estimate")),
+                "bills": each(cur.at("bills"), planned),
+            },
+            "paychecks": paychecks, "short": p.at("short"), "basis": p.at("basis"),
+        }))
     }
 }

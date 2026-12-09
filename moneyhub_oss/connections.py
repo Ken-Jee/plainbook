@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -48,18 +49,53 @@ def write_json(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
+MAX_STATE_FILE = 64 * 1024
+
+
 def read_json(path: Path) -> dict | None:
+    """A small JSON object written by another process: a regular file (links refused, a FIFO never
+    waited on) of at most 64 KB (see views::json::read_state)."""
     try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
         return None
-    return data if isinstance(data, dict) else None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            raw = fh.read(MAX_STATE_FILE + 1)
+        data = json.loads(raw) if len(raw) <= MAX_STATE_FILE else None
+    except (OSError, ValueError, RecursionError):  # RecursionError: deeply nested JSON
+        return None
+    return data if isinstance(data, dict) and _depth(data) <= MAX_DEPTH else None
+
+
+MAX_DEPTH = 128  # serde_json's nesting limit; newer Pythons parse deeper without a RecursionError
+
+
+def _depth(v: object) -> int:
+    deepest, todo = 0, [(v, 1)]
+    while todo:
+        v, d = todo.pop()
+        if isinstance(v, (dict, list)):
+            deepest = max(deepest, d)
+            todo.extend((x, d + 1) for x in (v.values() if isinstance(v, dict) else v))
+    return deepest
 
 
 COST_SETTING = "plaid.cost"
-PLANS = ("trial", "paid")
-NOT_CONFIRMED = ("Cost not confirmed yet: your Plaid plan and how many bank connections it has used are not recorded, so Add a "
-                 "bank stays off. Adding accounts at a bank you already connected is free.")
+PLANS = ("trial", "paid", "unknown")
+# The plans Add a bank offers, in screen order, and how each bills. "paid" is the CLI's older name for any paid plan.
+PLAN_NAMES = ("trial", "pay-as-you-go", "growth", "custom", "unknown")
+PLAN_KIND = {"trial": "trial", "pay-as-you-go": "paid", "growth": "paid", "custom": "paid", "unknown": "unknown", "paid": "paid"}
+NOT_CONFIRMED = ("Your Plaid plan is not recorded yet, so the cost of another bank is not known. Add a bank asks for your plan "
+                 "first. Adding accounts at a bank you already connected is free.")
+UNKNOWN_PLAN = ("We can't estimate what Plaid will charge for another bank because your plan isn't known. Check your Plaid "
+                "dashboard for the price.")
+
+
+def plan_record(name: str, used: int) -> dict:
+    return {"plaid_plan": PLAN_KIND[name], "plan_name": name, "production_items_used": used, "recorded_at": _now().isoformat()}
 
 
 def recorded_plan(conn) -> dict | None:
@@ -84,24 +120,30 @@ def items_used(conn, rec: dict, store_items: int) -> int:
 
 def cost(rec: dict | None, used: int) -> dict:
     add_accounts = {"monthly_cents": 0, "available": True, "text": "Free: adds accounts to the bank you already connected (no new connection)."}
-    if rec is None:
+    kind = rec["plaid_plan"] if rec else None
+    if kind is None:
         add_bank = {"confirmed": False, "available": False, "monthly_cents": None, "plan": None, "items_used": None,
-                    "items_limit": TRIAL_ITEMS, "label": "Cost not confirmed yet", "text": NOT_CONFIRMED}
-    elif rec["plaid_plan"] == "trial" and used < TRIAL_ITEMS:
+                    "items_limit": TRIAL_ITEMS, "label": "Choose your Plaid plan", "text": NOT_CONFIRMED}
+    elif kind == "trial" and used < TRIAL_ITEMS:
         add_bank = {"confirmed": True, "available": True, "monthly_cents": 0, "plan": "trial", "items_used": used, "items_limit": TRIAL_ITEMS,
                     "label": f"free on the Trial plan · {used} of {TRIAL_ITEMS} used",
                     "text": (f"Free on your Plaid Trial plan; uses 1 of {TRIAL_ITEMS} bank connections ({used} used; lifetime, removing one "
                              "does not free a slot). After that, Plaid's paid plan bills each bank monthly at a price shown only in the Plaid dashboard.")}
-    elif rec["plaid_plan"] == "trial":
+    elif kind == "trial":
         add_bank = {"confirmed": True, "available": False, "monthly_cents": None, "plan": "trial", "items_used": used, "items_limit": TRIAL_ITEMS,
                     "label": f"all {TRIAL_ITEMS} Trial connections used",
                     "text": (f"All {TRIAL_ITEMS} Trial connections are used: a new bank needs Plaid's paid plan, billed monthly per bank "
                              "at a price shown only in the Plaid dashboard. That is your decision, outside this app.")}
+    elif kind == "unknown":
+        add_bank = {"confirmed": False, "available": True, "monthly_cents": None, "plan": "unknown", "items_used": used, "items_limit": None,
+                    "label": "plan not known · cost can't be estimated", "text": UNKNOWN_PLAN}
     else:
         add_bank = {"confirmed": True, "available": True, "monthly_cents": None, "plan": "paid", "items_used": used, "items_limit": None,
                     "label": "billed monthly by Plaid",
                     "text": ("Plaid bills each bank connection monthly on your paid plan, at the price shown in your Plaid dashboard. "
                              "This adds one more.")}
+    name = rec.get("plan_name") if rec else None
+    add_bank["plan_name"] = name if isinstance(name, str) and PLAN_KIND.get(name) == kind else kind
     add_bank["after_trial_monthly_cents"] = None
     add_bank["recorded_at"] = rec["recorded_at"] if rec else None
     return {"add_accounts": add_accounts, "add_bank": add_bank, "sources": COST_SOURCES}
@@ -111,6 +153,20 @@ def current_cost(conn, items: list[dict]) -> dict:
     rec = recorded_plan(conn)
     used = items_used(conn, rec, sum(1 for it in items if it.get("env") == "production")) if rec else 0
     return cost(rec, used)
+
+
+def save_plan(conn, items: list[dict], body: dict) -> dict:
+    """Records the Plaid plan the owner picked; the answer is the cost Add a bank shows next."""
+    name = body.get("plan")
+    if not isinstance(name, str) or name not in PLAN_NAMES:
+        raise LinkError(400, "plan must be trial, pay-as-you-go, growth, custom or unknown")
+    used = body.get("items_used")
+    if used is None and name != "trial":
+        used = 0
+    if not isinstance(used, int) or isinstance(used, bool) or not 0 <= used <= 1000:
+        raise LinkError(400, "items_used: the banks already connected on this Plaid account, 0 to 1000")
+    hubdb.set_setting(conn, COST_SETTING, json.dumps(plan_record(name, used)))
+    return current_cost(conn, items)
 
 
 def _age_text(iso: str | None) -> str:
@@ -193,9 +249,127 @@ class LinkError(Exception):
         self.status, self.message, self.link = status, message, link
 
 
-def request(conn, data_dir: Path, items: list[dict], body: dict, helper: bool) -> dict:
-    if not helper:
+HELPER_FRESH_S = 90
+NOT_RUNNING = "the sync helper is not running; start it and try again"
+
+
+BANK_KEY_DOCKER = "docker compose exec sync moneyhub bank-key --show"
+BANK_KEY_LOCAL = "moneyhub bank-key --show"
+
+
+def helper_dir() -> Path:
+    """Where the sync helper publishes helper.json (see views::status::helper_dir)."""
+    got = os.environ.get("MONEYHUB_HELPER_DIR")
+    return Path(got).expanduser() if got else Path.home() / ".config" / "plainbook" / "helper"
+
+
+def helper(conn, data_dir: Path, flag: bool) -> dict:
+    """The sync helper as its heartbeat file shows it (see views::status::helper)."""
+    file = read_json(helper_dir() / "helper.json")
+    if file is None:
+        return {"installed": flag, "running": None, "heartbeat_at": None, "public_key": None, "nonce": None,
+                "sources": {}, "bank_key": None}
+    try:
+        at = datetime.fromisoformat(file.get("heartbeat_at"))
+        running = abs((_now() - at).total_seconds()) <= HELPER_FRESH_S
+    except (TypeError, ValueError):
+        running = False
+    key = file.get("bank_key") if isinstance(file.get("bank_key"), dict) else {}
+    fingerprint = key.get("fingerprint")
+    bank_key = None
+    command = BANK_KEY_DOCKER if key.get("docker") is True else BANK_KEY_LOCAL
+    if running and key.get("missing") is True:
+        bank_key = {"fingerprint": None, "missing": True, "command": command, "saved": False, "code_at": code_at(key)}
+    elif running and isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{12}", fingerprint):
+        kept = code_at(key)
+        # The helper lists only a recovery code copy it made itself (see sources/pairing.py), sent only after the
+        # owner said they kept the code. Or the owner copied the key file with the server command.
+        saved = hubdb.get_setting(conn, "bank_key.saved") == fingerprint or kept is not None
+        bank_key = {"fingerprint": fingerprint, "missing": False, "command": command, "saved": saved, "code_at": kept}
+    given = file.get("sources") if isinstance(file.get("sources"), dict) else {}
+    sources = {k: given.get(k) if given.get(k) in ("env", "app") else None for k in ("simplefin", "plaid")}
+
+    def live(name):
+        v = file.get(name)
+        return v if running and isinstance(v, str) and len(v) <= 128 else None
+    return {"installed": True, "running": running, "heartbeat_at": file.get("heartbeat_at"),
+            "public_key": live("public_key"), "nonce": live("nonce"), "sources": sources, "bank_key": bank_key}
+
+
+def code_at(key: dict) -> str | None:
+    """When the helper saved the recovery code copy it lists, or None."""
+    at = key.get("code_at")
+    return at if isinstance(at, str) and 0 < len(at) <= 40 else None
+
+
+def setup(conn, data_dir: Path, body: dict, flag: bool) -> dict:
+    from .sources import setup as sealed
+    kind = body.get("source")
+    if kind not in sealed.KINDS + sealed.KEY_REQUESTS:
+        raise LinkError(400, "source must be simplefin or plaid")
+    has_sealed, plain = "sealed" in body, body.get("plain")
+    if kind in sealed.KEY_REQUESTS and not (has_sealed and "plain" not in body):
+        # The bank key's copies are locked by the browser only: the web server never sees a recovery code.
+        raise LinkError(400, "your browser must lock this itself; open Plainbook over https")
+    if has_sealed and "plain" not in body:
+        try:
+            sealed.check(body["sealed"])
+        except sealed.SetupError as e:
+            raise LinkError(e.status, str(e)) from None
+        text = None
+    elif not has_sealed and isinstance(plain, dict) and len(plain) <= 8 \
+            and all(isinstance(v, str) and len(v.encode()) <= 4096 for v in plain.values()):
+        text = ""
+    else:
+        raise LinkError(400, "send the keys sealed, or as plain text to seal on the server")
+    h = helper(conn, data_dir, flag)
+    if h["running"] is not True:
+        raise LinkError(503, NOT_RUNNING)
+    if h["sources"].get(kind) == "env":
+        raise LinkError(409, "set by server settings")
+    d = link_dir(data_dir)
+    waiting = re.compile(r"(?:setup-([0-9a-f]{32})\.json|\.claimed-([0-9a-f]{32}))")
+    if sum(1 for p in d.iterdir() if waiting.fullmatch(p.name)) >= sealed.MAX_PENDING:
+        raise LinkError(429, "Too many keys are waiting for the sync helper. Try again in a minute.")
+    if text is not None:
+        text = json.dumps({"nonce": h["nonce"], **plain}, separators=(",", ":"), ensure_ascii=False)
+        if len(text.encode()) > sealed.MAX_PLAIN:
+            raise LinkError(413, "the keys are too large")
+    blob, by = (body["sealed"], "browser") if text is None else (sealed.seal(h["public_key"] or "", text), "server")
+    rid = secrets.token_hex(16)
+    write_json(d / f"setup-{rid}.json", {"id": rid, "source": kind, "sealed": blob, "sealed_by": by,
+                                                             "requested_at": _now().isoformat()})
+    return {"id": rid, "source": kind, "state": "waiting", "sealed_by": by, "error": None}
+
+
+def setup_status(data_dir: Path, rid: str | None) -> dict:
+    if not isinstance(rid, str) or not re.fullmatch(r"[0-9a-f]{32}", rid):
+        raise LinkError(404, "no such setup request")
+    d = Path(data_dir) / "link"
+    for name, waiting in ((f"setup-{rid}.result.json", False), (f"setup-{rid}.json", True), (f".claimed-{rid}", True)):
+        got = read_json(d / name)
+        if got is not None:
+            if not waiting:
+                (d / name).unlink(missing_ok=True)  # read once: the browser stops asking after an answer
+            return {"id": rid, "source": got.get("source"), "state": "waiting" if waiting else got.get("state"),
+                    "error": None if waiting else got.get("error")}
+    raise LinkError(404, "no such setup request")
+
+
+def bank_key_saved(conn, data_dir: Path, body: dict, flag: bool) -> dict:
+    current = (helper(conn, data_dir, flag)["bank_key"] or {}).get("fingerprint")
+    if not current or body.get("fingerprint") != current:
+        raise LinkError(409, "the bank key changed; look at it again")
+    hubdb.set_setting(conn, "bank_key.saved", current)
+    return helper(conn, data_dir, flag)
+
+
+def request(conn, data_dir: Path, items: list[dict], body: dict, flag: bool) -> dict:
+    h = helper(conn, data_dir, flag)
+    if not h["installed"]:
         raise LinkError(503, "connections are not set up on the server yet")
+    if h["running"] is False:
+        raise LinkError(503, NOT_RUNNING)
     mode = body.get("mode")
     if mode not in MODES:
         raise LinkError(400, "mode must be add_accounts, add_bank or reconnect")
@@ -211,8 +385,8 @@ def request(conn, data_dir: Path, items: list[dict], body: dict, helper: bool) -
         if not isinstance(cost_text, str) or not cost_text.strip() or len(cost_text) > 600:
             raise LinkError(400, "cost_text: the cost sentence the screen showed")
         served = current_cost(conn, items)["add_bank"]
-        if not served["confirmed"]:
-            raise LinkError(409, "the cost of a new bank is not confirmed yet")
+        if served["plan"] is None:
+            raise LinkError(409, "choose your Plaid plan first")
         if not served["available"]:
             raise LinkError(409, served["text"])
         if cost_text != served["text"]:

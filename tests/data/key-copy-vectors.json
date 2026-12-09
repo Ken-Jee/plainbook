@@ -1,0 +1,11 @@
+{
+ "note": "Synthetic bank-key copies made by moneyhub_oss/sources/keycopy.py; platform::key_copy must open them.",
+ "cases": [
+  {
+   "secret": "K7QM-2XRD-9VTP-HW4N-C8BZ-RT6Y-JF3S",
+   "fingerprint": "8b35285b9be5",
+   "key": "fyRtfd1cbce7rfChYyKPeDk1YwCtq_4h_v-QFmbaKFQ=",
+   "blob": "{\"v\":1,\"salt\":\"FSqjMuViIEohuhyDx3rryxA5CvKR0lrPhpbfhMtLRdo\",\"iv\":\"58wslDYkAlYcWbHe\",\"ct\":\"M7CQMxnvB88ioyX3Tfm0OnNITZPib2GUx8jfSuNJshzywTuhrDemwupem6v9_aYOsqDMDuWjtEL-dFnT\"}"
+  }
+ ]
+}

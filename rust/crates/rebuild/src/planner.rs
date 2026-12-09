@@ -137,7 +137,7 @@ pub fn pay_cadence(dates: &[Day], detected: Option<&str>) -> Result<(String, Vec
     Ok((detected.filter(|d| PAY_CADENCES.contains(d)).unwrap_or("biweekly").to_string(), vec![]))
 }
 
-fn cadence_text_ints(cad: &str, days: &[i64]) -> Result<String, Error> {
+pub(crate) fn cadence_text_ints(cad: &str, days: &[i64]) -> Result<String, Error> {
     if cad == "semimonthly" {
         if days.len() < 2 {
             return Err(Error::Py("IndexError"));
@@ -164,6 +164,32 @@ fn prev_payday(anchor: Day, cad: &str, days: &CadDays, as_of: Day) -> Result<Opt
         t = py::add_days(c, 1)?;
     }
     Ok(prev)
+}
+
+pub const DEPOSIT_WORDS: [&str; 7] = ["deposit", "deposits", "dep", "dir", "direct", "ach", "ppd"];
+
+/// A payer's name read like a merchant: the bank's "Deposit - BRAMBLE BRAMBLE DEPOSIT" reads "Bramble". Only the name made
+/// from the bank's text is tidied; one the user typed (a rename or an edit) stays as typed. Mirrors planner.pay_label.
+pub fn pay_label(label: &Value, t: Option<&Value>) -> Value {
+    let (Some(l), Some(t)) = (label.as_str(), t) else { return label.clone() };
+    if l.is_empty() || l != engine::clean_merchant(t.at("name").as_str(), t.at("merchant_name").as_str()) {
+        return label.clone();
+    }
+    let mut words: Vec<&str> = Vec::new();
+    for w in l.split(' ') {
+        let lw = w.to_lowercase();
+        if !DEPOSIT_WORDS.contains(&lw.as_str()) && words.last().is_none_or(|p| p.to_lowercase() != lw) {
+            words.push(w);
+        }
+    }
+    let small = |w: &str| engine::SMALL.contains(&w.to_lowercase().as_str());
+    while words.first().is_some_and(|w| small(w)) {
+        words.remove(0);
+    }
+    while words.last().is_some_and(|w| small(w)) {
+        words.pop();
+    }
+    if words.is_empty() { label.clone() } else { Value::from(words.join(" ")) }
 }
 
 pub fn pay_series(recurring: &[Value], txns: &[Tx], rows: &[Value], hint: &Value, as_of: Day) -> Result<Value, Error> {
@@ -220,7 +246,7 @@ pub fn pay_series(recurring: &[Value], txns: &[Tx], rows: &[Value], hint: &Value
         };
         let typical = Cents(py::median(amts.iter().map(|c| c.0))?.trunc());
         let approx = amts.len() < 2 || (amts[amts.len() - 1] - amts[amts.len() - 2]).0.abs() > 100;
-        found.push(json!({"key": r.at("series_key"), "label": r.at("merchant"), "kind": "pay", "cadence": cadence_text_ints(&cad, &days)?,
+        found.push(json!({"key": r.at("series_key"), "label": pay_label(r.at("merchant"), deps.last().map(|t| t.v)), "kind": "pay", "cadence": cadence_text_ints(&cad, &days)?,
             "next": nxt.iso(), "last": last.iso(), "amount_cents": typical, "approx": approx, "source": "detected", "active": on,
             "default": is_main, "deposits": deps.len(), "pay_id": word.map_or(Value::Null, |w| w.at("id").clone()),
             "basis": format!("{} deposits, {}, last {}{}", deps.len(), cad, last.iso(), if approx { "; amounts vary, shown ≈" } else { "" })}));

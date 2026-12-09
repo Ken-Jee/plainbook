@@ -112,7 +112,7 @@ class Wiring(unittest.TestCase):
         from moneyhub_oss.cli import _sched_jobs
         from moneyhub_oss.config import Config
         with tempfile.TemporaryDirectory() as d:
-            quiet = Config(data_dir=Path(d), pin=None, no_auth=True)
+            quiet = Config(data_dir=Path(d), pin=None, no_auth=True, receipts=False)
             self.assertEqual(_sched_jobs(quiet, ["sync", "receipts"]), [], "nothing to run without a source")
             with self.assertRaises(ValueError):
                 _sched_jobs(quiet, ["nope"])
@@ -141,7 +141,7 @@ class Wiring(unittest.TestCase):
         from moneyhub_oss import cli
         from moneyhub_oss.config import Config
         with tempfile.TemporaryDirectory() as d:
-            quiet = Config(data_dir=Path(d), pin=None, no_auth=True)
+            quiet = Config(data_dir=Path(d), pin=None, no_auth=True, receipts=False)
             a = argparse.Namespace(jobs="sync,receipts", once=True, dry_run=False, interval=None)
             buf = io.StringIO()
             with redirect_stdout(buf):

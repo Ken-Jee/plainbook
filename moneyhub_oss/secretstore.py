@@ -28,9 +28,12 @@ class EnvSecretStore:
             return None
         p = Path(path)
         try:
-            mode = p.stat().st_mode
+            info = p.stat()
         except FileNotFoundError:
             raise SecretError(f"{name}_FILE points at a file that does not exist") from None
+        if info.st_size == 0:  # an empty file holds nothing to protect: the setting is unset
+            return None
+        mode = info.st_mode
         if mode & (stat.S_IRWXG | stat.S_IRWXO):
             raise SecretError(f"{name}_FILE must not be readable by group or others (chmod 600)")
         value = p.read_text().strip()

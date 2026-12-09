@@ -10,7 +10,7 @@ except ImportError:  # pragma: no cover
     sync_playwright = None
 
 SCREENS = ["#/dashboard", "#/spending?period=week", "#/spending?period=month", "#/spending?period=all", "#/recurring", "#/recurring?view=all",
-           "#/transactions", "#/transactions?category=dining", "#/category?id=dining&period=month", "#/merchant?key=streamflix", "#/more",
+           "#/transactions", "#/transactions?category=dining", "#/category?id=dining&period=month", "#/merchant?key=streamflix", "#/more", "#/networth",
            "#/checks", "#/categories", "#/folder?id=pets", "#/receipts", "#/recurring?view=paychecks"]
 
 TYPE_FLOOR = """() => { const out = [], seen = new Set();
@@ -170,7 +170,7 @@ class _A11y:
             for scheme in ("light", "dark"):
                 b, ctx, page = self.ctx(p, scheme, service_workers="block")  # WebKit's service worker fetches bypass page.route
                 page.route("**/api/**", fail_data)
-                for route in ("#/more", "#/dashboard", "#/recurring"):
+                for route in ("#/networth", "#/dashboard", "#/recurring"):
                     with self.subTest(scheme=scheme, screen=route):
                         page.goto("about:blank")
                         page.goto(self.base + "/" + route)

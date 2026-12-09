@@ -13,21 +13,10 @@ Just looking? The [demo](../README.md#try-the-demo) needs no password and no ban
 
 You need Linux with Docker Engine and Compose v2. In a copy of this repository:
 
-**1. Choose a sign-in password** (8 characters or more; the app refuses the sample below). It goes in
-a file that only the app can read:
+**1. Make the (empty) password file.** Compose needs it to exist:
 
 ```sh
-mkdir -p secrets && chmod 700 secrets
-printf '%s' 'pick-a-long-passphrase' > secrets/moneyhub_password
-chmod 600 secrets/moneyhub_password
-sudo chown 10001:10001 secrets/moneyhub_password
-```
-
-The app runs as user 10001 inside the container, so the file must belong to that user. No sudo? This
-does the same:
-
-```sh
-docker run --rm -v "$PWD/secrets:/s" alpine chown 10001:10001 /s/moneyhub_password
+mkdir -p secrets && chmod 700 secrets && touch secrets/moneyhub_password
 ```
 
 **2. Start it:**
@@ -36,11 +25,35 @@ docker run --rm -v "$PWD/secrets:/s" alpine chown 10001:10001 /s/moneyhub_passwo
 docker compose up -d --build
 ```
 
-**3. Open http://127.0.0.1:8151** and sign in with your password.
+**3. Open http://127.0.0.1:8151 and create your password.** The app asks for a setup code first, so
+nobody else who reaches a fresh server can claim it. The code is in the app's log:
+
+```sh
+docker compose logs app | grep "setup code"
+```
+
+It works once. `docker compose exec app moneyhub setup-code` makes a new one. Wrong codes are only
+slowed down, never locked; if that still gets in your way (say, someone else keeps guessing through the
+same proxy), put a password in `secrets/moneyhub_password` and restart instead. After that, the app
+offers Face ID (or your device's passkey) for next time. Only a scrambled (scrypt) copy of the
+password is kept, in the app's data.
+
+Rather keep the password in that file? Put it in before step 2 (8 characters or more; the app refuses
+the sample below). A password in the file always wins over one made in the app:
+
+```sh
+printf '%s' 'pick-a-long-passphrase' > secrets/moneyhub_password
+chmod 600 secrets/moneyhub_password
+sudo chown 10001:10001 secrets/moneyhub_password
+```
+
+The app runs as user 10001 inside the container, so a file with a password in it must belong to that
+user. No sudo? `docker run --rm -v "$PWD/secrets:/s" alpine chown 10001:10001 /s/moneyhub_password`
+does the same.
 
 That starts three services: the **app** you open in a browser, a **sync** worker that talks to your
-bank (it never gets the sign-in password), and a **jobs** worker for reminders and backups. To connect a bank, see
-[Connect a bank](bank-and-files.md#connect-a-bank).
+bank (it never gets the sign-in password), and a **jobs** worker for reminders and backups. To connect a
+bank, open **Connections** in the app, or see [Connect a bank](bank-and-files.md#connect-a-bank).
 
 #### Good to know
 
@@ -49,6 +62,9 @@ bank (it never gets the sign-in password), and a **jobs** worker for reminders a
 - **Another port:** `MONEYHUB_PORT=9000 docker compose up -d`.
 - **Your data** lives in the Docker volume `data`: the databases, receipt photos, logos and
   `backups/`. `docker compose down` keeps it. `docker compose down -v` deletes it.
+- **Your bank key** lives in the volume `bank-key`, which only the sync worker mounts. The sync worker
+  makes it on first start; the app asks you to save a copy. `docker compose down -v` deletes it too.
+  The sync worker also publishes its public key in the volume `helper`, which the app mounts read-only.
 - **Is it running?** `docker compose ps`, `docker compose logs -f app` or
   `curl localhost:8151/api/health`.
 
@@ -57,9 +73,10 @@ bank (it never gets the sign-in password), and a **jobs** worker for reminders a
 | File | Read by | Holds |
 |---|---|---|
 | `.env` | the app and its workers | app settings (optional; start from `.env.example`) |
-| `.env.sync` | the sync worker only | your bank keys |
+| `.env.sync` | the sync worker only | bank keys, if you'd rather not enter them in the app (optional) |
 
-The app never reads `.env.sync`, so a leaked `.env` can't leak a bank key. Both files are already in
+The app never reads `.env.sync`, so a leaked `.env` can't leak a bank key. Keys in `.env.sync` win over
+keys entered in the app. Both files are already in
 `.gitignore`; keep them readable only by you (`chmod 600`). Every setting is listed in
 [Reference](reference.md#settings).
 
@@ -70,15 +87,24 @@ You need Rust 1.99.1 or newer, a C compiler, pkg-config and the OpenSSL developm
 ```sh
 cargo install --path rust/crates/server --bin moneyhub --locked --features workers/bundled
 export MONEYHUB_DATA_DIR="$PWD/data"
-MONEYHUB_PASSWORD='pick-a-long-passphrase' moneyhub serve
+moneyhub serve
 ```
 
-Put your own passphrase in place of the sample (the app refuses the sample). Open
-http://127.0.0.1:8151. Bank sync runs as its own process: see
+Open http://127.0.0.1:8151 and create your password with the setup code `serve` prints when it starts
+(`moneyhub setup-code` makes a new one). To set it on the command line instead, start with
+`MONEYHUB_PASSWORD='pick-a-long-passphrase' moneyhub serve` (your own passphrase; the app refuses the
+sample). A password set that way always wins. Bank sync runs as its own process: see
 [Connect a bank](bank-and-files.md#without-docker). `serve` refuses to start if any bank setting
 (`MONEYHUB_BANK_KEY`, `PLAID_CLIENT_ID`, `PLAID_SECRET`, `MONEYHUB_SIMPLEFIN_ACCESS_URL`,
 `MONEYHUB_SIMPLEFIN_SETUP_TOKEN`, or their `_FILE` forms) is in its environment, so don't export them
 in the shell you start the app from.
+
+The app finds the sync helper through `MONEYHUB_HELPER_DIR` (default `~/.config/plainbook/helper`), and
+the helper keeps its own record in `MONEYHUB_SYNC_STATE_DIR` (default `~/.config/plainbook`). With the
+defaults both processes agree because they share a home folder. If you start them with different
+`HOME`s or as different users, set `MONEYHUB_HELPER_DIR` to the same folder for both, and keep
+`MONEYHUB_SYNC_STATE_DIR` the same for every sync command. The helper makes those folders owner-only,
+like the data folder, so running the app and the helper as separate users isn't supported yet.
 
 To skip sign-in while you try things out (only allowed on 127.0.0.1):
 
@@ -140,7 +166,8 @@ Put plugin modules under `plugins/` and set `MONEYHUB_PLUGINS=plugins.yourplugin
 
 ### Keep the password out of the environment
 
-Store a scrambled (hashed) copy of the password instead of the password itself:
+A password made in the app is already stored this way. For one in the settings, store a scrambled
+(hashed) copy instead of the password itself:
 
 ```sh
 printf '%s' 'pick-a-long-passphrase' | moneyhub passwd-hash
@@ -190,7 +217,7 @@ moneyhub sessions revoke-all
 ```
 
 Agent keys, receipt-upload keys and passkeys are separate and keep working; revoke agent and
-receipt-upload keys on the Agent access page. If you
+receipt-upload keys on the AI assistants page. If you
 changed your password before upgrading to this version, run `moneyhub sessions revoke-all` once.
 
 ### Add it to your home screen
@@ -376,6 +403,9 @@ Get the new version, then:
 docker compose up -d --build
 ```
 
+Keep `--build`: it rebuilds the image, which is what gives the `helper` and `bank-key` volumes (new in this
+version) the right owner when Docker first creates them.
+
 On start, the app upgrades its database to the new version, taking a backup first. Without Docker,
 run it yourself:
 
@@ -393,16 +423,16 @@ Under Docker, two services run in the background:
 | Service | Does |
 |---|---|
 | `sync` | Syncs your bank every 30 minutes (every 4 hours for SimpleFIN), and right away when you ask |
-| `jobs` | Checks for reminders to send every 5 minutes, matches receipts every 30 minutes, makes the daily backup, and once a day clears assistant log lines older than `MONEYHUB_AGENT_AUDIT_DAYS` |
+| `jobs` | Checks for reminders to send every 5 minutes, matches receipts every 30 minutes, makes the daily backup, once a day clears assistant log lines older than `MONEYHUB_AGENT_AUDIT_DAYS`, and every few seconds imports bank files uploaded in the app |
 
-Only the `sync` service talks to your bank, and only it reads `.env.sync`. Jobs that can't run yet are
-skipped: receipt matching needs `MONEYHUB_RECEIPTS=1`.
+Only the `sync` service talks to your bank, and only it reads `.env.sync`. Jobs that can't run are
+skipped, such as receipt matching when `MONEYHUB_RECEIPTS=0`.
 
 To run the jobs that are due once and stop:
 
 ```sh
 docker compose run --rm jobs \
-  moneyhub schedule --once --jobs push,receipts,backup,audit
+  moneyhub schedule --once --jobs push,receipts,backup,audit,uploads
 ```
 
 `schedule --interval <seconds>` runs every job at that interval instead of its own.

@@ -79,7 +79,7 @@ pub fn snapshot(hub: &mut Hub, request: &Req, grant: &Value) -> Out {
     }
     let mut visible_scope = serde_json::to_value(scope).expect("scope serializes");
     if scope.redaction == "masked" {
-        visible_scope["accounts"] = json!(scope.accounts.iter().map(|account| agents::mask(account)).collect::<Vec<_>>());
+        visible_scope["accounts"] = json!(scope.accounts.iter().map(|account| query.masked_id(account)).collect::<Vec<_>>());
     }
     let mut payload = json!({"version":1,"as_of":day.iso(),"scope":[visible_scope],
         "recent":{"items":recent,"total":transactions.at("total"),"truncated":transactions.at("truncated")},

@@ -79,17 +79,19 @@ phone, or run it without Docker, see the [install guide](docs/install.md).
 
 ## AI assistants
 
-Give an assistant its own key from **Agent access** (tap the "as of" time at the top). You choose
-what it can read, what it can change and when the key expires.
+Give an assistant its own key from **More › AI assistants** (or `/agents`). Pick **Read only**,
+**Can sort and add notes**, or choose each permission, and when the key stops working. The page then
+shows setup ready to paste into your assistant.
 
+- Assistants can't move money: no key can pay, transfer or see your bank password.
 - It sees only what the key allows. Account IDs are masked unless you allow full ones.
-- Every request is written to a log you can check for tampering.
-- Every change it makes can be undone.
-- It connects over MCP or a plain web API.
+- It can answer "what can I spend until payday?" with the same numbers as the app.
+- Every request is written to a log you can check for tampering, and every change can be undone.
+- It connects over MCP (HTTP or a local program) or a plain web API.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/agents-dark.png">
-  <img alt="The Agent access page: a label, an expiry, and read or write boxes for accounts, balances, transactions and bills" src="docs/images/agents-light.png" width="420">
+  <img alt="The AI assistants page: a note that assistants can't move money, then a new key with a name and a choice of Read only, Can sort and add notes, or Custom" src="docs/images/agents-light.png" width="420">
 </picture>
 
 See [AI assistants](docs/ai-agents.md) for setup.

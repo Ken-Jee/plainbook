@@ -1,0 +1,51 @@
+{
+ "note": "synthetic test key; seals made by seal.js (WebCrypto) and by moneyhub_oss/sources/setup.py",
+ "private_pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBKxLlyVcupRPybcG\ntBsTSmoawFNZh/iHZw/gQFeYf7ChRANCAATIV5+D7bWH9gZ/8+VjA3/fsdwWMlbA\n5+yZpm2+C7wwLVBrHzqI0PxB51DdbTDhrXECb61cE9GXEGroimVLkHxI\n-----END PRIVATE KEY-----\n",
+ "public_key": "BMhXn4PttYf2Bn_z5WMDf9-x3BYyVsDn7Jmmbb4LvDAtUGsfOojQ_EHnUN1tMOGtcQJvrVwT0ZcQauiKZUuQfEg",
+ "cases": [
+  {
+   "by": "browser",
+   "plain": {
+    "source": "simplefin",
+    "setup_token": "aHR0cHM6Ly9icmlkZ2UuZXhhbXBsZS9jbGFpbS9zeW50aGV0aWM"
+   },
+   "sealed": {
+    "v": 1,
+    "epk": "BKntFJ9n-h8EalOGM63wXlexv7JvIM5q8cprTyAc0l0RC7mPuKQdLp7W2l9du3ackpwvhxNByPEXOT6RX1McXg4",
+    "iv": "DWpRqX8z8zqHhw0G",
+    "ct": "tM8Nte9ZqZ10N579Bz8CX5uSTjOqkhcOF14DKgp5Wtp-LVeJ-xYKR5ZQL9tH-ZL7h0oG2gKv-pA9CcLLG_n9mCtpAjyqyuOz-rBLPtmhudsUaxkaSXRUHJUu1HlYmS5WOXcGANs9HHKNBA"
+   }
+  },
+  {
+   "by": "browser",
+   "plain": {
+    "source": "plaid",
+    "client_id": "0123456789abcdef01234567",
+    "secret": "synthetic-sandbox-secret",
+    "env": "sandbox",
+    "redirect_uri": "https://hub.example/connect",
+    "current": "synthetic-old-secret",
+    "note": "café ✓"
+   },
+   "sealed": {
+    "v": 1,
+    "epk": "BA50Iw1ZcTMi7VRXoUx8f2XeSJCcboVwP2U8371DBfJgC9-B5oy2woFnl89YWx9damv7Vi52qyWL6d92wsLvfzU",
+    "iv": "zLszwEFun8nfeFzn",
+    "ct": "ikJhRtRTryvsEE1iVPkjjAURVplAu4Dcd6_UP14gpwRpzvDgUTZuLiQCtTpbRIue8nlO-PJgDpwVIn4ktZJCT7vWyfl9hVhtEHzRLgpAMh0hQF8CfOSClt4rVjBC7bFip_eR8FhCRqD1pwFVw1jMgC9NL4Bj2Zt9nzr4KRfr3edHTJ64gL0W1v-nJ-mT9AdoZtyo7eRYypI1xKCKiJ5FJorxZJC9kHHEs49Qa7DjsE0jgEXo1XQud8i7E37-XpQ7qWPnWHz1gw5gioO1zGijDDKL29HFHJPuFWLyfTUT"
+   }
+  },
+  {
+   "by": "python",
+   "plain": {
+    "source": "simplefin",
+    "setup_token": "aHR0cHM6Ly9icmlkZ2UuZXhhbXBsZS9jbGFpbS9zeW50aGV0aWM"
+   },
+   "sealed": {
+    "v": 1,
+    "epk": "BNCXI44BXxInh3w8uXmp6pjMB5Z8rzAoH7Y4xz8uKwJhrbWJk0Bc94QEtTo_B4GM5r8NYnjkZwuYVvYi4w5qZe0",
+    "iv": "rjTh9G0sMfKVMb6h",
+    "ct": "jmzbYtkd23DB3pYToImDFvGjHepX6oa_HD5HysQo9jE1iaqma4fQwyM7Y5h_Vg09X981SLcXKc6yftwrDVl1-yyz4liuucbcNWmzS6hVgkOmLZmla5taSUMN_gTdoLAUsacyADAsXbG2lw"
+   }
+  }
+ ]
+}

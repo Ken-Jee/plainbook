@@ -290,8 +290,13 @@
     this.barEls = new Map();
     const span = v.end - v.start;
     if (n && span > 0) {
-      const maxLab = Math.max(...this.points.slice(v.start, v.end).map((q) => estW(q.label == null ? q.key : q.label)));
+      const axisText = (q) => q.axis != null ? q.axis : q.label == null ? q.key : q.label;
+      const maxLab = Math.max(...this.points.slice(v.start, v.end).map((q) => estW(axisText(q))));
       const step = thinLabels(span, p.w, Math.max(44, maxLab + 10));
+      // Line charts: labels spread evenly from the first point to the last. The end labels sit flush with the
+      // edges, so neighbours need one and a half label widths between centres.
+      const fit = Math.max(2, Math.min(span, Math.floor(p.w / (1.5 * maxLab + 8)) + 1));
+      const even = this.kind === "bars" || span < 2 ? null : new Set(Array.from({ length: fit }, (_, j) => v.start + Math.round((j * (span - 1)) / (fit - 1))));
       const xs = this.kind === "bars" ? null : (i) => p.l + (span > 1 ? ((i - v.start) / (span - 1)) * p.w : p.w / 2);
       if (this.kind === "bars") {
         const geo = barGeometry(v, p.l, p.w, 0.28);
@@ -325,8 +330,8 @@
       let prev = null;
       for (let i = v.start; i < v.end; i++) {
         if (this.o.compact) break;
-        if ((n - 1 - i) % step !== 0) continue;
-        const q = this.points[i], s = q.label == null ? q.key : q.label, w = estW(s);
+        if (even ? !even.has(i) : (n - 1 - i) % step !== 0) continue;
+        const q = this.points[i], s = axisText(q), w = estW(s);
         let x = this.cx(i), anchor = "middle", left = x - w / 2;
         if (x - w / 2 < 0) { x = 0; anchor = "start"; left = 0; } else if (x + w / 2 > p.l + p.w) { x = p.l + p.w; anchor = "end"; left = x - w; }
         if (prev && left < prev.right + 6) prev.el.remove();

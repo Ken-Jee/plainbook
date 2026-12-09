@@ -113,7 +113,7 @@ def run(binary, out):
                     form = page.locator('#bill-form')
                     form.locator('[name=label]').fill('Synthetic browser obligation')
                     form.locator('[name=amount]').fill('12.37')
-                    form.locator('[name=cadence]').select_option('monthly')
+                    form.locator('[name=cadence]').select_option(label='Every month')
                     form.locator('[name=next_date]').fill('2030-06-21')
                     form.locator('[type=submit]').click()
                     expect(form).to_have_count(0)
@@ -126,7 +126,7 @@ def run(binary, out):
                     form = page.locator('#bill-form')
                     form.locator('[name=label]').fill('Synthetic retry obligation')
                     form.locator('[name=amount]').fill('4.29')
-                    form.locator('[name=cadence]').select_option('monthly')
+                    form.locator('[name=cadence]').select_option(label='Every month')
                     form.locator('[name=next_date]').fill('2030-06-22')
                     page.route('**/api/session', lambda route: route.fulfill(status=404, json={'error': 'Synthetic older bootstrap'}))
                     with page.expect_response(lambda response: response.url == app.base+'/api/bills' and response.request.method == 'POST') as refused:
@@ -149,7 +149,7 @@ def run(binary, out):
                     after = app.api('GET', '/api/recurring', cookie=cookie)['bills']
                     assert len(after) == len(bills)+1
                     assert next(row for row in after if row['label'] == 'Synthetic retry obligation')['amount_cents'] == 429
-                    page.locator('#asof').click()
+                    page.locator('#settings-btn').click()
                     page.route('**/api/session', lambda route: route.fulfill(status=200, json={'csrf_required': True, 'csrf_token': ''}))
                     logout_writes_before = sum(row['path'] == '/api/logout' for row in writes)
                     page.locator('[data-act=logout]').click()
@@ -169,7 +169,7 @@ def run(binary, out):
                     page.locator('#pin').fill(identity.PASSWORD)
                     page.locator('#login button[type=submit]').click()
                     expect(page.locator('#login')).to_have_count(0)
-                    page.locator('#asof').click()
+                    page.locator('#settings-btn').click()
                     expired_cookie = '; '.join(item['name']+'='+item['value'] for item in context.cookies())
                     app.api('POST', '/api/logout', {}, cookie=expired_cookie)
                     page.locator('[data-act=logout]').click()

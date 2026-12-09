@@ -1,7 +1,7 @@
 const VERSION = "__VERSION__";
 importScripts("/session.js?v=" + VERSION);
 const CACHE = "mh-shell-" + VERSION;
-const SHELL = ["/", "/tokens.css?v=" + VERSION, "/app.css?v=" + VERSION, "/session.js?v=" + VERSION, "/app.js?v=" + VERSION, "/charts.css?v=" + VERSION, "/charts.js?v=" + VERSION, "/catsearch.js?v=" + VERSION, "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png",
+const SHELL = ["/", "/tokens.css?v=" + VERSION, "/app.css?v=" + VERSION, "/session.js?v=" + VERSION, "/app.js?v=" + VERSION, "/charts.css?v=" + VERSION, "/charts.js?v=" + VERSION, "/catsearch.js?v=" + VERSION, "/seal.js?v=" + VERSION, "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png",
   "/fonts/Inter-latin-var.woff2"];
 
 self.addEventListener("install", (e) => {

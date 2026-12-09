@@ -17,7 +17,13 @@ class PlaidSource:
         self._client, self._cipher, self._secrets = client, cipher, secrets
         self._store_cls = store_cls or store.Store
 
-    def client(self):
+    def client(self, cfg=None):
+        if self._client is None and cfg is not None:
+            from .setup import saved
+            got = saved(cfg.bank_db, "plaid", self.cipher)
+            if got:
+                self._client = plaid.Plaid(got["env"], got["client_id"], got["secret"])
+                self.redirect_uri = got.get("redirect_uri") or ""
         if self._client is None:
             try:
                 cfg = plaidconfig.from_env()
@@ -39,7 +45,7 @@ class PlaidSource:
         return self._store_cls(path.parent, name=path.name)
 
     def sync(self, cfg) -> dict:
-        client, cipher = self.client(), self.cipher()
+        client, cipher = self.client(cfg), self.cipher()
         st = self.open_store(cfg)
         total = {"added": 0, "modified": 0, "removed": 0}
         try:

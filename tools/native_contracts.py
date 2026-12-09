@@ -18,9 +18,15 @@ DEFAULTS = [
     "test_api.WriteApi.test_every_write_route_leaves_bank_data_untouched", "test_api.WriteApi.test_goals",
     "test_api.WriteApi.test_plan_adopt_set_and_rollover", "test_api.WriteApi.test_recurring_marks",
     "test_api.WriteApi.test_rules_apply_and_delete",
-    "test_planner_api.PlannerApi", "test_trials.TrialApi",
+    "test_planner_api.PlannerApi", "test_paysuggest.PaySuggestApi", "test_paysuggest.PickPaychecksApi", "test_trials.TrialApi",
     "test_truth.SubscriptionTotalsAgree", "test_truth.CancelledSubscriptions",
-    "test_views_ui.ViewsApi", "test_agent_api.Auth", "test_agent_api.Filters", "test_agent_api.ReadTools",
+    "test_truth.Connections.test_picking_a_plan_on_the_screen_records_it_and_answers_with_the_cost",
+    "test_truth.Connections.test_a_bad_plan_or_count_is_refused_and_keeps_the_old_plan",
+    "test_truth.Connections.test_plan_changes_are_refused_cross_site",
+    "test_truth.Connections.test_an_unknown_plan_still_adds_a_bank_with_the_warning_ticked",
+    "test_truth.Connections.test_no_recorded_plan_means_add_a_bank_is_off_and_the_rest_stays_on",
+    "test_truth.PlanNeedsSignIn",
+    "test_views_ui.ViewsApi", "test_agent_api.Auth", "test_agent_api.Filters", "test_agent_api.ReadTools", "test_agent_api.PaycheckTools",
     "test_agent_api.OwnerStateReads", "test_agent_api.ReceiptCategories", "test_agent_api.PartialScopes",
     "test_agent_api.Writes", "test_agent_api.Untrusted", "test_agent_api.Limits.test_denied_call_shapes_are_audited",
     "test_agent_api.Limits.test_tools_lists_only_what_the_grant_covers",
@@ -44,6 +50,7 @@ def native_environment(cfg, reference, port):
         "MONEYHUB_AGENT_AUDIT_DAYS": str(cfg.agent_audit_days), "MONEYHUB_PLUGINS": cfg.plugins,
         "MONEYHUB_PLUGIN_PYTHON": os.environ.get("MONEYHUB_PLUGIN_PYTHON"),
         "MONEYHUB_BANK_SOURCE": cfg.bank_source, "MONEYHUB_NO_AUTH": "1" if cfg.no_auth else None,
+        "MONEYHUB_LINK_HELPER": cfg.link_helper_env,
     }
     for field in ("password", "password_hash", "pin"):
         values["MONEYHUB_" + field.upper()] = getattr(cfg, field, None)

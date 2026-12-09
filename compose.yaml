@@ -18,11 +18,13 @@ services:
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
       MONEYHUB_PASSWORD_FILE: /run/secrets/moneyhub_password
-      MONEYHUB_LINK_HELPER: "1"
+      MONEYHUB_HELPER_DIR: /helper
     ports:
       - "127.0.0.1:${MONEYHUB_PORT:-8151}:8151"
     volumes:
       - data:/data
+      # The sync helper's public key and heartbeat: the app may read them, never change them.
+      - helper:/helper:ro
     secrets:
       - source: moneyhub_password
         target: moneyhub_password
@@ -54,8 +56,13 @@ services:
       MONEYHUB_DATA_DIR: /data
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
+      MONEYHUB_BANK_KEY_FILE: /bank-key/bank.key
+      MONEYHUB_SYNC_STATE_DIR: /bank-key
+      MONEYHUB_HELPER_DIR: /helper
     volumes:
       - data:/data
+      - bank-key:/bank-key
+      - helper:/helper
     restart: unless-stopped
 
   jobs:
@@ -71,7 +78,7 @@ services:
       - no-new-privileges:true
     healthcheck:
       disable: true
-    command: ["moneyhub", "schedule", "--jobs", "push,receipts,backup,audit"]
+    command: ["moneyhub", "schedule", "--jobs", "push,receipts,backup,audit,uploads"]
     env_file:
       - path: .env
         required: false
@@ -138,6 +145,8 @@ services:
 
 volumes:
   data:
+  bank-key:
+  helper:
 
 secrets:
   moneyhub_password:

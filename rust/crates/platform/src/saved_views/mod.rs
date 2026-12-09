@@ -243,7 +243,7 @@ pub fn mask_layout(q: &Query<'_>, layout: &mut Value) {
                     && s.redaction == "full"
                     && (s.accounts.is_empty() || s.accounts.contains(&account))
             }) {
-                card["query"]["filter"]["account"] = json!(agents::mask(&account));
+                card["query"]["filter"]["account"] = json!(q.masked_id(&account));
             }
         }
     }

@@ -1283,6 +1283,7 @@ fn feedback_note(hub: &mut Hub, body: &Body, access: &Access) -> R<Value> {
         super::txn::override_transaction(hub, &orig, &obj([(action, value.clone())]))?;
         let payload = obj([
             (action, value),
+            ("label", t.at("merchant").clone()),
             ("after", json!(snap(&hub.hub, &touch)?)),
         ]);
         let fid = insert_feedback(

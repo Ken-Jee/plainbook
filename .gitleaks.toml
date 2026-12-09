@@ -1,4 +1,4 @@
-# Known test values: Web Push keys from the RFC 8291 example and a fake Plaid stand-in secret.
+# Known test values: Web Push keys from the RFC 8291 example, a fake Plaid stand-in secret and a synthetic setup-channel key.
 [extend]
 useDefault = true
 
@@ -9,4 +9,5 @@ paths = [
   '''^tests/fakeplaid\.py$''',
   '''^tests/test_browser\.py$''',
   '''^tests/test_push\.py$''',
+  '''^tests/data/sealed-vectors\.json$''',
 ]

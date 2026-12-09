@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from moneyhub_oss import engine
 
 AS_OF = date(2030, 6, 15)
+TAX = engine.Taxonomy.default()
 
 
 def txn(d, cents, merchant, cat="dining", key=None, pending=0, account="chk", tid=None):
@@ -316,7 +317,7 @@ class Insights(unittest.TestCase):
         for m in (1, 2, 3, 4, 5):
             tx.append(txn(date(2030, m, 5), -10000, "Food", "groceries"))
             tx.append(txn(date(2030, m, 25), -50000, "Food", "groceries"))
-        tx.append(txn(date(2030, 6, 5), -60000, "Food", "groceries"))
+        tx += [txn(date(2030, 6, d), -10000, "Food", "groceries") for d in range(1, 7)]
         out = engine.insights(tx, [], [{"account_id": "c", "type": "depository", "current_cents": 1}], AS_OF)
         pace = next(i for i in out if i["kind"] == "pace")
         self.assertTrue(pace["estimate"])
@@ -325,6 +326,65 @@ class Insights(unittest.TestCase):
         self.assertIn("Groceries is $500", mover["text"])
         self.assertIn("a typical month had $100 by this day", mover["text"])
         self.assertIn("category?id=groceries", mover["link"])
+
+
+class InsightsStaySane(unittest.TestCase):
+    """The headline of each insight is short and its numbers stay believable when the data is odd."""
+    ACCT = [{"account_id": "c", "type": "depository", "current_cents": 1}]
+
+    def history(self, income_cents=300000):
+        tx = []
+        for m in (1, 2, 3, 4, 5):
+            tx += [txn(date(2030, m, d), -3000, "Shop", "groceries") for d in (2, 9, 16, 23)]
+            tx.append(txn(date(2030, m, 1), -80000, "Rent Co", "rent"))
+            tx.append(txn(date(2030, m, 6), income_cents, "Payroll", "income.pay"))
+        return tx
+
+    def test_one_large_charge_counts_once_instead_of_blowing_up_the_pace(self):
+        tx = self.history()
+        tx += [txn(date(2030, 6, d), -3000, "Shop", "groceries") for d in (2, 9)]
+        tx.append(txn(date(2030, 6, 3), -200000, "Big Store", "shopping"))
+        ts = engine.true_spend(tx, TAX, AS_OF)
+        # rent at its typical month + regular groceries stretched to 30 days + the one-off once
+        self.assertEqual(ts["totals"]["projection_cents"], 80000 + int(6000 * 30 / 15) + 200000)
+        self.assertIn("1 charge of $200 or more ($2,000) counted once", ts["basis"]["projection"])
+        pace = next(i for i in engine.insights(tx, [], self.ACCT, AS_OF, TAX, ts) if i["kind"] == "pace")
+        self.assertEqual(pace["title"], "On pace for $2,920")
+        self.assertEqual(pace["figures"], {"so_far_cents": 206000, "projection_cents": 292000, "typical_cents": 92000})
+
+    def test_without_a_one_off_the_basis_names_the_line(self):
+        tx = self.history() + [txn(date(2030, 6, 2), -3000, "Shop", "groceries")]
+        self.assertIn("any single charge of $200 or more counts once", engine.true_spend(tx, TAX, AS_OF)["basis"]["projection"])
+
+    def test_bills_share_of_income_hides_when_income_is_not_real(self):
+        for income, shown in ((3, False), (5000, False), (60000, True), (300000, True)):
+            out = engine.insights(self.history(income), [], self.ACCT, AS_OF, TAX)
+            load = [i for i in out if i["kind"] == "load"]
+            self.assertEqual(bool(load), shown, income)
+            for i in load:
+                self.assertEqual(i["figures"], {"bills_cents": 80000, "income_cents": income})
+                self.assertRegex(i["title"], r"^Bills take \d+% of income$")
+
+    def test_movers_wait_for_three_months_and_day_five(self):
+        tx = [t for t in self.history() if t["date"] >= "2030-04"] + [txn(date(2030, 6, 2), -40000, "Shop", "groceries")]
+        self.assertFalse([i for i in engine.insights(tx, [], self.ACCT, AS_OF, TAX) if i["kind"] == "mover"], "two months is too few")
+        tx = self.history() + [txn(date(2030, 6, 2), -40000, "Shop", "groceries")]
+        self.assertFalse([i for i in engine.insights(tx, [], self.ACCT, date(2030, 6, 4), TAX) if i["kind"] == "mover"], "day 4 is too early")
+        mover = next(i for i in engine.insights(tx, [], self.ACCT, AS_OF, TAX) if i["kind"] == "mover")
+        self.assertEqual(mover["title"], "Groceries: $340 more than usual")
+        self.assertEqual(mover["figures"], {"category": "groceries", "so_far_cents": 40000, "usual_cents": 6000, "day": 15})
+
+    def test_every_insight_has_a_short_title(self):
+        tx = self.history() + [txn(date(2030, 6, 2), -40000, "Shop", "groceries"), txn(date(2030, 6, 3), -250, "Bank", "fees")]
+        rec = [{"kind": "subscription", "active": True, "yearly_cents": 12000, "merchant": "S", "first_seen": "2029-01-01"}]
+        out = engine.insights(tx, rec, self.ACCT, AS_OF, TAX)
+        self.assertTrue({"pace", "mover", "load", "subs", "fees"} <= {i["kind"] for i in out})
+        for i in out:
+            self.assertLessEqual(len(i["title"].split()), 6, i["title"])
+            self.assertTrue(i["text"] and i["basis"] and i["figures"])
+        fees = next(i for i in out if i["kind"] == "fees")
+        self.assertIn("(1 charge)", fees["text"])
+        self.assertTrue(next(i for i in out if i["kind"] == "subs")["text"].startswith("1 subscription adds up"))
 
 
 if __name__ == "__main__":

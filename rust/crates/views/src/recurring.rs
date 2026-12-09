@@ -219,8 +219,13 @@ pub fn recurring(ctx: &Ctx) -> Res {
         .filter(|r| matches!(r.s("kind"), "bill" | "debt_payment") && r.is("active") && r.is("counted"))
         .map(|r| r.i("yearly_cents"))
         .sum();
+    let today = v.as_of.iso();
+    let total = rebuild::bills::bills_total(
+        &rec.iter().filter(|r| rebuild::bills::bank_bill(r)).collect::<Vec<_>>(),
+        &listed.iter().filter(|b| rebuild::bills::added_bill(b, &today)).collect::<Vec<_>>(),
+    );
     let unknown_subs = ksubs.iter().filter(|k| k.at("yearly_cents").is_null()).count();
-    let unknown_bills = manual.iter().filter(|b| b.get("active").is_none_or(truthy) && !b.is("ended") && b.s("kind") != "subscription" && b.at("amount_cents").is_null()).count();
+    let unknown_bills = total.i("unknown_count") as usize;
     let upcoming = recurring_upcoming(&v, &rec, &keyed, &manual, &notes)?;
     let trial_notes: Map<String, Value> = notes.iter().map(|(k, x)| (fstr(k), x.clone())).collect();
     Ok(json!({
@@ -246,6 +251,7 @@ pub fn recurring(ctx: &Ctx) -> Res {
             "listed": listed.len(), "matched": listed.iter().filter(|b| b.is("matched")).count(), "manual": manual.len(),
             "manual_monthly_cents": manual.iter().map(|b| if b.is("amount_cents") { b.i("amount_cents") } else { 0 }).sum::<i64>(),
             "unlisted": arr(d.at("bills"), "unlisted_series").len(),
+            "bills_total": total,
         },
     }))
 }
@@ -429,5 +435,39 @@ pub fn planner(ctx: &Ctx) -> Res {
     let v = ctx.view()?;
     let mut out = v.d.at("planner").as_object().cloned().unwrap_or_default();
     out.insert("sync".into(), v.d.at("sync").clone());
+    let found = if v.d.at("planner").is("needs_pay") { pay_suggestions(&v.d, ctx.hub, true)? } else { Vec::new() };
+    out.insert("pay_suggestion".into(), found.into_iter().next().unwrap_or(Value::Null));
     Ok(Value::Object(out))
+}
+
+fn crash(e: rebuild::Error) -> Fail {
+    Fail::Crash(match e {
+        rebuild::Error::Py(name) => name,
+        rebuild::Error::Money(_) => "OverflowError",
+        _ => "OperationalError",
+    })
+}
+
+/// Recent deposits to tick the paychecks among, and the paycheck the ticked ones (`ids`) make. Twin of Hub.pay_picks.
+pub fn pay_picks(ctx: &Ctx, q: &crate::Q) -> Res {
+    let v = ctx.view()?;
+    let ids: Vec<String> = q.get("ids").unwrap_or("").split(',').filter(|x| !x.is_empty()).take(200).map(String::from).collect();
+    pick_paychecks(&v.d, &ids, q.get("cadence"))
+}
+
+pub fn pick_paychecks(d: &Value, ids: &[String], cadence: Option<&str>) -> Res {
+    let as_of = money_core::Day::parse_iso(d.s("as_of")).map_err(|_| Fail::Crash("ValueError"))?;
+    rebuild::paysuggest::picks(arr(d, "txns"), as_of, ids, cadence).map_err(crash)
+}
+
+/// Deposits that look like a paycheck, best first; `answered` also leaves out payers the user already said yes or no to.
+pub fn pay_suggestions(d: &Value, hub: &rusqlite::Connection, answered: bool) -> Result<Vec<Value>, Fail> {
+    let mut skip: std::collections::HashSet<String> = arr(d.at("pay"), "series").iter().map(|p| p.s("key").to_string()).collect();
+    if answered {
+        for r in db::rows(hub, "SELECT series_key FROM pay_series WHERE source='detected' AND series_key IS NOT NULL", [])? {
+            skip.insert(r.s("series_key").to_string());
+        }
+    }
+    let as_of = money_core::Day::parse_iso(d.s("as_of")).map_err(|_| Fail::Crash("ValueError"))?;
+    rebuild::paysuggest::suggest(arr(d, "txns"), as_of, &skip).map_err(crash)
 }

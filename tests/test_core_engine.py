@@ -67,8 +67,9 @@ class TrueSpend(unittest.TestCase):
         self.assertEqual(ts["pending_by_month"]["2030-06"], 1000)
         self.assertEqual(ts["totals"]["this_month_cents"], 100000 + 15000 + 1000)
         self.assertEqual(ts["totals"]["typical_cents"], 120000)
-        self.assertEqual(ts["totals"]["projection_cents"], 100000 + int(16000 * 30 / 15))
-        self.assertEqual(ts["totals"]["projection_parts"], {"bills_cents": 100000, "flexible_cents": 32000})
+        # the $200 shop (net $150 after its refund) is a whole typical month in one charge: counted once; coffee is stretched
+        self.assertEqual(ts["totals"]["projection_cents"], 100000 + 15000 + int(1000 * 30 / 15))
+        self.assertEqual(ts["totals"]["projection_parts"], {"bills_cents": 100000, "flexible_cents": 17000})
         self.assertIn("estimate", ts["basis"]["projection"])
         self.assertEqual(ts["nodes"]["groceries"]["vs_typical_cents"], 15000 - 20000)
 

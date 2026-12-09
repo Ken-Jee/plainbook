@@ -121,10 +121,10 @@ class Refusals(unittest.TestCase):
         bad = ["https://127.0.0.1:9", "http://evil.com:80", "http://127.0.0.2:80", "http://localhost:80",
                "http://u:p@127.0.0.1:80", "http://127.0.0.1:80/x", "http://127.0.0.1", "ftp://127.0.0.1:21"]
         for url in bad:
-            with self.subTest(url=url), mock.patch.dict(os.environ, {net.TEST_URL_ENV: url}), \
+            with self.subTest(url=url), mock.patch.dict(os.environ, {net.LOOPBACK_TEST_FLAG: "1", net.TEST_URL_ENV: url}), \
                     self.assertRaises(net.Refused):
                 net.plaid_post("sandbox", "/accounts/get", {}, **AUTH)
-        with mock.patch.dict(os.environ, {net.TEST_URL_ENV: "http://127.0.0.1:8080"}), \
+        with mock.patch.dict(os.environ, {net.LOOPBACK_TEST_FLAG: "1", net.TEST_URL_ENV: "http://127.0.0.1:8080"}), \
                 self.assertRaises(net.Refused):
             net.plaid_post("production", "/accounts/get", {}, **AUTH)
 
@@ -180,7 +180,7 @@ class Transport(unittest.TestCase):
 class AgainstFake(unittest.TestCase):
     def setUp(self):
         self.fake = fakeplaid.FakePlaid().start()
-        self.env = mock.patch.dict(os.environ, {net.TEST_URL_ENV: self.fake.url})
+        self.env = mock.patch.dict(os.environ, {net.LOOPBACK_TEST_FLAG: "1", net.TEST_URL_ENV: self.fake.url})
         self.env.start()
 
     def tearDown(self):
