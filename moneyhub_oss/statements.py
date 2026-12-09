@@ -144,7 +144,7 @@ def open_store(path: Path, readonly: bool = False) -> sqlite3.Connection:
     have = schema_version(conn)
     if (have or 0) < MIN_STORE_VERSION:
         conn.close()
-        raise StoreTooOld(f"moneyhub app store is at schema v{have}, statements need v{MIN_STORE_VERSION}: "
+        raise StoreTooOld(f"Plainbook app store is at schema v{have}, statements need v{MIN_STORE_VERSION}: "
                           "run `python3 -m moneyhub_oss migrate` (the deploy backs the store up first)")
     return conn
 

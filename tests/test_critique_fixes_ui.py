@@ -108,7 +108,7 @@ class CritiqueFixesChromium(_Server):
         self.assertEqual(mcp["headers"]["Authorization"], "Bearer " + raw)
         page.click("#tab-local")
         local = json.loads(page.inner_text("#snip"))["mcpServers"]["plainbook"]
-        self.assertEqual((local["command"], local["args"]), ("moneyhub", ["mcp", "--stdio"]))
+        self.assertEqual((local["command"], local["args"]), ("plainbook", ["mcp", "--stdio"]))
         self.assertNotIn(raw, page.inner_text("#snip"))  # the local app reads the key from a file
         page.click("#tab-curl")
         self.assertIn(self.base + "/api/agent/v1/tools", page.inner_text("#snip"))

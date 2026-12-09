@@ -128,6 +128,9 @@ def run(binary):
             assert tick()['queued']['queued'] == 0
             budget(spent)
             assert tick()['queued']['queued'] == 2
+            with sqlite3.connect(root/'hub/hub.sqlite') as db:
+                titles = {t for (t,) in db.execute("SELECT title FROM push_events WHERE kind='budget'")}
+            assert titles == {'Plan nearing its limit', 'Plan limit reached'}, titles
             api('DELETE','/api/plan/'+category['category'])
             assert tick('queue')['posted'] == []
             def bank(sql, args=()):

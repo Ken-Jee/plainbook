@@ -35,7 +35,7 @@ pub fn totals(accounts: &[Value], debts: &Value, assets: &[serde_json::Map<Strin
     total["manual_assets_cents"] = json!(manual);
     total["assets_cents"] = json!(total.i("assets_cents") + manual);
     total["total_cents"] = json!(total.i("total_cents") + manual);
-    total["basis"] = json!("Classified linked balances plus latest dated manual values; linked debts counted once. Unclassified accounts are not counted; their balance sign does not establish asset or debt type.");
+    total["basis"] = json!("Connected accounts with a known type, plus your latest manual assets and debts (linked debts are counted once). Accounts without a type are left out until you set one.");
     total["provenance"] = json!("linked_balances_and_manual_valuations");
     total
 }

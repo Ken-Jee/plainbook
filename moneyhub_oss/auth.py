@@ -157,7 +157,7 @@ class Lockout:
 
 # First run: with no password in the server's settings, the first visitor creates one in the app. To stop
 # someone else who reaches a fresh server first from claiming it, they must also enter a one-time setup
-# code the server prints at start (`moneyhub setup-code` makes a new one). Only a hash of the code is kept,
+# code the server prints at start (`plainbook setup-code` makes a new one). Only a hash of the code is kept,
 # in the data folder (see server::first_run in Rust).
 APP_PASSWORD_SETTING = "auth.app_password"
 SETUP_CODE_FILE = "setup-code.json"

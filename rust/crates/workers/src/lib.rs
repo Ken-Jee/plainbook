@@ -61,6 +61,6 @@ pub fn obj(v: Value) -> Map<String, Value> {
 }
 
 pub fn usage(cmd: &str, msg: &str) -> i32 {
-    eprintln!("usage: moneyhub {cmd} ...\nmoneyhub {cmd}: error: {msg}");
+    eprintln!("usage: plainbook {cmd} ...\nplainbook {cmd}: error: {msg}");
     2
 }

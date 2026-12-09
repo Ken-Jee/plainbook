@@ -94,7 +94,7 @@ WORKER_S = 90
 
 
 def worker_running(data_dir: Path, now_s: float | None = None) -> bool:
-    """True when the jobs worker (`moneyhub schedule`) ran its uploads job lately."""
+    """True when the jobs worker (`plainbook schedule`) ran its uploads job lately."""
     from datetime import datetime
     try:
         at = json.loads((Path(data_dir) / "schedule.json").read_text())["jobs"]["uploads"]["at"]

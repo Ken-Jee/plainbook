@@ -364,6 +364,25 @@ class Hardening(unittest.TestCase):
         self.assertEqual(app.request('POST', '/api/passkeys/pin', {'pin': PASSWORD}, cookie=cookie)[0], 429)
         self.assertEqual(app.request('POST', '/api/login', {'password': PASSWORD})[0], 429, 'one lock for both')
 
+    def test_passkey_steps_say_password_or_pin_like_the_sign_in_screen(self):
+        for mode, word in (('password', 'password'), ('pin', 'PIN')):
+            with self.subTest(mode=mode):
+                app = self.app(mode)
+                if mode == 'pin':
+                    app.env.pop('MONEYHUB_PASSWORD')
+                    app.env['MONEYHUB_PIN'] = '4242'
+                app.start()
+                secret = PASSWORD if mode == 'password' else '4242'
+                code, headers, raw = app.request('POST', '/api/login', {'password': secret})
+                self.assertEqual((code, json.loads(raw)['auth']), (200, mode))
+                cookie = headers['set-cookie'].split(';')[0]
+                code, _, raw = app.request('POST', '/api/passkeys/register/start', {'label': 'Synthetic key'}, cookie=cookie)
+                self.assertEqual((code, json.loads(raw)), (403, {'error': f'enter your {word} again first', 'pin_required': True}))
+                code, _, raw = app.request('POST', '/api/passkeys/pin', {'pin': 'not it'}, cookie=cookie)
+                self.assertEqual((code, json.loads(raw)['error']), (403, f'wrong {word}'))
+                self.assertEqual(app.request('POST', '/api/passkeys/pin', {'pin': secret}, cookie=cookie)[0], 200)
+                app.stop()
+
     # L7
     def test_passkey_sign_in_start_is_rate_limited(self):
         app = self.app()

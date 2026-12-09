@@ -1,0 +1,48 @@
+# Quick checks on pushes to main and on pull requests: the Rust build and tests, the JS tests, the packaging
+# tests and the shell scripts. The full suite (tools/test-all.sh) and the installer's end-to-end tests run
+# locally and in the release workflow.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust build and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: Build and test
+        run: cargo test --locked --manifest-path rust/Cargo.toml --workspace --features workers/bundled
+
+  checks:
+    name: JS, packaging and shell checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shell scripts
+        run: shellcheck -s sh install.sh tools/test-install.sh tools/test-compose.sh tools/release/*.sh tests/install/check.sh
+      - name: JS tests
+        run: node --test 'tests/js/*.test.mjs'
+      - name: Packaging tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet pyyaml cryptography
+          .venv/bin/python -m unittest tests.test_packaging

@@ -173,7 +173,7 @@ class ViewsApi(ViewsFixture):
         self.assertEqual(status, 200)
         latest = payload["revisions"][-1]
         self.assertEqual((latest["token_id"], latest["by"]), (token["id"], f"token:{token['id']}"))
-        self.assertIn("changed by agent token #", (ROOT / "moneyhub_oss" / "static" / "app.js").read_text())
+        self.assertIn("changed by assistant key #", (ROOT / "moneyhub_oss" / "static" / "app.js").read_text())
 
     def test_undo_and_reset_round_trip(self):
         original = store.get(self.srv.app.hub.hub, "home")

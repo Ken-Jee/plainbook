@@ -1,7 +1,7 @@
 {
   "name": "Plainbook",
   "short_name": "Plainbook",
-  "description": "A self-hosted personal finance hub",
+  "description": "Your own money app on your own machine",
   "start_url": "/#/dashboard",
   "scope": "/",
   "display": "standalone",

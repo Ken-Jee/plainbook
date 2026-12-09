@@ -1,20 +1,50 @@
-# Manual valuations
+# Net worth and manual items
 
-In More, use Add asset or Add debt, enter a name, custom category, value and date, then Save. Tap an item to edit its details, add a dated value or delete it. Dates cannot be in the future. The latest dated value is used in totals; entering an older value adds history without replacing the current value. Saving again for the same date corrects that date's value.
+Track things you own (like a car or home) or owe (like a personal loan) that are not in a connected bank account, and save snapshots of your net worth over time.
 
-A manual debt can link to an existing credit or loan account. Choose by account identity, including the mask or ID shown in the picker. Its linked account balance is counted once, and the manual value remains on file. Names do not establish identity. If a linked account disappears, the manual value counts again. Only one manual debt can link to each account. Assets are manual and counted separately; do not enter an asset already represented by a linked investment account.
+## Add a manual asset or debt
 
-Use Save valuation to preserve today's values on file, including each manual value's date and the linked account details. This does not sync the bank. Saved valuations remain unchanged after later edits or deletion. They are distinct from estimated cash/card history. There is no automatic snapshot schedule or historical bank-balance backfill.
+1. Open **More › Net worth** and tap **+**.
+2. Choose **Add asset** or **Add debt**.
+3. Enter a name, category, dollar value, and date (today or earlier — future dates are not allowed), then tap **Save**.
 
-Authenticated JSON endpoints, using the app's existing session and origin checks:
+Tap any manual item later to edit it, record a new dated value, or delete it:
 
-| Method | Path | Result |
+- Totals always use the **most recent date's** value.
+- Adding an older date adds history without changing the current value.
+- Saving again for the same date updates that date's value.
+- Manual assets are counted separately — do not add an asset that is already inside a connected investment account.
+
+## Link a manual debt to a connected account
+
+You can link a manual debt to an existing credit card or loan account so it is not counted twice:
+
+- Choose the account using the mask or ID shown in the picker (account names alone do not match accounts).
+- While linked, Plainbook counts the connected account's balance once and keeps your manual value on file.
+- If the connected account is later removed, the manual value counts again automatically.
+- Only one manual debt can link to each connected account.
+
+## Save a net worth snapshot
+
+Open the info button (**ⓘ**) on **More › Net worth** and tap **Save snapshot** to save a snapshot of today's numbers.
+
+- It records today's connected balances and latest manual values (with their dates and linked account details).
+- It does **not** run a bank sync.
+- Saved snapshots stay untouched even if you later edit or delete manual items.
+- Snapshots are separate from estimated cash/card history. Plainbook does not save snapshots on a schedule and does not backfill past bank balances.
+
+## API reference (for developers and agents)
+
+These endpoints require a normal app sign-in (session cookie, origin check, and request token):
+
+| Method | Path | What it does |
 |---|---|---|
-| POST | `/api/manual-assets` or `/api/manual-debts` | Create, returning `id` (201) |
-| PUT | `/api/manual-assets/{id}` or `/api/manual-debts/{id}` | Save details and dated value (200) |
-| DELETE | Either item path | Delete item and its manual history, preserving saved valuations |
-| POST | `/api/valuations/snapshots` | Save current valuation (201) |
-| GET | `/api/accounts` | Totals, `manual_assets`, `manual_debts`, `manual_history`, `valuation_snapshots` |
+| `POST` | `/api/manual-assets` or `/api/manual-debts` | Create a manual item; returns `id` (`201`) |
+| `PUT` | `/api/manual-assets/{id}` or `/api/manual-debts/{id}` | Replace item details and save a dated value (`200`) |
+| `DELETE` | `/api/manual-assets/{id}` or `/api/manual-debts/{id}` | Delete the item and its manual history (keeps saved snapshots) |
+| `POST` | `/api/valuations/snapshots` | Save a net worth snapshot (`201`) |
+| `GET` | `/api/accounts` | Returns totals, `manual_assets`, `manual_debts`, `manual_history`, and `valuation_snapshots` |
 
-Create/PUT body: `name`, `category` (1–200 characters), `balance_cents` (integer 0–10^13), `balance_as_of` (YYYY-MM-DD), and optional nullable `linked_account_id` for debts. PUT requires the full body. Invalid input returns 400, unknown items 404, duplicate linked identity 409. No bank account is modified.
+**Request body for `POST` and `PUT`:** `name` (1–200 chars), `category` (1–200 chars), `balance_cents` (integer `0` to `10^13`), `balance_as_of` (`YYYY-MM-DD`), and optional nullable `linked_account_id` (debts only). `PUT` requires all fields.
 
+Invalid input returns `400`, missing items return `404`, and linking a second debt to the same account returns `409`. No connected bank account is ever modified.

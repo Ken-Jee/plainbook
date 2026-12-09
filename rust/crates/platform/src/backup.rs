@@ -440,7 +440,7 @@ fn validate_stores(root: &Path, manifest: &Value) -> Result<()> {
     Ok(())
 }
 fn archive(path: &Path) -> Result<tar::Archive<GzDecoder<File>>> {
-    let file = File::open(path).map_err(|e| format!("not a moneyhub backup: {e}"))?;
+    let file = File::open(path).map_err(|e| format!("not a Plainbook backup: {e}"))?;
     Ok(tar::Archive::new(GzDecoder::new(file)))
 }
 pub fn inspect(path: &Path) -> Result<Value> {
@@ -448,7 +448,7 @@ pub fn inspect(path: &Path) -> Result<Value> {
     let mut manifest = None;
     for entry in tar
         .entries()
-        .map_err(|e| format!("not a moneyhub backup: {e}"))?
+        .map_err(|e| format!("not a Plainbook backup: {e}"))?
     {
         let mut entry = entry.map_err(|e| e.to_string())?;
         if entry.path().map_err(|e| e.to_string())?.as_ref() == Path::new("manifest.json") {
@@ -472,11 +472,11 @@ pub fn inspect(path: &Path) -> Result<Value> {
             }
             manifest = Some(
                 serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|e| format!("not a moneyhub backup: {e}"))?,
+                    .map_err(|e| format!("not a Plainbook backup: {e}"))?,
             );
         }
     }
-    let mut manifest = manifest.ok_or("not a moneyhub backup: the archive has no manifest.json")?;
+    let mut manifest = manifest.ok_or("not a Plainbook backup: the archive has no manifest.json")?;
     if manifest.at("format").as_i64() != Some(1) {
         return Err(format!(
             "unsupported backup format {}",

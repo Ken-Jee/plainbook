@@ -145,8 +145,8 @@ enum WidgetClient {
 func unavailableMessage(_ reason: String?) -> String {
     switch reason {
     case "unsupported_household_currency": return "Forecasts require USD"
-    case "requires_full_household_scope": return "Full household scope needed"
-    case "incomplete_source_data": return "Source data incomplete"
+    case "requires_full_household_scope": return "Needs full access"
+    case "incomplete_source_data": return "Waiting for bank data"
     default: return "Unavailable"
     }
 }

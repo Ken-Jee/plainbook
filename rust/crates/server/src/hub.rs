@@ -150,6 +150,8 @@ impl Hub {
         };
         let d = rebuild::rebuild_value(&stores, today, true).map_err(crash)?;
         let v = Arc::new(View::from_value(d, &self.hub).map_err(|_| Fail::Crash("ValueError"))?);
+        // glibc only: musl (the static release build) and macOS have no malloc_trim.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         unsafe { libc::malloc_trim(0) };
         *self.cache.borrow_mut() = Some((before, v.clone()));
         Ok(v)

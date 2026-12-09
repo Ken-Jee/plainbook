@@ -26,7 +26,7 @@ function show(title, sub, state, actions = "") {
   document.querySelectorAll("#c-steps i").forEach((el, i) => el.classList.toggle("on", i < n));
   $("#c-actions").innerHTML = actions;
 }
-const home = (label = "Back to accounts") => `<a class="btn primary" href="/#/connections">${esc(label)}</a>`;
+const home = (label = "Back to connections") => `<a class="btn primary" href="/#/connections">${esc(label)}</a>`;
 
 async function poll() {
   clearTimeout(timer);
@@ -34,17 +34,17 @@ async function poll() {
   try { d = await call("GET", "/api/connections"); } catch (e) { if (e.message !== "unauthorized") { show("Can't reach the app", "Check your connection and try again.", "", home()); } return; }
   const L = d.link || {};
   if (oauth && !id && L.id) id = L.id;
-  if (L.id !== id) { show("This session has ended", "Start again from Accounts & connections.", "", home()); return; }
+  if (L.id !== id) { show("This session has ended", "Start again from Connections.", "", home()); return; }
   const st = L.state;
-  if (st === "requested" || st === "preparing") show("Connecting securely…", "Getting a one-time Plaid session from the server.", st);
+  if (st === "requested" || st === "preparing") show("Connecting securely…", "Getting a one-time Plaid session from the sync helper.", st);
   else if (st === "ready") {
     if (!posted) {
       show("Plaid is ready", "Choose your bank and the accounts to share in Plaid's window.", st, `<button class="btn primary" id="open-plaid">Continue to Plaid</button>`);
       $("#open-plaid").addEventListener("click", () => openLink(L.link_token, true));
       if (oauth && !opened) openLink(L.link_token, false);
-    } else show("Saving the connection…", "Plaid is done; the server is picking it up.", "exchanging");
+    } else show("Saving the connection…", "Plaid is done; your sync helper is picking it up.", "exchanging");
   }
-  else if (st === "exchanging") show("Saving the connection…", "Storing it safely on your server.", st);
+  else if (st === "exchanging") show("Saving the connection…", "Saving it safely on your server.", st);
   else if (st === "syncing") show("Bringing in your accounts…", "The first sync can take up to a minute.", st);
   else if (st === "done") {
     const r = L.result || {};
@@ -63,7 +63,7 @@ function onSuccess(publicToken, meta) {
   const body = { public_token: publicToken,
     institution: m.institution ? { name: m.institution.name, institution_id: m.institution.institution_id } : undefined,
     accounts: (m.accounts || []).map((a) => ({ id: a.id, name: a.name, mask: a.mask, type: a.type, subtype: a.subtype })) };
-  show("Saving the connection…", "Plaid is done; the server is picking it up.", "exchanging");
+  show("Saving the connection…", "Plaid is done; your sync helper is picking it up.", "exchanging");
   call("POST", `/api/connections/link/${encodeURIComponent(id)}/result`, body).then(poll).catch((e) => show("That didn't finish", e.message, "", home()));
 }
 function onExit(err) {
@@ -96,8 +96,8 @@ function standIn() {
   const root = $("#sheet-root");
   const accts = [{ id: "fake-chk", name: "Basic Checking", mask: "0420", type: "depository", subtype: "checking" }, { id: "fake-sav", name: "Rainy Day Savings", mask: "7731", type: "depository", subtype: "savings" }];
   root.innerHTML = `<div class="sheet-back"></div><div class="sheet" role="dialog" aria-modal="true" aria-label="Plaid stand-in"><div class="grab"></div>
-    <div class="sheet-head"><div><div class="title">Plaid <span class="tag grey">stand-in</span></div><div class="sub">Fake backend: nothing leaves this machine</div></div></div>
-    <div class="kv"><span>Institution</span><span>Example Platypus Bank</span></div>
+    <div class="sheet-head"><div><div class="title">Plaid <span class="tag grey">stand-in</span></div><div class="sub">Test bank: nothing leaves this machine</div></div></div>
+    <div class="kv"><span>Bank</span><span>Example Platypus Bank</span></div>
     ${accts.map((a, i) => `<div class="toggle"><label for="fa${i}">${esc(a.name)} ·· ${esc(a.mask)}</label><input id="fa${i}" type="checkbox" checked data-i="${i}"></div>`).join("")}
     <div class="btn-row"><button class="btn" id="fake-cancel">Cancel</button><button class="btn primary" id="fake-ok">Continue</button></div></div>`;
   $("#fake-ok").addEventListener("click", () => {
@@ -109,5 +109,5 @@ function standIn() {
   $("#fake-cancel").addEventListener("click", () => { root.innerHTML = ""; onExit(null); });
 }
 
-if (!id && !oauth) show("No session", "Start from Accounts & connections.", "", home()); else poll();
+if (!id && !oauth) show("No session", "Start from Connections.", "", home()); else poll();
 })();

@@ -13,7 +13,7 @@ fn usage(cmd: &str) -> String {
             "txn" => "txn <search> [--limit N] [--json]",
             "cats" => "cats [month|YYYY-MM] [--json]",
             "trial" => "trial [--json]",
-            _ => "moneyhub short <bal|spent|due|subs|txn|cats|trial> [args]",
+            _ => "plainbook short <bal|spent|due|subs|txn|cats|trial> [args]",
         }
     )
 }
@@ -109,7 +109,7 @@ fn rows(value: &Value, key: &str) -> Vec<Value> {
 }
 pub fn aliases() -> i32 {
     for cmd in COMMANDS {
-        println!("alias {cmd}='moneyhub short {cmd}'");
+        println!("alias {cmd}='plainbook short {cmd}'");
     }
     0
 }
@@ -120,13 +120,13 @@ pub fn run(argv: &[String]) -> i32 {
     };
     if !COMMANDS.contains(&cmd) {
         eprintln!(
-            "moneyhub short: unknown command {cmd}\nusage: {}",
+            "plainbook short: unknown command {cmd}\nusage: {}",
             usage("")
         );
         return 2;
     }
     let bad = |e: &str| {
-        eprintln!("moneyhub {cmd}: {e}\nusage: {}", usage(cmd));
+        eprintln!("plainbook {cmd}: {e}\nusage: {}", usage(cmd));
         2
     };
     let (mut json_mode, mut help, mut args, mut limit) = (false, false, Vec::new(), 100i64);
@@ -193,7 +193,7 @@ pub fn run(argv: &[String]) -> i32 {
     for path in [&cfg.money_db, &cfg.hub_db()] {
         if !path.exists() {
             eprintln!(
-                "moneyhub: no store at {}; set MONEYHUB_DATA_DIR or run `moneyhub demo`",
+                "plainbook: no store at {}; set MONEYHUB_DATA_DIR or run `plainbook demo`",
                 path.display()
             );
             return 3;
@@ -219,7 +219,7 @@ pub fn run(argv: &[String]) -> i32 {
         Ok(s) => s,
         Err(_) => {
             eprintln!(
-                "moneyhub: the store at {} needs an upgrade; run `moneyhub migrate`",
+                "plainbook: the store at {} needs an upgrade; run `plainbook migrate`",
                 cfg.hub_db().display()
             );
             return 3;

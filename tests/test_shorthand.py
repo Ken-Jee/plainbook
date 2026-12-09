@@ -274,7 +274,7 @@ class ShorthandTest(unittest.TestCase):
         result = self.run_short("bal", env=env)
         self.assertEqual(result.returncode, 3)
         self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
-        self.assertIn("moneyhub migrate", result.stderr)
+        self.assertIn("plainbook migrate", result.stderr)
         self.assertEqual(path.stat().st_mtime_ns, before)
 
     def test_old_store_hints_migrate(self):
@@ -285,7 +285,7 @@ class ShorthandTest(unittest.TestCase):
         result = self.run_short("bal", env=env)
         self.assertEqual(result.returncode, 3)
         self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
-        self.assertIn("moneyhub migrate", result.stderr)
+        self.assertIn("plainbook migrate", result.stderr)
         self.assertEqual(path.stat().st_mtime_ns, before)
 
     def test_no_ansi_when_piped(self):
@@ -316,7 +316,7 @@ class ShorthandTest(unittest.TestCase):
         aliases = self.run_cli("aliases")
         self.assertEqual(aliases.returncode, 0, aliases.stderr)
         for name in COMMANDS:
-            self.assertIn(f"alias {name}='moneyhub short {name}'", aliases.stdout)
+            self.assertIn(f"alias {name}='plainbook short {name}'", aliases.stdout)
 
     def test_pyproject_entry_points(self):
         data = tomllib.loads((ROOT / "pyproject.toml").read_text())

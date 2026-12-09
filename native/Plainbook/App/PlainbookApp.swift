@@ -11,7 +11,7 @@ struct ConnectionView: View {
     @State private var token = ""
     @State private var connected: WidgetConnection?
     @State private var snapshot: WidgetSnapshot?
-    @State private var status = "Connect your instance"
+    @State private var status = "Connect your Plainbook server"
     @State private var busy = false
     @State private var section = "safe"
     @Environment(\.openURL) private var openURL
@@ -53,7 +53,7 @@ struct ConnectionView: View {
                             Text(displayMoney(snapshot.safeToSpend.amountCents, currency: snapshot.safeToSpend.currency, visible: connection.showAmounts))
                                 .monospacedDigit().privacySensitive()
                             if snapshot.safeToSpend.status != "available" { Text(unavailableMessage(snapshot.safeToSpend.reason)).foregroundStyle(.secondary) }
-                            Text("Source date: \(snapshot.asOf)").font(.caption)
+                            Text("As of \(snapshot.asOf)").font(.caption)
                         }
                         Section(section == "recent" ? "Recent transactions" : "Coming up") {
                             let rows = section == "recent" ? snapshot.recent.items : snapshot.upcoming.items
@@ -64,15 +64,15 @@ struct ConnectionView: View {
                                         .monospacedDigit().foregroundStyle(.secondary)
                                 }.privacySensitive()
                             }
-                            if rows.isEmpty { Text(section != "recent" && snapshot.upcoming.status != "available" ? unavailableMessage(snapshot.upcoming.reason) : "No available rows").foregroundStyle(.secondary) }
+                            if rows.isEmpty { Text(section != "recent" && snapshot.upcoming.status != "available" ? unavailableMessage(snapshot.upcoming.reason) : "Nothing to show").foregroundStyle(.secondary) }
                         }
                     }
                 } else {
                     Section("Connect") {
-                        TextField("HTTPS instance", text: $instance).textContentType(.URL).keyboardType(.URL)
+                        TextField("Server HTTPS address", text: $instance).textContentType(.URL).keyboardType(.URL)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        SecureField("Widget grant", text: $token).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Text("Use an owner-issued, read-only widget grant. Amounts start hidden.").font(.footnote)
+                        SecureField("Widget key", text: $token).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Text("Use a read-only widget key from your server. Amounts start hidden.").font(.footnote)
                         Button("Connect") {
                             Task {
                                 busy = true

@@ -196,7 +196,7 @@ fn sync_command(argv: &[String]) -> i32 {
             return sync_once(&cfg, None);
         }
         if argv.len() != 2 || argv[1] != "--watch" {
-            return Err("usage: moneyhub sync [--watch]".into());
+            return Err("usage: plainbook sync [--watch]".into());
         }
         let mut helper = platform::setup::Helper::start(&cfg)
             .inspect_err(|e| println!("setup: the app can't hand this helper bank keys ({e})"))
@@ -294,7 +294,7 @@ fn backup_command(argv: &[String]) -> i32 {
     let force = argv.iter().any(|a| a == "--force");
     let dry = argv.iter().any(|a| a == "--dry-run");
     if argv.iter().skip(1).any(|a| a == "--help" || a == "-h") {
-        println!("usage: moneyhub {} [options]", argv[0]);
+        println!("usage: plainbook {} [options]", argv[0]);
         return 0;
     }
     let rest = argv
@@ -312,12 +312,12 @@ fn backup_command(argv: &[String]) -> i32 {
     let args = match parse(&rest, if restore { &[] } else { &["out"] }, restore) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("moneyhub: error: {e}");
+            eprintln!("plainbook: error: {e}");
             return 2;
         }
     };
     if restore && !args.contains_key("path") {
-        eprintln!("moneyhub: error: archive file is required");
+        eprintln!("plainbook: error: archive file is required");
         return 2;
     }
     let result = (|| -> Result<(), String> {
@@ -484,7 +484,7 @@ pub fn run(argv: &[String]) -> Option<i32> {
         })();return Some(match result{Ok(())=>0,Err(e)=>{eprintln!("{e}");1}});
     }
     if cmd=="sessions" {
-        if argv.len()!=2||argv[1]!="revoke-all" {eprintln!("usage: moneyhub sessions revoke-all");return Some(2);}
+        if argv.len()!=2||argv[1]!="revoke-all" {eprintln!("usage: plainbook sessions revoke-all");return Some(2);}
         let result=(||->Result<usize,String>{
             let cfg=Config::from_env()?;
             let path=cfg.hub_db();
@@ -497,7 +497,7 @@ pub fn run(argv: &[String]) -> Option<i32> {
     if cmd=="short" {return Some(crate::shorthand::run(&argv[1..]));}
     if cmd=="aliases" {return Some(if argv.len()==1 {crate::shorthand::aliases()}else{2});}
     if cmd=="classify" {
-        if argv.len()!=1 {eprintln!("usage: moneyhub classify");return Some(2);}
+        if argv.len()!=1 {eprintln!("usage: plainbook classify");return Some(2);}
         let result=(||->Result<(),String>{
             let hub=crate::hub::Hub::open(Config::from_env()?)?;
             let view=hub.data().map_err(|_|"cannot profile merchants")?;
@@ -519,11 +519,11 @@ pub fn run(argv: &[String]) -> Option<i32> {
     }
     if cmd == "bank-settings" {
         let [_, flag, kind] = argv else {
-            eprintln!("usage: moneyhub bank-settings --forget {{simplefin,plaid}}");
+            eprintln!("usage: plainbook bank-settings --forget {{simplefin,plaid}}");
             return Some(2);
         };
         if flag != "--forget" || !platform::setup::KINDS.contains(&kind.as_str()) {
-            eprintln!("usage: moneyhub bank-settings --forget {{simplefin,plaid}}");
+            eprintln!("usage: plainbook bank-settings --forget {{simplefin,plaid}}");
             return Some(2);
         }
         let result = Config::from_env().and_then(|cfg| platform::setup::forget(&cfg.money_db, kind));
@@ -547,7 +547,7 @@ pub fn run(argv: &[String]) -> Option<i32> {
     }
     if cmd == "setup-code" {
         if argv.len() != 1 {
-            eprintln!("usage: moneyhub setup-code [-h]\nmoneyhub: error: unrecognized arguments");
+            eprintln!("usage: plainbook setup-code [-h]\nplainbook: error: unrecognized arguments");
             return Some(2);
         }
         return Some(crate::first_run::command());
@@ -556,7 +556,7 @@ pub fn run(argv: &[String]) -> Option<i32> {
         return None;
     }
     if argv[1..].iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: moneyhub {cmd} [options]");
+        println!("usage: plainbook {cmd} [options]");
         return Some(0);
     }
     if cmd == "bank-key" && argv.len() == 2 && argv[1] == "--show" {
@@ -566,7 +566,7 @@ pub fn run(argv: &[String]) -> Option<i32> {
                 0
             }
             Ok(None) => {
-                println!("STOP: no bank key yet; start `moneyhub sync --watch` once to make one");
+                println!("STOP: no bank key yet; start `plainbook sync --watch` once to make one");
                 1
             }
             Err(e) => {
@@ -594,7 +594,7 @@ pub fn run(argv: &[String]) -> Option<i32> {
     let args = match parsed {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("usage: moneyhub {cmd} [options]\nmoneyhub: error: {error}");
+            eprintln!("usage: plainbook {cmd} [options]\nplainbook: error: {error}");
             return Some(2);
         }
     };
@@ -614,7 +614,7 @@ pub fn run(argv: &[String]) -> Option<i32> {
                 .get("format")
                 .is_some_and(|s| !["csv", "ofx", "qfx"].contains(&s.as_str()))
     {
-        eprintln!("usage: moneyhub {cmd} [options]\nmoneyhub: error: missing or invalid argument");
+        eprintln!("usage: plainbook {cmd} [options]\nplainbook: error: missing or invalid argument");
         return Some(2);
     }
     let result = (|| -> Result<(), String> {

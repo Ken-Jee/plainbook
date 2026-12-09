@@ -139,13 +139,13 @@ def compose_recap(home: dict) -> dict:
     if n:
         tail += f" {n} thing{'s' if n > 1 else ''} to confirm."
     return {"title": "Your week", "body": s + tail,
-            "body_private": "Your week in moneyhub: spending and the month's pace." + tail,
+            "body_private": "Your week in Plainbook: spending and the month's pace." + tail,
             "url": f"#/activity?from={wk['from']}&to={wk['to']}",
             "figures": {"week_cents": wk["spent_cents"], "projection_cents": m["projection_cents"], "typical_cents": m["typical_cents"],
                         "spent_cents": m["spent_cents"], "checks": n}}
 
 
-TEST = {"title": "Notifications work", "body": "This is a test from moneyhub. Bill reminders come about 7 pm the evening before; the recap on Sunday about 6 pm.",
+TEST = {"title": "Notifications work", "body": "This is a test from Plainbook. Bill reminders arrive around 7 pm the evening before; your weekly recap arrives Sunday around 6 pm.",
         "url": "#/home"}
 
 
@@ -307,7 +307,7 @@ def status(conn, data_dir: Path) -> dict:
     now = datetime.now(timezone.utc)
     midnight = datetime.combine(datetime.now().astimezone().date(), dtime(0)).astimezone()
     return {"ready": pub is not None, "public_key": pub,
-            "reason": None if pub else "The server has no push key yet: run `moneyhub push-key --write-public` once, with MONEYHUB_VAPID_KEY set.",
+            "reason": None if pub else "The server has no push key yet: run `plainbook push-key --write-public` once, with MONEYHUB_VAPID_KEY set.",
             "prefs": prefs(conn), "devices": devices, "last_run": last,
             "queued": conn.execute("SELECT count(*) FROM push_events WHERE state='queued' AND expires_at > ?", (_utc(now),)).fetchone()[0],
             "sent_today": conn.execute("SELECT count(*) FROM push_events WHERE state='sent' AND kind != 'test' AND sent_at >= ?", (_utc(midnight),)).fetchone()[0],

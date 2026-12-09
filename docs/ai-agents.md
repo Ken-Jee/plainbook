@@ -1,37 +1,34 @@
 # AI assistants
 
-Plainbook has no AI inside. It lets an AI assistant you already use (Claude, ChatGPT, Cursor and the
-like) look at your money, or tidy it up, with a key you make and can turn off at any time.
+Plainbook has no AI built in. Instead, you can connect an AI assistant you already use (such as Claude, ChatGPT, or Cursor) with an **assistant key** that you control and can turn off at any time.
 
-**Assistants can't move money.** No key can pay, transfer, or see your bank password. Everything a
-key asks for is logged, and every change it makes can be undone.
+**Assistants cannot move money.** No assistant key can pay bills, transfer funds, or read your bank password. Every request is recorded in the activity log, and every change an assistant makes can be undone.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/agents-dark.png">
   <img alt="The AI assistants page: a note that assistants can't move money, then a new key with a name and a choice of Read only, Can sort and add notes, or Custom" src="images/agents-light.png" width="420">
 </picture>
 
-## 1. Make a key
+## 1. Make an assistant key
 
-1. Open **AI assistants** from the More menu, or go straight to `/agents`.
-2. Give the key a name, like the assistant that will use it.
-3. Pick what it can do:
-   - **Read only:** can see balances, spending and bills.
-   - **Can sort and add notes:** also changes categories and adds notes and sorting rules.
+1. Open **More › AI assistants** (or go straight to `/agents`).
+2. Give the key a name (for example, `Claude on my laptop`).
+3. Choose what this assistant can do:
+   - **Read only:** see accounts, balances, spending, bills, and paychecks.
+   - **Can sort and add notes:** read all of the above, plus change categories and add notes and sorting rules.
    - **Custom:** pick each permission yourself.
-4. Press **Create key**. The page shows the key once, with setup ready to copy for your address.
-   Save it now: it is never shown again.
+4. Pick when the key expires, then tap **Create key**.
+5. Save the key right away — it is only shown once. The page also gives you ready-to-paste setup snippets filled in with your server address.
 
-Turn a key off with **Revoke** on the same page. A key only works on the assistant API: it can't open
-the app, and it can't see or change other keys or the log.
+To turn off a key later, tap **Revoke** on the same page. An assistant key only works on the assistant API: it cannot open the app, view or manage other keys, or read the activity log.
 
 ## 2. Connect your assistant
 
-### Most apps: MCP over HTTP (Docker and every install)
+### Most apps: MCP over HTTP
 
-Plainbook serves MCP at `/mcp` on the address you open it at. With the Docker install that is
-`http://127.0.0.1:8151/mcp` on the same computer. Add it to your app's MCP settings with the key as a
-header. The page fills this in for you:
+Plainbook serves MCP at `/mcp` on the same address you open in your browser (for example, `http://127.0.0.1:8151/mcp` on this computer).
+
+Paste this into your app's MCP settings (such as `.mcp.json` for Claude Code or `~/.cursor/mcp.json` for Cursor):
 
 ```json
 {
@@ -39,55 +36,54 @@ header. The page fills this in for you:
     "plainbook": {
       "type": "http",
       "url": "http://127.0.0.1:8151/mcp",
-      "headers": {"Authorization": "Bearer mha_your_key"}
+      "headers": {
+        "Authorization": "Bearer mha_your_key"
+      }
     }
   }
 }
 ```
 
-This shape works in Claude Code (`.mcp.json`), Cursor (`~/.cursor/mcp.json`) and other apps that take
-an MCP server by URL. In Claude Code you can also run:
+In Claude Code, you can add it in one command:
 
 ```sh
 claude mcp add --transport http plainbook http://127.0.0.1:8151/mcp \
   --header "Authorization: Bearer mha_your_key"
 ```
 
-The assistant app must be able to reach that address. `127.0.0.1` works for an app on the same
-computer. For an app on another device, use the address from
-[Reach it from your phone](install.md#reach-it-from-your-phone).
+The assistant must be able to reach that address. `127.0.0.1` works for apps on the same computer. For apps on another device, use your HTTPS address (see [Reach it from your phone](install.md#reach-it-from-your-phone)).
 
-### A local app: MCP over stdio (installed without Docker)
+### Local apps without Docker: MCP over stdio
 
-If Plainbook is installed on this computer as the `moneyhub` program, an app can start it directly.
-Save the key in a file only you can read (`chmod 600`), then:
+If Plainbook is installed directly on this computer (not in Docker), an app can run `plainbook` itself. First save your key in a private file (`chmod 600 /path/to/plainbook-key`), then add:
 
 ```json
 {
   "mcpServers": {
     "plainbook": {
-      "command": "moneyhub",
+      "command": "plainbook",
       "args": ["mcp", "--stdio"],
-      "env": {"MONEYHUB_DATA_DIR": "/path/to/data", "MONEYHUB_AGENT_TOKEN_FILE": "/path/to/key"}
+      "env": {
+        "MONEYHUB_DATA_DIR": "/path/to/data",
+        "MONEYHUB_AGENT_TOKEN_FILE": "/path/to/plainbook-key"
+      }
     }
   }
 }
 ```
 
-The key comes from `MONEYHUB_AGENT_TOKEN` or the file named by `MONEYHUB_AGENT_TOKEN_FILE`, never
-from the command line. `MONEYHUB_DATA_DIR` must be the folder the app uses.
+Pass the key in `MONEYHUB_AGENT_TOKEN` or `MONEYHUB_AGENT_TOKEN_FILE` — never on the command line (the CLI refuses arguments containing `mha_`). Set `MONEYHUB_DATA_DIR` to the same data folder the app uses.
 
-**The demo is one folder down.** `moneyhub demo` keeps its data in `<data folder>/demo`, so a key made
-in the demo needs `MONEYHUB_DATA_DIR=<data folder>/demo`. If you point at the outer folder,
-`mcp --stdio` says so.
+**Using the demo?** `plainbook demo` puts its data in `<data folder>/demo`, so point `MONEYHUB_DATA_DIR` at `<data folder>/demo`. The installer's `plainbook demo` deletes its data when it stops, so use its web address instead.
 
-### The web API
+### Direct web API
 
-Every call carries the key as `Authorization: Bearer <key>`:
+Every API call sends your assistant key in the `Authorization: Bearer <key>` header:
 
 ```sh
 curl -fsS -H "Authorization: Bearer $MONEYHUB_AGENT_TOKEN" \
   http://127.0.0.1:8151/api/agent/v1/tools
+
 curl -fsS -X POST -H "Authorization: Bearer $MONEYHUB_AGENT_TOKEN" \
   -H 'Content-Type: application/json' -d '{}' \
   http://127.0.0.1:8151/api/agent/v1/call/safe_to_spend
@@ -95,14 +91,14 @@ curl -fsS -X POST -H "Authorization: Bearer $MONEYHUB_AGENT_TOKEN" \
 
 | Endpoint | What it does |
 |---|---|
-| `GET /api/agent/v1/tools` | The tools this key may use |
-| `POST /api/agent/v1/call/<tool>` | Run one tool |
-| `GET /api/agent/v1/openapi.json` | The OpenAPI description |
-| `POST /mcp` | The same tools over MCP (JSON-RPC) |
+| `GET /api/agent/v1/tools` | Lists the tools this key is allowed to use |
+| `POST /api/agent/v1/call/<tool>` | Runs one tool with a JSON body |
+| `GET /api/agent/v1/openapi.json` | Returns the full OpenAPI schema |
+| `POST /mcp` | Runs the same tools over MCP (JSON-RPC) |
 
-## What a key can do
+## What an assistant can do
 
-Nothing, until you allow it. Asking for anything outside the key is refused and logged.
+A key starts with no access. Anything outside its permissions is refused (`403`) and logged.
 
 | Permission | Tools |
 |---|---|
@@ -115,65 +111,68 @@ Nothing, until you allow it. Asking for anything outside the key is refused and 
 | See custom pages | `get_view`, `render_view_data` |
 | Build custom pages | `set_view` |
 
-Changing doesn't include seeing: a Custom key that changes categories needs to see transactions too.
+Write access does not include read access: a Custom key that changes categories also needs permission to see transactions.
 
-### "What can I spend until payday?"
+### Safe to spend and paychecks
 
-`safe_to_spend` returns the same figure as the app's **This paycheck** card: what's available on
-checking, minus every bill due before the next payday, with each bill and when the next payday is.
-`paycheck_plan` returns the **Paychecks** tab: this paycheck, then each coming payday's pay, the bills
-it covers and what is left.
+- `safe_to_spend` returns the exact number shown on Home's **This paycheck** card: available checking balance minus bills due before your next payday, along with each bill and your next payday.
+- `paycheck_plan` returns the **Bills › Paychecks** plan: this paycheck, upcoming paydays, which bills each covers, and what is left.
 
-Both add up every account and every bill, so they need balances and bills on every account and date.
-Read only and Can sort and add notes both include that. A key limited to some accounts or dates is
-refused, because the totals would show money it can't see.
+Because both tools total all accounts and bills, they require read access to balances and bills across every account and date. **Read only** and **Can sort and add notes** include this. Keys restricted to specific accounts or dates are refused (`403`) so totals cannot leak hidden accounts.
 
-### Sorting
+### Sorting charges
 
-Plainbook sorts what it can by itself ([how](bank-and-files.md#how-charges-get-sorted)). With
-**Can sort and add notes**, an assistant can sort the rest: `categorize_transaction` sets one charge
-and `add_rule` covers every charge that matches. Both count as your own changes, so the bank's category
-and the built-in list never override them.
+Plainbook sorts common stores automatically ([how sorting works](bank-and-files.md#how-charges-get-sorted)). With **Can sort and add notes**, an assistant can sort the rest:
 
-### Narrower keys
+- `categorize_transaction` sets the category on one charge (or all charges from that store).
+- `add_note` saves a note on one charge.
+- `add_rule` creates a rule for matching past and future charges.
 
-While signed in to the app, `POST /api/agents/tokens` can also limit a key to some accounts or dates,
-or let it see full account IDs:
+These changes count as your own rules, so the bank and built-in list will never overwrite them.
+
+## Safety rails
+
+- **Masked account IDs:** account IDs return as `****1234` (with `-2`, `-3` if two accounts share the last four digits) unless you explicitly allow full IDs. A masked key cannot filter by account ID.
+- **Activity log:** every call appears under **Activity log** on `/agents`. Each log entry hashes the one before it, so any edit or deletion shows as **log was changed**. Entries are kept for 365 days by default (`MONEYHUB_AGENT_AUDIT_DAYS`).
+- **Undo every change:** undo from **Activity log** on `/agents`, inside the app, via `POST /api/feedback/{id}/undo`, or via `POST /api/views/<id>/undo` for custom pages.
+- **Rate limit:** 60 calls per minute per key (`MONEYHUB_AGENT_RATE`).
+- **Untrusted text kept separate:** store names, notes, and labels are returned inside an `untrusted` field so assistants do not confuse bank text with trusted data.
+
+## Advanced
+
+### Limit a key to specific accounts or dates
+
+While signed in to Plainbook, call `POST /api/agents/tokens` to restrict a key by account or date range, or allow full account IDs:
 
 ```json
-{"label": "May only", "ttl_days": 30, "scopes": [
-  {"data_type": "transactions", "mode": "read", "accounts": [],
-   "date_from": "2026-05-01", "date_to": "2026-05-31", "redaction": "full"}
-]}
+{
+  "label": "May only",
+  "ttl_days": 30,
+  "scopes": [
+    {
+      "data_type": "transactions",
+      "mode": "read",
+      "accounts": [],
+      "date_from": "2026-05-01",
+      "date_to": "2026-05-31",
+      "redaction": "full"
+    }
+  ]
+}
 ```
 
 | Field | Values |
 |---|---|
-| `data_type` | `accounts`, `balances`, `transactions`, `bills`, `views` |
+| `data_type` | `accounts`, `balances`, `transactions`, `bills`, `views`, or `widgets` |
 | `mode` | `read` or `write` |
-| `accounts` | account IDs; empty means all of them |
+| `accounts` | List of account IDs; `[]` means all accounts |
 | `date_from`, `date_to` | `YYYY-MM-DD` |
-| `redaction` | `masked` (the default) or `full` |
-| `ttl_days` | 1 to 3650, or `null` for no expiry |
+| `redaction` | `masked` (default) or `full` |
+| `ttl_days` | `1` to `3650`, or `null` for no expiry |
 
-## Safety rails
+### Custom pages
 
-- **Masked by default.** Account IDs come back as `****1234` (with `-2`, `-3` when two accounts end
-  alike) unless you allow full ones. A masked key can't filter by account.
-- **Logged.** Every request adds a line to **Activity** on the AI assistants page. Each line is chained
-  to the one before it, so an edited or deleted line shows as **log was changed**. Lines are kept for
-  a year (`MONEYHUB_AGENT_AUDIT_DAYS`).
-- **Undo.** Every change an assistant makes can be undone: with **Undo** in Activity, from the app,
-  with `POST /api/feedback/{id}/undo`, or `POST /api/views/<id>/undo` for custom pages.
-- **Slowed down.** Each key may make 60 calls a minute (`MONEYHUB_AGENT_RATE`).
-- **Outside text is kept apart.** Text that came from a store, a note or a label comes back in a
-  separate `untrusted` field, so the assistant can tell it from real data.
-
-## Custom pages an assistant builds for you
-
-A view is a saved page of cards built from your own numbers: a number, a list, a table, a bar or line
-chart, a calendar or a note. Open one from **Views** in the app's settings. When an assistant reads a view, each card
-shows only what that assistant's key can see.
+A custom page is a saved set of cards built from your numbers (a stat, list, table, bar or line chart, calendar, or note). Open them from **Settings › Custom pages**. Each card only shows what the assistant key is allowed to read.
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $MONEYHUB_AGENT_TOKEN" \
@@ -181,8 +180,10 @@ curl -fsS -X POST -H "Authorization: Bearer $MONEYHUB_AGENT_TOKEN" \
   http://127.0.0.1:8151/api/agent/v1/call/get_view
 ```
 
-`get_view` reads a page, `set_view` checks and saves a new version, and `render_view_data` returns the
-numbers behind every card. Every save is a new version: undo steps back one, and reset returns to the
-built-in page. Views don't replace the dashboard yet: it still has cards a view can't make.
+- `get_view` reads the saved layout (plain data, never HTML).
+- `set_view` validates and saves a new version, returning an undo ID.
+- `render_view_data` runs every card's query and returns the numbers.
 
-More detail on how keys are checked and stored is in [SECURITY.md](../SECURITY.md#agent-access).
+Every save creates a new version: **Undo** steps back one version, and **Reset** restores the built-in default. Custom pages do not replace the Home screen yet.
+
+For technical security details on assistant keys, see [SECURITY.md](../SECURITY.md#agent-access).

@@ -4,62 +4,147 @@ How to set Plainbook up, reach it from your phone, and keep it backed up and up 
 
 ## Install
 
-Plainbook runs as a few small services on one machine. Docker is the easiest way. You can also run
-the native binary directly.
+One line sets up Plainbook on your own computer: the **app** you open in a browser, a **sync** worker that
+talks to your bank (it never gets the sign-in password), and a **jobs** worker for reminders and backups.
+These one-line installs are new in 0.1.0.
 
 Just looking? The [demo](../README.md#try-the-demo) needs no password and no bank.
 
-### With Docker
-
-You need Linux with Docker Engine and Compose v2. In a copy of this repository:
-
-**1. Make the (empty) password file.** Compose needs it to exist:
+### Mac or Linux
 
 ```sh
-mkdir -p secrets && chmod 700 secrets && touch secrets/moneyhub_password
+curl -fsSL https://github.com/Ken-Jee/plainbook/releases/latest/download/install.sh | sh
 ```
 
-**2. Start it:**
+No root needed. It downloads Plainbook for your computer from the latest release, checks it against the
+release's `SHA256SUMS`, starts it, and ends like this:
+
+```text
+Plainbook 0.1.0 is installed and running.
+
+  Open:        http://127.0.0.1:8151
+  Setup code:  ABCD-EFGH-JKLM   (enter it once, to create your password)
+
+It starts by itself when this computer starts.
+Update: run the same line again. Stop: plainbook stop. Remove: plainbook uninstall
+```
+
+Open the link and enter the setup code. It works once; `plainbook setup-code` makes a new one. The
+browser opens by itself when there's a screen to open it on.
+
+Options go after `sh -s --`, as in `curl -fsSL .../install.sh | sh -s -- --port 8200`:
+
+| Option | Does |
+|---|---|
+| `--port N` | Serve on 127.0.0.1:N instead of 8151. Updates keep it. |
+| `--version v0.1.0` | Install that release instead of the latest (a pre-release such as `v0.2.0-rc.1` works too). |
+| `--uninstall` | Stop Plainbook and remove the program. Your data and settings stay. |
+| `--uninstall --delete-data` | Also delete your data, settings and bank key (it asks first). |
+| `--force` | Use a settings or program folder, or replace a service file, that the installer didn't make (see below). |
+
+**Update:** run the same line again, or `plainbook update`. It replaces the program and keeps your data,
+port and settings.
+
+**Already set Plainbook up by hand?** The installer marks the folders it makes. If
+`~/.config/plainbook` (where the bank key lives) or the program folder is already there without that
+mark, it stops and changes nothing, so that two bank sync workers never share one bank key. It also
+stops at a `plainbook*.service` unit or `local.plainbook.*` LaunchAgent that it didn't write. Stop the
+old setup and move those aside, or run the installer with `--force` to use the folders and replace the
+service files. `--uninstall` only stops and removes services and program files the installer set up,
+and `--delete-data` only ever deletes folders the installer made.
+
+What it sets up:
+
+| | Linux | macOS |
+|---|---|---|
+| Program | `~/.local/share/plainbook/bin/plainbook` | `~/Library/Application Support/Plainbook/bin/plainbook` |
+| Your data | `~/.local/share/plainbook/data` | `~/Library/Application Support/Plainbook/data` |
+| Settings | `~/.config/plainbook/plainbook.env` | the same |
+| Bank key | `~/.config/plainbook/bank.key` | the same |
+| Background services | systemd user services `plainbook`, `plainbook-sync`, `plainbook-jobs` | LaunchAgents `local.plainbook.app`, `.sync` and `.jobs` |
+| Logs | `journalctl --user -u plainbook` (and `-u plainbook-sync`, `-u plainbook-jobs`) | `~/Library/Logs/Plainbook/` |
+
+The services start when you sign in and restart if they stop. On Linux the installer also turns on
+"lingering", so they start when the computer does. If your system doesn't allow that, it says so and
+gives the one `sudo loginctl enable-linger` line that does. Uninstalling leaves lingering on. Without
+systemd (some containers, older WSL), the three run as plain background processes; they don't come back
+after a restart until you run `plainbook start`.
+
+**The `plainbook` command** (in `~/.local/bin`) controls it: `plainbook start`, `stop`, `restart`,
+`status` and `uninstall`. `plainbook demo` runs a separate demo with made-up data on port 8152; your own
+data and settings are not touched. Any other command, like `plainbook backup`, runs with this install's
+data folder and settings.
+
+**Settings** go in `~/.config/plainbook/plainbook.env`, one `NAME=value` per line, then
+`plainbook restart`. Values are taken as written: `$`, `&`, `;` and spaces need no quotes, and
+nothing in the file is ever run. Space at the start and end of a line is dropped (put the value in
+quotes to keep it), and so is `export ` in front of a name. Every setting is in [Reference](reference.md#settings).
+Bank keys, if you'd rather not enter them in the app, go in `~/.config/plainbook/sync.env`: only the
+sync worker reads it.
+
+Without Docker, the app and the sync worker run as the same user, so the app could read the bank key.
+Docker keeps them apart; see [Security](../SECURITY.md).
+
+Tested so far: Ubuntu 24.04, Debian 12, Fedora 44 and Alpine 3.20 (as plain background processes) and
+Ubuntu 24.04 with systemd, all on x86_64. The program is one static file, so it needs nothing else
+installed. Each release also runs the installer on GitHub's Linux (x86_64 and ARM64) and Mac machines
+before it is published. To check that a download was built by this project's release workflow:
+`gh attestation verify plainbook-x86_64-unknown-linux-musl.tar.gz --repo Ken-Jee/plainbook`.
+
+### Windows
+
+In PowerShell:
+
+```powershell
+irm https://github.com/Ken-Jee/plainbook/releases/latest/download/install.ps1 | iex
+```
+
+It runs Plainbook in WSL (Windows Subsystem for Linux). If WSL isn't set up yet, it starts the set-up
+(Windows asks for permission) and asks you to restart and run the same line again. Then it runs the Mac
+and Linux installer inside WSL, offers to turn on systemd there, and adds a hidden item to your Start-up
+folder so Plainbook runs when you sign in (a hidden WSL session that keeps WSL running). Open
+http://127.0.0.1:8151 in Windows as usual.
+
+Options, set before the line: `$env:PLAINBOOK_PORT = 8200`, `$env:PLAINBOOK_VERSION = 'v0.1.0'`, or
+`$env:PLAINBOOK_USE = 'docker'` to use Docker Desktop instead of WSL. To remove it: `$env:PLAINBOOK_UNINSTALL = 1`, then
+the same line; add `$env:PLAINBOOK_DELETE_DATA = 1` to delete your data too. If the installer in WSL
+stops and suggests `--force`, set `$env:PLAINBOOK_FORCE = 1` and run the line again.
+
+The Windows installer has not been tried on a Windows PC yet. What it runs inside WSL is the Linux
+installer tested above.
+
+### Already use Docker?
+
+Docker is optional. You need Docker Engine with Compose v2, or Docker Desktop. In an empty folder:
 
 ```sh
-docker compose up -d --build
+curl -fsSLO https://github.com/Ken-Jee/plainbook/releases/latest/download/compose.yaml && docker compose up -d
 ```
 
-**3. Open http://127.0.0.1:8151 and create your password.** The app asks for a setup code first, so
-nobody else who reaches a fresh server can claim it. The code is in the app's log:
+It pulls the image `ghcr.io/ken-jee/plainbook` (for amd64 and arm64) and starts the app, sync and jobs.
+Open http://127.0.0.1:8151 and create your password. The app asks for a setup code first, so nobody
+else who reaches a fresh server can claim it. The code is in the app's log:
 
 ```sh
 docker compose logs app | grep "setup code"
 ```
 
-It works once. `docker compose exec app moneyhub setup-code` makes a new one. Wrong codes are only
+It works once. `docker compose exec app plainbook setup-code` makes a new one. Wrong codes are only
 slowed down, never locked; if that still gets in your way (say, someone else keeps guessing through the
-same proxy), put a password in `secrets/moneyhub_password` and restart instead. After that, the app
-offers Face ID (or your device's passkey) for next time. Only a scrambled (scrypt) copy of the
-password is kept, in the app's data.
+same proxy), [keep the password in a file](#keep-the-password-in-a-file) instead. After that, the app
+offers Face ID (or your device's passkey) for next time. Only a scrambled (scrypt) copy of the password
+is kept, in the app's data.
 
-Rather keep the password in that file? Put it in before step 2 (8 characters or more; the app refuses
-the sample below). A password in the file always wins over one made in the app:
-
-```sh
-printf '%s' 'pick-a-long-passphrase' > secrets/moneyhub_password
-chmod 600 secrets/moneyhub_password
-sudo chown 10001:10001 secrets/moneyhub_password
-```
-
-The app runs as user 10001 inside the container, so a file with a password in it must belong to that
-user. No sudo? `docker run --rm -v "$PWD/secrets:/s" alpine chown 10001:10001 /s/moneyhub_password`
-does the same.
-
-That starts three services: the **app** you open in a browser, a **sync** worker that talks to your
-bank (it never gets the sign-in password), and a **jobs** worker for reminders and backups. To connect a
-bank, open **Connections** in the app, or see [Connect a bank](bank-and-files.md#connect-a-bank).
+**Update:** `docker compose pull && docker compose up -d`. To connect a bank, open **Connections** in
+the app, or see [Connect a bank](bank-and-files.md#connect-a-bank).
 
 #### Good to know
 
 - **Only this machine can reach it.** The port listens on 127.0.0.1. To use it from your phone, put
   it [behind HTTPS](#reach-it-from-your-phone).
 - **Another port:** `MONEYHUB_PORT=9000 docker compose up -d`.
+- **A set version:** `PLAINBOOK_VERSION=0.1.0 docker compose up -d` (or put it in `.env`). The default is
+  the latest release.
 - **Your data** lives in the Docker volume `data`: the databases, receipt photos, logos and
   `backups/`. `docker compose down` keeps it. `docker compose down -v` deletes it.
 - **Your bank key** lives in the volume `bank-key`, which only the sync worker mounts. The sync worker
@@ -80,19 +165,52 @@ keys entered in the app. Both files are already in
 `.gitignore`; keep them readable only by you (`chmod 600`). Every setting is listed in
 [Reference](reference.md#settings).
 
+#### Keep the password in a file
+
+Rather keep the password in a file than make it in the app? Put it in `secrets/moneyhub_password` next to
+`compose.yaml` (8 characters or more; the app refuses the sample below), get
+[`compose.password.yaml`](../compose.password.yaml) too, and start with both files. A password in the file
+always wins over one made in the app:
+
+```sh
+mkdir -p secrets && chmod 700 secrets
+printf '%s' 'pick-a-long-passphrase' > secrets/moneyhub_password
+chmod 600 secrets/moneyhub_password
+sudo chown 10001:10001 secrets/moneyhub_password
+curl -fsSLO https://github.com/Ken-Jee/plainbook/releases/latest/download/compose.password.yaml
+docker compose -f compose.yaml -f compose.password.yaml up -d
+```
+
+To skip the `-f` flags next time, put `COMPOSE_FILE=compose.yaml:compose.password.yaml` in `.env`. The
+app runs as user 10001 inside the container, so the file must belong to that user. No sudo?
+`docker run --rm -v "$PWD/secrets:/s" alpine chown 10001:10001 /s/moneyhub_password` does the same. Only
+the app and jobs services get the file; the sync worker never does.
+
+Upgrading from a version before 0.1.0 with a password in `secrets/moneyhub_password`? `compose.yaml` no
+longer reads that file by itself: add `compose.password.yaml` as above, or the app asks for a setup code.
+
+## Advanced: install by hand
+
+### With Docker, from a copy of the repository
+
+In a copy of this repository, `docker compose up -d --build` builds the image from source instead of
+pulling it. Everything in [Docker](#already-use-docker) above applies. To update, get the new version, then run the
+same command again; keep `--build`, which also gives the `helper` and `bank-key` volumes the right owner
+when Docker first creates them.
+
 ### Without Docker
 
 You need Rust 1.99.1 or newer, a C compiler, pkg-config and the OpenSSL development headers. The core runtime does not need Python. In a copy of this repository:
 
 ```sh
-cargo install --path rust/crates/server --bin moneyhub --locked --features workers/bundled
+cargo install --path rust/crates/server --locked --features workers/bundled
 export MONEYHUB_DATA_DIR="$PWD/data"
-moneyhub serve
+plainbook serve
 ```
 
 Open http://127.0.0.1:8151 and create your password with the setup code `serve` prints when it starts
-(`moneyhub setup-code` makes a new one). To set it on the command line instead, start with
-`MONEYHUB_PASSWORD='pick-a-long-passphrase' moneyhub serve` (your own passphrase; the app refuses the
+(`plainbook setup-code` makes a new one). To set it on the command line instead, start with
+`MONEYHUB_PASSWORD='pick-a-long-passphrase' plainbook serve` (your own passphrase; the app refuses the
 sample). A password set that way always wins. Bank sync runs as its own process: see
 [Connect a bank](bank-and-files.md#without-docker). `serve` refuses to start if any bank setting
 (`MONEYHUB_BANK_KEY`, `PLAID_CLIENT_ID`, `PLAID_SECRET`, `MONEYHUB_SIMPLEFIN_ACCESS_URL`,
@@ -109,7 +227,7 @@ like the data folder, so running the app and the helper as separate users isn't 
 To skip sign-in while you try things out (only allowed on 127.0.0.1):
 
 ```sh
-MONEYHUB_NO_AUTH=1 moneyhub serve --bind 127.0.0.1
+MONEYHUB_NO_AUTH=1 plainbook serve --bind 127.0.0.1
 ```
 
 Without sign-in, Plainbook answers only requests made straight to `localhost`, `127.0.0.1` or
@@ -151,10 +269,10 @@ For a native install, keep that host in its own environment:
 ```sh
 python3 -m venv .plugin-venv
 .plugin-venv/bin/pip install .
-PYTHONPATH="$PWD" MONEYHUB_PLUGIN_PYTHON="$PWD/.plugin-venv/bin/python" MONEYHUB_PLUGINS=plugins.yourplugin moneyhub serve
+PYTHONPATH="$PWD" MONEYHUB_PLUGIN_PYTHON="$PWD/.plugin-venv/bin/python" MONEYHUB_PLUGINS=plugins.yourplugin plainbook serve
 ```
 
-Keep `moneyhub` on the native binary's path. The plugin environment also contains the retained Python fallback; activating it changes which `moneyhub` command runs.
+Run the native `plainbook` here. The plugin environment also holds the Python test copy under the old name `moneyhub`, so while that environment is active, `moneyhub` runs the wrong program.
 
 For Docker, use the optional plugin image with the same service definitions:
 
@@ -166,73 +284,51 @@ Put plugin modules under `plugins/` and set `MONEYHUB_PLUGINS=plugins.yourplugin
 
 ### Keep the password out of the environment
 
-A password made in the app is already stored this way. For one in the settings, store a scrambled
-(hashed) copy instead of the password itself:
+A password created in the app is already stored scrambled (hashed). For a password in `.env` or your environment, you can store a hash instead of plain text:
 
 ```sh
-printf '%s' 'pick-a-long-passphrase' | moneyhub passwd-hash
+printf '%s' 'pick-a-long-passphrase' | plainbook passwd-hash
 # prints scrypt$...
 ```
 
-Set `MONEYHUB_PASSWORD_HASH` to that value. In `.env`, wrap it in single quotes, or Docker Compose
-will mangle the `$` signs:
+Put that value in `MONEYHUB_PASSWORD_HASH`. In `.env`, wrap it in single quotes so Docker Compose does not change the `$` signs:
 
 ```sh
 MONEYHUB_PASSWORD_HASH='scrypt$...'
 ```
 
-It wins over a plain password. New hashes use scrypt cost 131072 (2^17); hashes made by older
-versions (cost 16384) still work. A cheaper cost or a hash shorter than 32 bytes is refused at
-start-up: make a new one with `moneyhub passwd-hash`.
+A hashed password always wins over a plain password. New hashes use scrypt cost 131072 (`2^17`); older hashes (cost 16384) still work. Anything weaker or shorter than 32 bytes stops the app from starting — make a new hash with `plainbook passwd-hash`.
 
-Wrong passwords are counted per address (an IPv6 address counts by its /64 network). After 5 misses
-that address is locked out for 30 seconds, and each further miss doubles the wait, up to 15 minutes.
-On top of that there is a limit for the whole install: after 20 misses from any addresses, with no
-quiet 10 minutes in between, every password attempt has to wait 5 seconds after the last miss.
-Passkey sign-in and existing sign-ins are not affected, so this cannot lock you out of a browser that
-is already signed in. Each miss is written to the log with the address it came from, never the
-password. The counts survive a restart.
+#### Wrong-password limits
 
-Someone who keeps guessing from changing addresses can keep that whole-install limit going for as
-long as they like. So that this cannot keep you out, a browser you have signed in with before skips
-the whole-install wait (never its own address's lock): every successful sign-in sets a long-lived
-`mh_device` cookie for that. **Sign out everywhere**, `moneyhub sessions revoke-all` and a password
-change cancel every such cookie. During a flood, a browser that has never signed in, or has cleared
-its cookies, cannot sign in with the password until the flood stops. If that matters, limit who can
-reach the sign-in page (a VPN, Tailscale, or an allow-list on your proxy).
+- **Per address:** after 5 wrong guesses from one IP address (or IPv6 `/64` network), that address waits 30 seconds. Each extra miss doubles the wait, up to 15 minutes.
+- **Whole server:** after 20 misses from any address without a 10-minute break, every password try waits 5 seconds after the last miss.
+- **Existing sign-ins stay working:** passkeys and browsers already signed in are never locked out. Each miss logs the IP address, never the password. Counts survive restarts.
+- **Known browsers skip the whole-server wait:** each successful sign-in sets an `mh_device` cookie so a flood of guesses from random addresses does not block a browser you have used before (its own address lock still applies). **Sign out everywhere**, `plainbook sessions revoke-all`, and a password change cancel all known-browser cookies. During a flood, a brand-new browser (or one with cleared cookies) cannot sign in with a password until the flood stops; if that matters, put the sign-in page behind a VPN, Tailscale, or a proxy allow-list.
 
-A PIN (`MONEYHUB_PIN`) is meant for a copy that only you use on one computer: one shorter than 8
-characters is accepted only when Plainbook listens on 127.0.0.1, and Plainbook then answers only
-requests made straight to that computer, like `MONEYHUB_NO_AUTH`. Use a password to reach it from
-your phone.
+A PIN (`MONEYHUB_PIN`) is for a local-only copy on one computer. A PIN shorter than 8 characters only works when Plainbook listens on `127.0.0.1` and answers only direct local requests (no proxy), just like `MONEYHUB_NO_AUTH`. Use a password to reach Plainbook from your phone.
 
 ### How long a sign-in lasts
 
-A sign-in ends after 30 days without use, and after 90 days in any case. Changing the password (or
-the PIN, the hash, or turning sign-in off) ends every existing sign-in the next time Plainbook starts.
-To end them all now, choose **Sign out everywhere** in the app's menu, or run:
+A sign-in ends after 30 days unused, or 90 days total. Changing the password, hash, PIN, or sign-in mode ends every sign-in the next time Plainbook starts.
+
+To sign out every device right now, tap **Sign out everywhere** in Settings, or run:
 
 ```sh
-moneyhub sessions revoke-all
+plainbook sessions revoke-all
 ```
 
-Agent keys, receipt-upload keys and passkeys are separate and keep working; revoke agent and
-receipt-upload keys on the AI assistants page. If you
-changed your password before upgrading to this version, run `moneyhub sessions revoke-all` once.
+Assistant keys, receipt upload keys, and passkeys are separate and keep working. Revoke assistant keys and receipt upload keys on the **AI assistants** page. If you changed your password before upgrading to this version, run `plainbook sessions revoke-all` once.
 
 ### Add it to your home screen
 
-Once it's [behind HTTPS](#reach-it-from-your-phone), open it in your phone's browser and choose **Add to Home Screen**.
-It then opens like an app. For reminders, see `MONEYHUB_NOTIFIER` in [Reference](reference.md#settings).
+Once Plainbook is [behind HTTPS](#reach-it-from-your-phone), open it in your phone's browser and choose **Add to Home Screen**. To turn on phone reminders, see `MONEYHUB_NOTIFIER` in [Reference](reference.md#settings).
 
 ## Reach it from your phone
 
-Plainbook only listens on the machine it runs on. To use it from your phone or another computer, put
-a web server in front of it that handles HTTPS, and leave Plainbook itself on 127.0.0.1.
+By default, Plainbook only listens on the machine it runs on (`127.0.0.1`). To open it from your phone or another computer, put a small web server (a "reverse proxy") in front of it that adds HTTPS, and leave Plainbook on `127.0.0.1`.
 
-Any such server (a "reverse proxy") works. Two examples:
-
-**Caddy** gets a certificate for you:
+**Caddy** (gets an HTTPS certificate automatically):
 
 ```
 hub.example.com {
@@ -259,180 +355,135 @@ server {
 }
 ```
 
-Never expose Plainbook directly to the internet with `MONEYHUB_NO_AUTH`.
+Never expose Plainbook to the internet with `MONEYHUB_NO_AUTH`.
 
 ### What Plainbook checks
 
-- **Sign-in cookie:** always `HttpOnly` and `SameSite=Lax`, and also `Secure` when the proxy sends
-  `X-Forwarded-Proto: https` or when `MONEYHUB_ORIGIN` or `MONEYHUB_ORIGINS` is an `https://`
-  address. In that case every response also tells browsers to use HTTPS only
-  (`Strict-Transport-Security`).
-- **Only your addresses.** When `MONEYHUB_ORIGINS` (or `MONEYHUB_ORIGIN`) is set, a browser request
-  for any other host name is refused, apart from `localhost`, `127.0.0.1` and `[::1]`. List every address you use,
-  such as a LAN address `http://192.168.1.20:8151`. Agent and receipt-upload keys are not limited this way.
-- **Changes must come from the app's own page.** Any request that changes something is refused unless
-  the browser says it came from the app itself.
+- **Sign-in cookie:** always `HttpOnly` and `SameSite=Lax`. The cookie is also `Secure` when the proxy sends `X-Forwarded-Proto: https`, or when `MONEYHUB_ORIGIN` / `MONEYHUB_ORIGINS` has an `https://` address. Only in the second case does every response also carry `Strict-Transport-Security`.
+- **Allowed addresses:** when `MONEYHUB_ORIGINS` (or `MONEYHUB_ORIGIN`) is set, browser requests to any other host name are refused (except `localhost`, `127.0.0.1`, and `[::1]`). List every address you open Plainbook at, such as a LAN address `http://192.168.1.20:8151`. Assistant keys and receipt upload keys are not limited this way.
+- **Same-site protection:** any browser request that changes data is refused unless it comes from Plainbook's own page.
 
 #### If changes are refused behind your proxy
 
-Some older proxies drop the headers that prove where a request came from (`Sec-Fetch-Site` and
-`Origin`). Add your public address in `.env`:
+Some older proxies strip the browser headers (`Sec-Fetch-Site` and `Origin`) that prove a request came from Plainbook. Add your public address in `.env`:
 
 ```sh
 MONEYHUB_ORIGINS=https://hub.example.com
 ```
 
-Each entry matches one exact address, scheme included: listing `https://hub.example.com` does not allow
-`http://hub.example.com`, and a bare `hub.example.com` matches nothing. A request whose `Origin` matches its own `Host` is
-always accepted. A request with neither `Origin` nor `Referer` is refused. Setting this also limits
-which host names Plainbook answers (see above), so include every address you open it at.
+Each entry must include the full scheme (`https://` or `http://`): `https://hub.example.com` does not match `http://hub.example.com`, and a bare host name matches nothing. Requests whose `Origin` matches `Host` are always allowed; requests with neither `Origin` nor `Referer` are refused. Because this setting also limits allowed host names, include every address you use.
 
 #### Wrong-password lockouts behind a proxy
 
-Behind a proxy, every visitor seems to come from the proxy's address, so one person's wrong passwords
-could lock out everyone. If your proxy sets `X-Forwarded-For`, tell Plainbook to count by that instead, in `.env`:
+Behind a proxy, every visitor looks like the proxy's IP address, so one person's wrong guesses could lock out everyone. If your proxy sets `X-Forwarded-For`, tell Plainbook to count by that address in `.env`:
 
 ```sh
 MONEYHUB_TRUSTED_PROXY=1
 MONEYHUB_TRUSTED_PROXY_FROM=172.18.0.1/32
 ```
 
-Only do this when the app can be reached **only** through the proxy; otherwise someone could pick the
-address they're counted under.
+Only turn this on if Plainbook can be reached **only** through your proxy — otherwise someone could fake their IP address.
 
-`MONEYHUB_TRUSTED_PROXY_FROM` lists the addresses allowed to send that header (default
-`127.0.0.1/32,::1/128`). With the shipped `compose.yaml`, a proxy on the same machine reaches the app
-through Docker's network gateway (often `172.18.0.1`; the default bridge is `172.17.0.1`), not
-127.0.0.1. Check yours with `docker network inspect` before setting it. Anything else is counted under
-its own address, whatever headers it sends.
+`MONEYHUB_TRUSTED_PROXY_FROM` lists which proxy IP addresses may send `X-Forwarded-For` (default `127.0.0.1/32,::1/128`). With the shipped `compose.yaml`, a proxy on the same host reaches Docker through Docker's network gateway (often `172.18.0.1`, or `172.17.0.1` on the default bridge), not `127.0.0.1`. Check your gateway with `docker network inspect`. Any other sender is counted under its own IP address.
 
 ## Backups and updates
 
 ### Back up
 
-A backup is one `.tar.gz` file holding your databases, bill statements, receipt photos, added files
-and the logo cache, with a list of every file and its checksum.
-
-It uses the configured bank and statement paths, including paths outside the data directory, and
-captures the paired app/passkey identity, existing session key, pending receipt/sync markers and
-scheduler state. It excludes environment/configuration files and externally supplied secrets.
-The output identifies `complete`, `database-only` or `legacy-incomplete` archives. A never-served
-headless installation may have no session key; its archive records that absence and remains
-incomplete. Backup never generates a key. Incomplete archives cannot preserve missing credentials
-and are not full backups.
+Run a backup at any time:
 
 ```sh
-moneyhub backup                                  # into <data>/backups/
-moneyhub backup --no-files --out /srv/backups    # database-only checkpoint, without media
+plainbook backup                                 # saves to <data folder>/backups/
+plainbook backup --no-files --out /srv/backups   # databases only, skip photos and logos
 ```
 
-Under Docker the **jobs** service makes one every day and keeps the last 7 daily and 4 weekly
-backups.
+Under Docker, the `jobs` service makes a backup every day and keeps the last 7 daily and 4 weekly copies.
 
-Backups are not encrypted. Encrypt them before they leave the machine. Besides your financial data,
-a backup holds `session.key` and a scrypt verifier of the sign-in password (the app uses it to notice
-a password change), so someone with a backup can try to guess the password offline. A long password
-makes that impractical.
+A backup is one `.tar.gz` file containing your databases (`hub.sqlite`, `bank.sqlite`, `passkeys.sqlite`), `session.key`, bill statements, receipt photos, uploaded files, logo cache, and a checksum list of every file. It includes configured `MONEYHUB_BANK_DB` and `MONEYHUB_STATEMENTS` paths even if they live outside your data folder. It does **not** include `.env`, `.env.sync`, your bank key, or external secret files.
 
-Configured roots must be absolute and have no symlinked ancestor. A busy sync/intake job can make a
-checkpoint fail safely; check its result and retry after the job finishes. The daily scheduler may
-wait until its next interval after a failed attempt.
+**Backups are not encrypted.** Encrypt them before copying them off your machine. A backup contains your financial data, `session.key`, and a scrypt password verifier (used to detect password changes), so anyone with a backup file can test password guesses offline. A long password makes that impractical.
+
+#### Backup details
+
+- The command reports whether the archive is `complete`, `database-only`, or `legacy-incomplete`.
+- A server that has never been started has no `session.key`; `plainbook backup` never creates one, so that archive is marked incomplete and does not preserve sign-ins.
+- Configured folders must be full (absolute) paths with no symlinked parent folders.
+- If a bank sync or file import is busy, backup exits safely without writing a bad copy — wait for the job to finish and try again. The daily schedule retries on its next interval.
 
 ### Restore
 
-A restore checks every file against its checksum before it writes anything. It won't overwrite your
-current files unless you add `--force`, and then it retains a generation under
-`pre-restore-<time>-<token>/`. The configured external bank and statements are owned restore
-destinations too: an existing bank requires `--force`, even when the data directory is empty.
-Only the three owned databases' WAL/SHM/journal sidecars move. Sidecars move before new main
-database files are installed.
+Check a backup file first, then restore it:
 
 ```sh
-moneyhub restore /srv/backups/moneyhub-<time>.tar.gz --dry-run    # check only
-moneyhub restore /srv/backups/moneyhub-<time>.tar.gz
+plainbook restore /srv/backups/moneyhub-<time>.tar.gz --dry-run    # check only, writes nothing
+plainbook restore /srv/backups/moneyhub-<time>.tar.gz
 ```
 
-Under Docker, stop the app first:
+Under Docker, stop all Plainbook services first (and stop `ocr` too if you run it):
 
 ```sh
 docker compose stop app sync jobs
 docker compose run --rm app \
-  moneyhub restore /data/backups/moneyhub-<time>.tar.gz --force
+  plainbook restore /data/backups/moneyhub-<time>.tar.gz --force
 docker compose start app sync jobs
 ```
 
-If you run the photo reader (`ocr`), stop and start it too.
+Without Docker, stop the web app, sync helper, background jobs, file watchers, local CLI/MCP clients, and any other program reading the databases before restoring.
 
-Stop intake watchers, local command/MCP clients and any older binary or external SQL writer before
-restoring. The current app CLI holds its lifecycle lease through fallback and plugin dispatch;
-the standalone `moneyhub-workers` store commands also hold it. Restore requires an exclusive
-lease. Help, password hashing, bank-key generation and alias installation do not open app
-stores; serve holds the lease in its Hub, and restore takes its own exclusive lease.
-An unfinished `restore-journal.json` or `.pending` refuses store opening,
-headless jobs and new checkpoints until the complete generation is recovered. Do not bypass the
-journal refusal by restarting individual workers.
+What restore does:
 
-For a damaged current installation, keep every original file and sidecar. Restore the good archive
-to new empty destinations using explicit `MONEYHUB_DATA_DIR`, `MONEYHUB_BANK_DB` and
-`MONEYHUB_STATEMENTS` paths. Verify its identity, balances and pending work before changing service
-configuration. In-place restore refuses an unreadable current generation and retains an unverified
-copy for diagnosis; it does not silently discard damaged originals.
+- Checks every file's checksum before writing anything.
+- Refuses to overwrite existing files unless you pass `--force` (including an existing bank database at `MONEYHUB_BANK_DB`, even if the data folder is empty).
+- With `--force`, moves your current files into `pre-restore-<time>-<token>/` instead of deleting them, and moves SQLite sidecar files (`-wal`, `-shm`, `-journal`) for the three owned databases before putting the restored files in place.
+- Brings back sign-ins, passkeys, and revocations from the time of the backup (only complete archives with the original `session.key` keep existing sign-ins). Run `plainbook sessions revoke-all` if you revoked anything after the backup was taken.
 
-An ordinary failed install rolls back all moved roles and keeps the prior generation. A process
-interruption leaves a private journal containing each old/new sibling and the recovery recipe.
-Stop all processes before following it. With `installing`, recover every recorded old role, not
-just one database; with `committed`, keep the complete installed generation and finish cleanup.
-A lone pending journal without a published journal means installation did not begin; retain and
-inspect it and staging files before cleanup. Private extraction files can remain in the system
-temporary directory after a killed process. These are process-recovery tools, not a promise of
-power-loss or cross-filesystem atomicity. Inspect all destinations and the retained generation
-after filesystem or power failure, and never start a mixed generation.
+#### If a restore is interrupted or files are damaged
 
-Only complete archives with the original session key can preserve existing sign-ins. A restore
-returns credential/revocation state to the checkpoint: review later revocations before exposing
-the recovered installation. Legacy-incomplete archives do not recover missing credentials.
+- **Normal failure:** restore puts your previous files back automatically.
+- **Killed mid-restore:** Plainbook leaves a private `restore-journal.json` (or `.pending` file) and refuses to open the databases until you finish recovery. Don't get around this by restarting workers. To recover:
+  1. Stop every Plainbook process.
+  2. Read the journal. It lists each old and new file and the steps to recover.
+  3. If it says `installing`, put every old file back, not just one database.
+  4. If it says `committed`, keep all the new files and clean up.
 
-The destination folder alone does not determine session validity; the restored key, identity and
-session records do.
+  If only a `.pending` file exists, installation never started; look at it and the staging files before cleaning up. Temporary extraction files may remain in your system temp folder.
+- **Damaged current files:** leave every original file and sidecar untouched. Restore your good backup into brand-new empty paths using explicit `MONEYHUB_DATA_DIR`, `MONEYHUB_BANK_DB`, and `MONEYHUB_STATEMENTS` settings, and verify your balances before switching over. In-place restore refuses an unreadable current install and keeps an unverified copy for diagnosis.
+- **Power loss or cross-filesystem moves:** these journals recover from stopped processes, not power loss or filesystem failures. After a crash or power outage, inspect all destination folders and `pre-restore-*` files and never start Plainbook with a mix of old and new files.
+- **Exclusive lock:** restore takes an exclusive lock on the data folder (`serve`, CLI, plugins, and `moneyhub-workers` hold shared/lifecycle locks; read-only helpers like `--help`, `passwd-hash`, `bank-key`, and `aliases` do not open the databases).
 
 ### Update
 
-Get the new version, then:
+- **One-line installer** (Mac, Linux, WSL): run the same line again. Windows: run the PowerShell line again.
+- **Docker:** `docker compose pull && docker compose up -d`.
+- **A copy of the repository:** get the new version, then `docker compose up -d --build`. Keep `--build`, so
+  Docker makes new volumes (`helper` and `bank-key`) with the right file owner.
+
+On start, Plainbook backs up and upgrades its database by itself. When you run the program by hand,
+run the upgrade yourself:
 
 ```sh
-docker compose up -d --build
+plainbook migrate --status    # see current version and waiting upgrades
+plainbook migrate             # back up, then upgrade
 ```
 
-Keep `--build`: it rebuilds the image, which is what gives the `helper` and `bank-key` volumes (new in this
-version) the right owner when Docker first creates them.
-
-On start, the app upgrades its database to the new version, taking a backup first. Without Docker,
-run it yourself:
-
-```sh
-moneyhub migrate --status     # what version you're on, and what's waiting
-moneyhub migrate              # back up, then upgrade
-```
-
-It's safe to run again, and it can skip several versions at once.
+`plainbook migrate` is safe to run more than once and can jump across multiple versions.
 
 ### Scheduled jobs
 
-Under Docker, two services run in the background:
+Under Docker, two background services run alongside the web app:
 
-| Service | Does |
+| Service | What it does |
 |---|---|
-| `sync` | Syncs your bank every 30 minutes (every 4 hours for SimpleFIN), and right away when you ask |
-| `jobs` | Checks for reminders to send every 5 minutes, matches receipts every 30 minutes, makes the daily backup, once a day clears assistant log lines older than `MONEYHUB_AGENT_AUDIT_DAYS`, and every few seconds imports bank files uploaded in the app |
+| `sync` (sync helper) | Syncs your bank every 30 minutes (every 4 hours for SimpleFIN), and right away when you ask |
+| `jobs` (background jobs) | Checks phone reminders every 5 minutes, matches receipts every 30 minutes, runs the daily backup, trims assistant activity logs older than `MONEYHUB_AGENT_AUDIT_DAYS` once a day, and imports uploaded bank files every few seconds |
 
-Only the `sync` service talks to your bank, and only it reads `.env.sync`. Jobs that can't run are
-skipped, such as receipt matching when `MONEYHUB_RECEIPTS=0`.
+Only `sync` talks to your bank and reads `.env.sync`. Disabled jobs (such as receipts when `MONEYHUB_RECEIPTS=0`) are skipped automatically.
 
-To run the jobs that are due once and stop:
+To run all due jobs once and exit:
 
 ```sh
 docker compose run --rm jobs \
-  moneyhub schedule --once --jobs push,receipts,backup,audit,uploads
+  plainbook schedule --once --jobs push,receipts,backup,audit,uploads
 ```
 
-`schedule --interval <seconds>` runs every job at that interval instead of its own.
+Use `schedule --interval <seconds>` to run every listed job on one fixed timer instead of each job's default interval.

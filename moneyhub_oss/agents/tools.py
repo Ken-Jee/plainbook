@@ -163,51 +163,51 @@ def _add(tool: Tool) -> None:
 
 
 _add(Tool("list_accounts", "accounts", "read", _schema(),
-          "Accounts the grant covers, with balances; names and ids are untrusted text.", _read_accounts))
+          "Accounts this key can see, with balances; names and IDs are untrusted text.", _read_accounts))
 _add(Tool("get_balances", "balances", "read", _schema({"account": ACCOUNT}),
-          "Current and available balances for the grant's accounts.", _read_balances))
+          "Current and available balances for the accounts this key can see.", _read_balances))
 _add(Tool("search_transactions", "transactions", "read",
           _schema({"query": {"type": "string", "maxLength": 200}, "account": ACCOUNT, "from": DATE, "to": DATE,
                    "limit": LIMIT}),
-          "Transactions inside the grant window and accounts, newest first.", _read_transactions))
+          "Transactions inside this key's accounts and date range, newest first.", _read_transactions))
 _add(Tool("list_bills", "bills", "read", _schema(),
-          "The bills the app counts: seen in the bank plus your list, with amounts, cadence, next dates and a monthly total.", _read_bills))
+          "The bills Plainbook counts: recurring charges from your bank plus your list, with amounts, schedule, next dates and a monthly total.", _read_bills))
 _add(Tool("list_subscriptions", "bills", "read", _schema(),
-          "Subscriptions detected from transactions inside the grant.", _read_subscriptions))
+          "Subscriptions found in transactions this key can see.", _read_subscriptions))
 _add(Tool("spending_summary", "transactions", "read", _schema({"period": PERIOD}),
-          "Spend and income totals by top-level category for a period.", _read_spend))
+          "Spending and income totals by top-level category for a period.", _read_spend))
 _add(Tool("safe_to_spend", "bills", "read", _schema(),
-          "What is safe to spend until the next payday: available on checking minus the bills due before it, the same "
-          "figure as the app's This paycheck card. Needs balances and bills read on every account.", _read_safe,
+          "What is safe to spend until the next payday: available checking cash minus bills due before payday (same as "
+          "the This paycheck card). Needs read access to balances and bills on every account.", _read_safe,
           also=("balances",)))
 _add(Tool("paycheck_plan", "bills", "read", _schema(),
-          "This paycheck and the coming paydays: pay, the bills each one covers and what is left, as on the app's "
-          "Paychecks tab. Needs balances and bills read on every account.", _read_plan, also=("balances",)))
+          "This paycheck and upcoming paydays: pay, the bills each one covers and what is left (same as the Paychecks "
+          "tab). Needs read access to balances and bills on every account.", _read_plan, also=("balances",)))
 _add(Tool("categorize_transaction", "transactions", "write",
           _schema({"transaction_id": {"type": "string", "minLength": 1, "maxLength": 200},
                    "category": CATEGORY, "scope": {"type": "string", "enum": ["this", "merchant"], "default": "this"}},
                   ("transaction_id", "category")),
-          "Categorizes one transaction through the app's feedback path and returns an undo id.", _write_category))
+          "Changes the category on a transaction (or all charges from its merchant) and returns an undo ID.", _write_category))
 _add(Tool("add_note", "transactions", "write",
           _schema({"transaction_id": {"type": "string", "minLength": 1, "maxLength": 200},
                    "note": {"type": "string", "minLength": 1, "maxLength": 500}}, ("transaction_id", "note")),
-          "Saves a note on one transaction through the feedback path and returns an undo id.", _write_note))
+          "Saves a note on one transaction and returns an undo ID.", _write_note))
 _add(Tool("add_rule", "transactions", "write",
           _schema({"pattern": {"type": "string", "minLength": 2, "maxLength": 200}, "category": CATEGORY,
                    "field": {"type": "string", "enum": ["any", "name", "merchant"], "default": "any"}},
                   ("pattern", "category")),
-          "Adds a categorisation rule for future charges and returns an undo id.", _write_rule))
+          "Adds a sorting rule for matching charges and returns an undo ID.", _write_rule))
 
 VIEW_ID = {"type": "string", "pattern": "^[a-z0-9-]{1,40}$", "default": "home"}
 
 _add(Tool("get_view", "views", "read", _schema({"id": VIEW_ID}),
-          "The saved layout for a view. Layout is declarative data, never markup.", _view_get))
+          "Gets the saved layout for a custom page (plain JSON data, never HTML).", _view_get))
 _add(Tool("set_view", "views", "write",
           _schema({"id": VIEW_ID, "name": {"type": "string", "minLength": 1, "maxLength": 80},
                    "layout": {"type": "object"}}, ("layout",)),
-          "Validates a layout, saves a new revision and returns that revision as undo_id.", _view_set))
+          "Checks a custom page layout, saves a new revision and returns that revision number as undo_id.", _view_set))
 _add(Tool("render_view_data", "views", "read", _schema({"id": VIEW_ID}),
-          "Runs every card query through this token's grant and returns data only, never markup.",
+          "Runs every card query on a custom page using this key's permissions and returns plain data only, never HTML.",
           _view_render))
 
 TOOL_NAMES = tuple(TOOLS)
@@ -297,18 +297,18 @@ def openapi() -> dict:
                 "requestBody": {"required": tool.input_schema["required"] != [],
                                 "content": {"application/json": {"schema": tool.input_schema}}},
                 "responses": {"200": {"description": "tool result"},
-                              "401": {"description": "missing or invalid token"},
-                              "403": {"description": "outside the token grant"},
+                              "401": {"description": "missing or invalid assistant key"},
+                              "403": {"description": "not allowed by this key's permissions"},
                               "429": {"description": "rate limited"}},
             }
         }
     return {
         "openapi": "3.1.0",
-        "info": {"title": "Plainbook agent API", "version": "1.0.0",
-                 "description": "Read and write tools scoped by a moneyhub agent token."},
+        "info": {"title": "Plainbook assistant API", "version": "1.0.0",
+                 "description": "Read and write tools controlled by a Plainbook assistant key."},
         "servers": [{"url": "/api/agent/v1"}],
         "paths": {
-            "/tools": {"get": {"operationId": "list_tools", "summary": "Tools allowed by this token",
+            "/tools": {"get": {"operationId": "list_tools", "summary": "Tools allowed by this assistant key",
                                "responses": {"200": {"description": "tool list"}}}},
             "/call/{tool}": {
                 "post": {

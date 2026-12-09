@@ -30,11 +30,11 @@ def check_bind(ip: str) -> str:
 def page_html(link_token: str, done_path: str, nonce: str) -> str:
     cfg = json.dumps({"token": link_token, "done": done_path, "nonce": nonce}).replace("<", "\\u003c")
     return f"""<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Link a bank</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect a bank</title>
 <meta name="referrer" content="no-referrer">
 <script src="{LINK_JS}"></script></head>
 <body style="font:16px system-ui;margin:2rem;max-width:36rem">
-<h1>Link a bank (read-only)</h1><p id="s">Opening Plaid…</p>
+<h1>Connect a bank (read-only)</h1><p id="s">Opening Plaid…</p>
 <button id="b" type="button">Open Plaid again</button>
 <script id="c" type="application/json">{cfg}</script>
 <script>
@@ -47,7 +47,7 @@ const h = Plaid.create({{
     fetch(c.done, {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
       body: JSON.stringify({{nonce: c.nonce, public_token,
         institution: (md && md.institution && md.institution.institution_id) || null}})}})
-      .then(r => s.textContent = r.ok ? 'Linked. You can close this page.' : 'Save failed (' + r.status + ').')
+      .then(r => s.textContent = r.ok ? 'Connected. You can close this page.' : 'Save failed (' + r.status + ').')
       .catch(() => s.textContent = 'Save failed.');
   }},
   onExit: (err) => {{ s.textContent = err ? 'Plaid closed with an error; try again.' : 'Closed.'; }},

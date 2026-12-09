@@ -174,7 +174,7 @@ class MobileSmoke(unittest.TestCase):
             self.assertEqual(hub.handle("GET", "/api/push", {}, None)[1]["devices"], [])
             page.keyboard.press("Escape")
             page.goto(self.base + "/#/dashboard?sheet=how-safe"); page.wait_for_selector(".sheet .kv")
-            self.assertIn("How safe to spend is computed", page.inner_text(".sheet"))
+            self.assertIn("How safe to spend is figured", page.inner_text(".sheet"))
             page.keyboard.press("Escape")
             tid = hub.handle("GET", "/api/transactions", {"limit": "1"}, None)[1]["items"][0]
             page.goto(self.base + f"/#/transactions?merchant={tid['merchant_key'].replace(' ', '%20')}&txn={tid['id']}")
@@ -188,6 +188,38 @@ class MobileSmoke(unittest.TestCase):
         hub.handle("PUT", "/api/push/prefs", {}, {"recap": True})
         self.assertEqual(errors, [])
 
+
+    def test_alert_history_reads_old_budget_titles_and_new_plan_titles(self):
+        import json
+        status = self.srv.app.hub.handle("GET", "/api/push", {}, None)[1]
+        status["delivered"] = [{"title": title, "sent_at": "2030-06-14T12:00:00Z", "url": "#/plan"} for title in
+                               ("Plan limit reached", "Plan nearing its limit", "Budget limit reached", "Budget nearing its limit")]
+        errors = []
+        with sync_playwright() as p:
+            b = _launch(p)
+            ctx = b.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
+            ctx.add_init_script((Path(__file__).resolve().parent / "js" / "push_mock.js").read_text())
+            page = ctx.new_page()
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.route("**/api/push", lambda route: route.fulfill(json=status) if route.request.method == "GET" else route.continue_())
+            page.goto(self.base + "/#/dashboard")
+            page.wait_for_selector("#pin")
+            page.fill("#pin", "1234"); page.click("button[type=submit]")
+            page.wait_for_selector(".hero")
+            page.click("#asof"); page.click(".sheet [data-sheet=alerts]"); page.wait_for_selector(".sheet .alert-history .list > *")
+            rows = page.eval_on_selector_all(".sheet .alert-history .list > *", "els => els.map(e => [e.innerText, e.dataset.href])")
+            self.assertEqual(len(rows), 4, rows)
+            for (text, href), title in zip(rows, ("Plan limit reached", "Plan nearing its limit", "Budget limit reached", "Budget nearing its limit")):
+                self.assertIn(title, text, "old rows keep their old titles")
+                self.assertIn("Review plan", text)
+                self.assertIn("plan limit.", text)
+                self.assertNotIn("A money alert was delivered.", text, "every title is recognised")
+                self.assertEqual(href, "#/plan")
+            settings = page.inner_text("#alert-settings")
+            self.assertIn("Plan limits", settings)
+            self.assertNotIn("Budget", settings)
+            ctx.close(); b.close()
+        self.assertEqual(errors, [])
 
 @unittest.skipUnless(_browser_available(), "Playwright Chromium not available")
 class SignInForm(unittest.TestCase):

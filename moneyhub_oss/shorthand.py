@@ -17,14 +17,14 @@ USAGE = {
     "txn": "txn <search> [--limit N] [--json]",
     "cats": "cats [month|YYYY-MM] [--json]",
     "trial": "trial [--json]",
-    "aliases": "moneyhub aliases",
+    "aliases": "plainbook aliases",
 }
 ALLOWED = {"accounts", "balances", "transactions", "bills"}
 _AS_JSON = False
 
 
 def alias_lines() -> str:
-    return "\n".join(f"alias {name}='moneyhub short {name}'" for name in COMMANDS)
+    return "\n".join(f"alias {name}='plainbook short {name}'" for name in COMMANDS)
 
 
 def _data_dir() -> Path:
@@ -82,15 +82,15 @@ def _open_store():
     bank, hub = _bank_db(), _hub_db()
     for path in (bank, hub):
         if not path.exists():
-            print(f"moneyhub: no store at {path}; set MONEYHUB_DATA_DIR or run `moneyhub demo`", file=sys.stderr)
+            print(f"plainbook: no store at {path}; set MONEYHUB_DATA_DIR or run `plainbook demo`", file=sys.stderr)
             return None, 3
     try:
         return _Store(bank, hub), 0
     except _StoreNotReady:
-        print(f"moneyhub: the store at {hub} needs an upgrade; run `moneyhub migrate`", file=sys.stderr)
+        print(f"plainbook: the store at {hub} needs an upgrade; run `plainbook migrate`", file=sys.stderr)
         return None, 3
     except (sqlite3.Error, OSError) as e:
-        print(f"moneyhub: cannot read the store under {_data_dir()}: {e}; set MONEYHUB_DATA_DIR", file=sys.stderr)
+        print(f"plainbook: cannot read the store under {_data_dir()}: {e}; set MONEYHUB_DATA_DIR", file=sys.stderr)
         return None, 3
 
 
@@ -186,7 +186,7 @@ def _parse(argv: list[str], values=()):
 
 
 def _bad(cmd: str, message: str) -> int:
-    print(f"moneyhub {cmd}: {message}", file=sys.stderr)
+    print(f"plainbook {cmd}: {message}", file=sys.stderr)
     print(f"usage: {USAGE[cmd]}", file=sys.stderr)
     return 2
 
@@ -459,12 +459,12 @@ def aliases(argv=None) -> int:
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
-        print(f"usage: moneyhub short <{'|'.join(COMMANDS)}> [args]")
+        print(f"usage: plainbook short <{'|'.join(COMMANDS)}> [args]")
         return 0 if argv else 2
     name, rest = argv[0], argv[1:]
     handler = {"bal": bal, "spent": spent, "due": due, "subs": subs, "txn": txn, "cats": cats, "trial": trial}.get(name)
     if handler is None:
-        print(f"moneyhub short: unknown command {name}", file=sys.stderr)
-        print(f"usage: moneyhub short <{'|'.join(COMMANDS)}> [args]", file=sys.stderr)
+        print(f"plainbook short: unknown command {name}", file=sys.stderr)
+        print(f"usage: plainbook short <{'|'.join(COMMANDS)}> [args]", file=sys.stderr)
         return 2
     return handler(rest)

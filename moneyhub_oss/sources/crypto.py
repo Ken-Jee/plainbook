@@ -148,6 +148,6 @@ def ensure_key(data_dir: Path, bank_db=None) -> bool:
 def from_secrets(name: str = KEY_NAME, store=None) -> TokenCipher:
     key = load_key(store) if name == KEY_NAME else (store or EnvSecretStore()).get(name)
     if not key:
-        raise TokenKeyMissing("no bank key: set MONEYHUB_BANK_KEY or MONEYHUB_BANK_KEY_FILE, or start `moneyhub sync "
+        raise TokenKeyMissing("no bank key: set MONEYHUB_BANK_KEY or MONEYHUB_BANK_KEY_FILE, or start `plainbook sync "
                               "--watch` once to make one; it belongs to the sync process only")
     return TokenCipher(key)

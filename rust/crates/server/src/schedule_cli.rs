@@ -137,7 +137,7 @@ pub fn run(argv: &[String]) -> i32 {
                 }
                 "-h" | "--help" => {
                     println!(
-                        "usage: moneyhub schedule [--once] [--dry-run] [--jobs sync,push,receipts,backup,audit,uploads] [--interval SECONDS]"
+                        "usage: plainbook schedule [--once] [--dry-run] [--jobs sync,push,receipts,backup,audit,uploads] [--interval SECONDS]"
                     );
                     return Ok(0);
                 }

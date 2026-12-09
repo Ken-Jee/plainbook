@@ -78,7 +78,7 @@ fn open_inner(path:&Path,migrate:bool,target:Option<i64>,baseline:bool,lock:bool
     let dir = path.parent().unwrap_or(Path::new("."));
     private_dir(dir).map_err(|e| e.to_string())?;
     if !migrate && !path.exists() {
-        return Err("app store missing; run `moneyhub migrate` first".into());
+        return Err("app store missing; run `plainbook migrate` first".into());
     }
     let _lock = if migrate && lock {
         Some(crate::heavylock::hold_file(&path.with_file_name(format!("{}.lock", path.file_name().unwrap_or_default().to_string_lossy())), true)
@@ -96,10 +96,10 @@ fn open_inner(path:&Path,migrate:bool,target:Option<i64>,baseline:bool,lock:bool
     }
     if baseline {
         if !have.is_empty() {return Err("this store already records its schema version".into());}
-        if !views::db::has_table(&c,"settings").map_err(|e|e.to_string())? {return Err("no moneyhub store here: nothing to stamp".into());}
+        if !views::db::has_table(&c,"settings").map_err(|e|e.to_string())? {return Err("no Plainbook store here: nothing to stamp".into());}
     }
     if !migrate && !complete(&have) {
-        return Err(format!("app store schema versions {have:?}; run `moneyhub migrate` first"));
+        return Err(format!("app store schema versions {have:?}; run `plainbook migrate` first"));
     }
     c.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
     if migrate {

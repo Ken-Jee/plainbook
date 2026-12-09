@@ -7,9 +7,16 @@ rust-version.workspace = true
 publish.workspace = true
 description = "The web server and command line: sign-in incl. passkeys, config, store, writes and routing."
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "moneyhub"
 path = "src/main.rs"
+
+[[bin]]
+name = "plainbook"
+path = "src/bin/plainbook.rs"
 
 [features]
 test-clock = []

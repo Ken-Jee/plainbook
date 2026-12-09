@@ -80,7 +80,7 @@ function canDo(scopes) {
   let text = "Custom: " + (words.join(", ") || "nothing");
   if (scopes.some((s) => s.accounts && s.accounts.length)) text += " · some accounts";
   if (scopes.some((s) => s.date_from || s.date_to)) text += " · some dates";
-  if (scopes.some((s) => s.redaction === "full")) text += " · full account numbers";
+  if (scopes.some((s) => s.redaction === "full")) text += " · unmasked account IDs";
   return text;
 }
 
@@ -127,7 +127,7 @@ async function loadTokens() {
   list.replaceChildren();
   for (const token of data.tokens) labels.set(String(token.id), token.label);
   if (!data.tokens.length) {
-    list.append(el("p", "cap empty", "No keys yet. Make one above."));
+    list.append(el("p", "cap empty", "No assistant keys yet. Make one above."));
     return;
   }
   // Keys that still work first, newest first.
@@ -218,16 +218,16 @@ function snippets(key) {
   const origin = window.location.origin;
   return {
     http: {
-      help: "For apps that add an MCP server by its address, like Claude Code, Cursor or VS Code. Paste this into the app's MCP settings.",
+      help: "For apps that connect to an MCP server by web address, like Claude Code, Cursor or VS Code. Paste this into the app's MCP settings.",
       text: JSON.stringify({ mcpServers: { plainbook: { type: "http", url: origin + "/mcp", headers: { Authorization: "Bearer " + key } } } }, null, 2),
     },
     local: {
-      help: "For apps that start a program on this computer, when Plainbook is installed here (not in Docker). Save the key in a file only you can read, then put both paths in.",
-      text: JSON.stringify({ mcpServers: { plainbook: { command: "moneyhub", args: ["mcp", "--stdio"],
+      help: "For apps on this computer when Plainbook is installed directly here (not in Docker). Save the key in a file only you can read, then fill in both paths.",
+      text: JSON.stringify({ mcpServers: { plainbook: { command: "plainbook", args: ["mcp", "--stdio"],
         env: { MONEYHUB_DATA_DIR: "/path/to/plainbook-data", MONEYHUB_AGENT_TOKEN_FILE: "/path/to/plainbook-key" } } } }, null, 2),
     },
     curl: {
-      help: "To try the key from a terminal. This lists what the key may use.",
+      help: "To test the key from a terminal. This lists what the key can use.",
       text: "curl -H 'Authorization: Bearer " + key + "' \\\n  " + origin + "/api/agent/v1/tools",
     },
   };

@@ -252,7 +252,7 @@ def baseline(conn: sqlite3.Connection) -> list[int]:
     if applied(conn):
         raise MigrationError("this store already records its schema version")
     if not has_table(conn, "settings"):
-        raise MigrationError("no moneyhub store here: nothing to stamp")
+        raise MigrationError("no Plainbook store here: nothing to stamp")
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("INSERT INTO schema_migrations VALUES(?,?,?)", (BASELINE, BY_VERSION[BASELINE][0], now()))

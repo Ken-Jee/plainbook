@@ -74,5 +74,5 @@ def open_store(path: Path, expected: int = EXPECTED_VERSION) -> sqlite3.Connecti
         conn.close()
         hint = ("run `python3 -m moneyhub_oss migrate` (the deploy backs the store up first)" if (have or 0) < expected
                 else "this worker is older than the store; deploy the matching checkout")
-        raise StoreMismatch(f"moneyhub app store is at schema v{have}, this worker needs v{expected}: {hint}")
+        raise StoreMismatch(f"Plainbook app store is at schema v{have}, this worker needs v{expected}: {hint}")
     return conn

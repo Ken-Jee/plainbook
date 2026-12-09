@@ -1,6 +1,6 @@
 //! First run (`moneyhub_oss/auth.py` is the reference): with no sign-in in the server's settings, the first
 //! visitor creates the password in the app. To stop someone else who reaches a fresh server first from claiming
-//! it, they must also enter a one-time setup code the server prints at start (`moneyhub setup-code` makes a new
+//! it, they must also enter a one-time setup code the server prints at start (`plainbook setup-code` makes a new
 //! one). Only a hash of the code is kept, in the data folder; only a scrypt hash of the password, in hub.sqlite.
 use serde_json::json;
 use std::path::Path;
@@ -49,7 +49,7 @@ pub fn configured(cfg: &hub_store::config::Config) -> bool {
 
 pub fn banner(code: &str) -> String {
     format!("Plainbook: no password yet. Open the app and enter this setup code to create one: {code}\n\
-             Plainbook: (it works once; `moneyhub setup-code` makes a new one)")
+             Plainbook: (it works once; `plainbook setup-code` makes a new one)")
 }
 
 /// The password made in the app, if any (read-only; `None` when hub.sqlite doesn't exist yet).
@@ -58,7 +58,7 @@ pub fn app_password(data_dir: &Path) -> Option<String> {
     db.query_row("SELECT value FROM settings WHERE key=?", [APP_PASSWORD_SETTING], |r| r.get(0)).ok()
 }
 
-/// `moneyhub setup-code`: a new code, only while no password exists.
+/// `plainbook setup-code`: a new code, only while no password exists.
 pub fn command() -> i32 {
     let result = (|| -> Result<String, String> {
         let cfg = hub_store::config::Config::from_env()?;

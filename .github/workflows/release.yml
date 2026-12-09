@@ -1,0 +1,255 @@
+# On a version tag (v0.1.0): build the programs, test the one-line installer with each, then, once a
+# reviewer approves the `release` environment, push the Docker image and publish the GitHub Release that
+# install.sh downloads from. Pushed to a dry-run/* branch, or run by hand (workflow_dispatch), it is a dry
+# run: it builds and tests everything and publishes nothing. (GitHub offers the manual run only once this
+# file is on the default branch; a dry-run/* branch works before that.)
+#
+#   Linux:  static musl binaries (OpenSSL and SQLite built in), built in Docker, x86_64 and aarch64
+#   macOS:  aarch64 and x86_64, built on an Apple silicon runner
+#   Image:  ghcr.io/ken-jee/plainbook:{X.Y.Z, X.Y, latest} for linux/amd64 and linux/arm64, from the same Linux binaries
+#   Release: plainbook-<target>.tar.gz, install.sh, install.ps1, compose.yaml, compose.password.yaml, SHA256SUMS
+#   The image and the release files carry build-provenance attestations (gh attestation verify).
+#
+# A tag publishes only when it names the program's version and its commit is on main. A pre-release
+# (v0.2.0-rc.1), or a version older than the latest release, does not move `latest` or X.Y.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["dry-run/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Release checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      latest: ${{ steps.version.outputs.latest }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag matches the program's version, and its commit is on main
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tools/release/check-version.sh "$GITHUB_REF_NAME"
+          git fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; only commits on main are released"
+            exit 1
+          fi
+      - name: The version, and whether it becomes the latest release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/crates/server/Cargo.toml | head -n 1)
+          prerelease=false latest=true
+          case $version in *-*) prerelease=true latest=false ;; esac
+          current=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
+          current=${current#v}
+          if [ "$latest" = true ] && [ -n "$current" ]; then
+            newest=$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)
+            if [ "$newest" != "$version" ] || [ "$current" = "$version" ]; then latest=false; fi
+          fi
+          echo "version $version; latest release now: ${current:-none}; prerelease=$prerelease latest=$latest"
+          { echo "version=$version"; echo "prerelease=$prerelease"; echo "latest=$latest"; } >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: [check]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the static program and its archive
+        run: tools/release/build-linux.sh dist
+      - name: It is a static binary
+        run: file "dist/$ARCH/moneyhub" | tee /dev/stderr | grep -q 'static'
+      - name: The archive holds the program as plainbook and as moneyhub
+        run: tools/release/check-archive.sh dist/plainbook-*.tar.gz
+      - name: Installer in clean containers (Ubuntu, Debian, Fedora, Alpine, and Ubuntu with systemd)
+        run: tools/test-install.sh dist ubuntu:24.04 debian:12 fedora:44 alpine:3.20 systemd
+      - name: Installer on this runner, with systemd user services
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          EXPECT_MODE=systemd PLAINBOOK_TEST_HOST=1 tools/test-install.sh --host dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.target }}
+    needs: [check]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      FEATURES: workers/bundled,platform/vendored-openssl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target "$TARGET"
+          rustup default 1.99.1
+      - name: Build
+        run: >-
+          cargo build --locked --release --manifest-path rust/Cargo.toml
+          -p server --bin moneyhub --target "$TARGET" --features "$FEATURES"
+      - name: License notices and archive
+        run: |
+          mkdir -p dist
+          python3 tools/third_party_rust.py --notices dist/NOTICES --features "$FEATURES" --target "$TARGET"
+          tools/release/pack.sh "$TARGET" "rust/target/$TARGET/release/moneyhub" dist/NOTICES dist
+          rm dist/NOTICES
+          tools/release/check-archive.sh "dist/plainbook-$TARGET.tar.gz"
+      - name: Installer on this Mac, with LaunchAgents
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: EXPECT_MODE=launchd PLAINBOOK_TEST_HOST=1 tools/test-install.sh --host dist
+      - name: Installer on this Mac under Rosetta, for the Intel build
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 /bin/sh -c 'PLAINBOOK_TARGET=x86_64-apple-darwin EXPECT_MODE=launchd PLAINBOOK_TEST_HOST=1 tools/test-install.sh --host dist'
+          else
+            echo "::warning::Rosetta is not available on this runner; the Intel build was not run"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  image-test:
+    name: Docker image test
+    needs: [linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: The one-line Docker install works with this image
+        run: |
+          docker buildx build --platform linux/amd64 --target prebuilt --build-context dist=dist \
+            -t ghcr.io/ken-jee/plainbook:ci-test --load .
+          PLAINBOOK_VERSION=ci-test tools/test-compose.sh
+
+  # Runs only for a tag, after every build and test above has passed, and waits for a reviewer to
+  # approve the `release` environment. One job, so that one approval publishes both.
+  publish:
+    name: Publish the image and the release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, linux, macos, image-test]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/ken-jee/plainbook
+      SOURCE: https://github.com/${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
+      LATEST: ${{ needs.check.outputs.latest }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Release files and checksums
+        run: |
+          mkdir release
+          cp dist/plainbook-*.tar.gz install.sh install.ps1 compose.yaml compose.password.yaml release/
+          cd release
+          set -- plainbook-*.tar.gz
+          [ $# -eq 4 ] || { echo "expected 4 archives, got: $*"; exit 1; }
+          sha256sum plainbook-*.tar.gz install.sh install.ps1 compose.yaml compose.password.yaml > SHA256SUMS
+          cat SHA256SUMS
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push the image (amd64 and arm64)
+        id: image
+        run: |
+          set -- -t "$IMAGE:$VERSION"
+          if [ "$LATEST" = true ]; then set -- "$@" -t "$IMAGE:${VERSION%.*}" -t "$IMAGE:latest"; fi
+          docker buildx build --platform linux/amd64,linux/arm64 --target prebuilt --build-context dist=dist \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=AGPL-3.0-or-later" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            --annotation "index:org.opencontainers.image.description=Plainbook, a private money app that runs on your own computer" \
+            --annotation "index:org.opencontainers.image.licenses=AGPL-3.0-or-later" \
+            --metadata-file image.json "$@" --push .
+          digest=$(jq -r '."containerimage.digest"' image.json)
+          case $digest in sha256:*) ;; *) echo "no image digest in image.json"; exit 1 ;; esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - name: Attest the release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -- --verify-tag --title "Plainbook $GITHUB_REF_NAME" --generate-notes --latest="$LATEST"
+          if [ "$PRERELEASE" = true ]; then set -- "$@" --prerelease; fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$@" release/*

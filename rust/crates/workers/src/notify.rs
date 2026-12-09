@@ -22,7 +22,7 @@ const MARKER: &str = "push-request";
 const PUBLIC_FILE: &str = "vapid-public.txt";
 const MINUS: &str = "−";
 const TEST_TITLE: &str = "Notifications work";
-const TEST_BODY: &str = "This is a test from moneyhub. Bill reminders come about 7 pm the evening before; the recap on Sunday about 6 pm.";
+const TEST_BODY: &str = "This is a test from Plainbook. Bill reminders arrive around 7 pm the evening before; your weekly recap arrives Sunday around 6 pm.";
 
 type Res<T> = Result<T, PyErr>;
 
@@ -280,7 +280,7 @@ fn compose_recap(home: &Value) -> Res<Event> {
     Ok(Event {
         title: "Your week".into(),
         body: s + &tail,
-        body_private: format!("Your week in moneyhub: spending and the month's pace.{tail}"),
+        body_private: format!("Your week in Plainbook: spending and the month's pace.{tail}"),
         url: format!("#/activity?from={}&to={}", wk.s("from"), wk.s("to")),
     })
 }
@@ -407,7 +407,7 @@ fn thresholds(hub: &mut Hub, now: &Now, v: &views::View) -> Res<i64> {
                         .map(|(l, n)| if low { n <= l } else { n >= l }),
                     title,
                     format!(
-                        "{} reached your {} threshold of {}.",
+                        "{} reached your {} limit of {}.",
                         account.map(|a| a.s("name")).unwrap_or("Account"),
                         if low { "low balance" } else { "credit balance" },
                         money(limit.unwrap_or(0))
@@ -435,9 +435,9 @@ fn thresholds(hub: &mut Hub, now: &Now, v: &views::View) -> Res<i64> {
                     "budget",
                     active,
                     if stage == "near" {
-                        "Budget nearing its limit"
+                        "Plan nearing its limit"
                     } else {
-                        "Budget limit reached"
+                        "Plan limit reached"
                     },
                     format!(
                         "{} has used {} of {} this month.",

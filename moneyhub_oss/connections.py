@@ -175,13 +175,16 @@ def _age_text(iso: str | None) -> str:
     try:
         dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
     except ValueError:
-        return "Synced"
+        return "Sync time unknown"
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     h = (_now() - dt).total_seconds() / 3600
     if h < 1:
-        return "Synced just now"
-    return f"Synced {h:.0f} h ago" if h < 48 else f"Synced {h / 24:.0f} days ago"
+        return "Just now"
+    if h < 48:
+        n = f"{h:.0f}"
+        return "1 hour ago" if n == "1" else f"{n} hours ago"
+    return f"{h / 24:.0f} days ago"
 
 
 def institutions(items: list[dict], accounts: list[dict], syncing: bool) -> list[dict]:
@@ -192,7 +195,7 @@ def institutions(items: list[dict], accounts: list[dict], syncing: bool) -> list
         if syncing:
             status, text = "syncing", "Syncing…"
         elif err:
-            status, text = "needs_attention", "Needs your attention" if err == "ITEM_LOGIN_REQUIRED" else "Last sync failed"
+            status, text = "needs_attention", "Needs attention" if err == "ITEM_LOGIN_REQUIRED" else "Sync failed"
         else:
             status, text = "ok", _age_text(as_of)
         accts = [{"id": opaque("a", a["account_id"]), "name": a.get("name"), "type": a.get("type"), "subtype": a.get("subtype"),
@@ -226,7 +229,7 @@ def session(conn, data_dir: Path) -> dict:
     now = _now()
     if out["state"] == "requested":
         if (now - datetime.fromisoformat(req["requested_at"])).total_seconds() > HELPER_START_S:
-            out.update(state="failed", error="the connection helper did not start")
+            out.update(state="failed", error="the sync helper did not start")
     elif out["state"] == "ready" and out.get("expires_at"):
         try:
             if datetime.fromisoformat(out["expires_at"]) < now:
@@ -253,8 +256,8 @@ HELPER_FRESH_S = 90
 NOT_RUNNING = "the sync helper is not running; start it and try again"
 
 
-BANK_KEY_DOCKER = "docker compose exec sync moneyhub bank-key --show"
-BANK_KEY_LOCAL = "moneyhub bank-key --show"
+BANK_KEY_DOCKER = "docker compose exec sync plainbook bank-key --show"
+BANK_KEY_LOCAL = "plainbook bank-key --show"
 
 
 def helper_dir() -> Path:

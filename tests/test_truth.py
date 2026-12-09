@@ -290,7 +290,7 @@ class Connections(ServerCase):
         old = "2000-01-01T00:00:00+00:00"
         self.srv.app.hub.hub.execute("UPDATE link_requests SET requested_at=? WHERE id=?", (old, link["id"]))
         _, c, _ = self.req("GET", "/api/connections")
-        self.assertEqual((c["link"]["state"], c["link"]["error"]), ("failed", "the connection helper did not start"))
+        self.assertEqual((c["link"]["state"], c["link"]["error"]), ("failed", "the sync helper did not start"))
         self.assertEqual(self.req("POST", "/api/connections/link", {"mode": "add_accounts"})[0], 202)
 
     def test_link_writes_never_touch_the_bank_data(self):

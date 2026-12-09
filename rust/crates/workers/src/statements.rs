@@ -449,7 +449,7 @@ pub fn open_store(path: &Path, readonly: bool) -> Result<Connection, String> {
     }
     if !path.is_file() {
         return Err(format!(
-            "Plainbook app store not found at {}: start the server or run `moneyhub migrate` first",
+            "Plainbook app store not found at {}: start the server or run `plainbook migrate` first",
             path.display()
         ));
     }
@@ -459,7 +459,7 @@ pub fn open_store(path: &Path, readonly: bool) -> Result<Connection, String> {
     let have = schema_version(&conn).map_err(|e| e.to_string())?;
     if have.unwrap_or(0) < MIN_STORE_VERSION {
         return Err(format!(
-            "Plainbook app store is at schema v{}, statements need v{MIN_STORE_VERSION}: run `moneyhub migrate` (the deploy backs the store up first)",
+            "Plainbook app store is at schema v{}, statements need v{MIN_STORE_VERSION}: run `plainbook migrate` (the deploy backs the store up first)",
             have.map_or("None".into(), |v| v.to_string())
         ));
     }
@@ -643,7 +643,7 @@ pub fn cli(args: &[String]) -> i32 {
         Err(e) => return crate::usage(CMD, &e),
     };
     if seen.iter().any(|(o, _)| *o == "--help") {
-        println!("usage: moneyhub {CMD} [-h] [--dry-run] [path]");
+        println!("usage: plainbook {CMD} [-h] [--dry-run] [path]");
         return 0;
     }
     if pos.len() > 1 {

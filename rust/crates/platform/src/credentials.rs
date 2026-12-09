@@ -11,7 +11,7 @@ pub(crate) fn same(a:&[u8],b:&[u8])->bool{if a.len()!=b.len(){return false;}a.it
 pub struct TokenCipher([u8;32]);
 impl TokenCipher{
     pub fn new(raw:&str)->Result<Self>{let bytes=URL_SAFE.decode(raw).map_err(|_|"the bank key must be a 32-byte url-safe base64 Fernet key")?;Ok(Self(bytes.try_into().map_err(|_|"the bank key must be a 32-byte url-safe base64 Fernet key")?))}
-    pub fn from_env()->Result<Self>{let key=crate::bank_key::load()?.ok_or("no bank key: set MONEYHUB_BANK_KEY or MONEYHUB_BANK_KEY_FILE, or start `moneyhub sync --watch` once to make one; it belongs to the sync process only")?;Self::new(&key)}
+    pub fn from_env()->Result<Self>{let key=crate::bank_key::load()?.ok_or("no bank key: set MONEYHUB_BANK_KEY or MONEYHUB_BANK_KEY_FILE, or start `plainbook sync --watch` once to make one; it belongs to the sync process only")?;Self::new(&key)}
     pub fn encrypt(&self,plain:&str)->Result<String>{
         if plain.is_empty(){return Err("nothing to encrypt".into());}
         let mut iv=[0;16];getrandom::fill(&mut iv).map_err(|_|"random source unavailable")?;
@@ -48,12 +48,12 @@ fn verifier_with(password:&str,n:u64)->Result<String>{let mut salt=[0;MIN_SALT];
 pub fn parse(encoded:&str)->Result<(u64,u64,u64,Vec<u8>,Vec<u8>)>{
     let p:Vec<_>=encoded.split('$').collect();if p.len()!=6||p[0]!="scrypt"{return Err("expected scrypt$N$r$p$salt$hash".into());}
     let n=p[1].parse::<u64>().map_err(|_|"the scrypt cost is not a number")?;let r=p[2].parse::<u64>().map_err(|_|"the scrypt cost is not a number")?;let par=p[3].parse::<u64>().map_err(|_|"the scrypt cost is not a number")?;
-    if !(MIN_SCRYPT_N..=1048576).contains(&n)||!n.is_power_of_two(){return Err("scrypt N must be a power of two between 16384 and 1048576; make a new hash with `moneyhub passwd-hash`".into());}
+    if !(MIN_SCRYPT_N..=1048576).contains(&n)||!n.is_power_of_two(){return Err("scrypt N must be a power of two between 16384 and 1048576; make a new hash with `plainbook passwd-hash`".into());}
     if !(1..=16).contains(&r)||!(1..=4).contains(&par){return Err("scrypt r or p is out of range".into());}
     if 128*r*n>MAX_SCRYPT_MEMORY{return Err("scrypt N and r need more than 1 GiB of memory".into());}
     let salt=STANDARD.decode(p[4]).map_err(|_|"the salt or hash is not base64")?;let hash=STANDARD.decode(p[5]).map_err(|_|"the salt or hash is not base64")?;
-    if salt.len()<MIN_SALT{return Err("the salt must be at least 16 bytes; make a new hash with `moneyhub passwd-hash`".into());}
-    if hash.len()!=HASH_LEN{return Err("the hash must be 32 bytes; make a new hash with `moneyhub passwd-hash`".into());}
+    if salt.len()<MIN_SALT{return Err("the salt must be at least 16 bytes; make a new hash with `plainbook passwd-hash`".into());}
+    if hash.len()!=HASH_LEN{return Err("the hash must be 32 bytes; make a new hash with `plainbook passwd-hash`".into());}
     Ok((n,r,par,salt,hash))
 }
 

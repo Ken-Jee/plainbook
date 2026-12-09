@@ -47,7 +47,7 @@ for group in "${groups[@]}"; do
     native-browser)
       step native-browser-classes env MONEYHUB_TEST_NATIVE_BIN="$bin" "$py" -m unittest tests.test_recurring_ui \
         tests.test_browser_ux.FiguresChromium tests.test_browser_ux.FiguresWebKit tests.test_browser_ux.ConnectionsFakeLink tests.test_browser_ux.FileUploadUI tests.test_browser_ux.SimpleFinSetupUI tests.test_critique_fixes_ui.CritiqueFixesChromium tests.test_critique_fixes_ui.NoWorkerUploadChromium tests.test_spend_tabs_ui.SpendTabsChromium tests.test_bills_total \
-        tests.test_dashboard_ui tests.test_planner_ui tests.test_bill_form_ui.BillFormChromium ;;
+        tests.test_dashboard_ui tests.test_planner_ui tests.test_bill_form_ui.BillFormChromium tests.test_install_demo.RealProgram ;;
     native-scripts)
       for script in valuations money_paths alerts transactions calendar_goals auth_hardening file_upload setup secrets; do
         step "native-$script" "$py" "tests/native_$script.py" "$bin"

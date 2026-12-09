@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Plainbook agent API",
+    "title": "Plainbook assistant API",
     "version": "1.0.0",
-    "description": "Read and write tools scoped by a moneyhub agent token."
+    "description": "Read and write tools controlled by a Plainbook assistant key."
   },
   "servers": [
     {
@@ -14,7 +14,7 @@
     "/tools": {
       "get": {
         "operationId": "list_tools",
-        "summary": "Tools allowed by this token",
+        "summary": "Tools allowed by this assistant key",
         "responses": {
           "200": {
             "description": "tool list"
@@ -83,7 +83,7 @@
     "/call/list_accounts": {
       "post": {
         "operationId": "list_accounts",
-        "summary": "Accounts the grant covers, with balances; names and ids are untrusted text.",
+        "summary": "Accounts this key can see, with balances; names and IDs are untrusted text.",
         "requestBody": {
           "required": false,
           "content": {
@@ -102,10 +102,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -116,7 +116,7 @@
     "/call/get_balances": {
       "post": {
         "operationId": "get_balances",
-        "summary": "Current and available balances for the grant's accounts.",
+        "summary": "Current and available balances for the accounts this key can see.",
         "requestBody": {
           "required": false,
           "content": {
@@ -141,10 +141,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -155,7 +155,7 @@
     "/call/search_transactions": {
       "post": {
         "operationId": "search_transactions",
-        "summary": "Transactions inside the grant window and accounts, newest first.",
+        "summary": "Transactions inside this key's accounts and date range, newest first.",
         "requestBody": {
           "required": false,
           "content": {
@@ -200,10 +200,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -214,7 +214,7 @@
     "/call/list_bills": {
       "post": {
         "operationId": "list_bills",
-        "summary": "The bills the app counts: seen in the bank plus your list, with amounts, cadence, next dates and a monthly total.",
+        "summary": "The bills Plainbook counts: recurring charges from your bank plus your list, with amounts, schedule, next dates and a monthly total.",
         "requestBody": {
           "required": false,
           "content": {
@@ -233,10 +233,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -247,7 +247,7 @@
     "/call/list_subscriptions": {
       "post": {
         "operationId": "list_subscriptions",
-        "summary": "Subscriptions detected from transactions inside the grant.",
+        "summary": "Subscriptions found in transactions this key can see.",
         "requestBody": {
           "required": false,
           "content": {
@@ -266,10 +266,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -280,7 +280,7 @@
     "/call/spending_summary": {
       "post": {
         "operationId": "spending_summary",
-        "summary": "Spend and income totals by top-level category for a period.",
+        "summary": "Spending and income totals by top-level category for a period.",
         "requestBody": {
           "required": false,
           "content": {
@@ -305,10 +305,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -319,7 +319,7 @@
     "/call/safe_to_spend": {
       "post": {
         "operationId": "safe_to_spend",
-        "summary": "What is safe to spend until the next payday: available on checking minus the bills due before it, the same figure as the app's This paycheck card. Needs balances and bills read on every account.",
+        "summary": "What is safe to spend until the next payday: available checking cash minus bills due before payday (same as the This paycheck card). Needs read access to balances and bills on every account.",
         "requestBody": {
           "required": false,
           "content": {
@@ -338,10 +338,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -352,7 +352,7 @@
     "/call/paycheck_plan": {
       "post": {
         "operationId": "paycheck_plan",
-        "summary": "This paycheck and the coming paydays: pay, the bills each one covers and what is left, as on the app's Paychecks tab. Needs balances and bills read on every account.",
+        "summary": "This paycheck and upcoming paydays: pay, the bills each one covers and what is left (same as the Paychecks tab). Needs read access to balances and bills on every account.",
         "requestBody": {
           "required": false,
           "content": {
@@ -371,10 +371,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -385,7 +385,7 @@
     "/call/categorize_transaction": {
       "post": {
         "operationId": "categorize_transaction",
-        "summary": "Categorizes one transaction through the app's feedback path and returns an undo id.",
+        "summary": "Changes the category on a transaction (or all charges from its merchant) and returns an undo ID.",
         "requestBody": {
           "required": true,
           "content": {
@@ -426,10 +426,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -440,7 +440,7 @@
     "/call/add_note": {
       "post": {
         "operationId": "add_note",
-        "summary": "Saves a note on one transaction through the feedback path and returns an undo id.",
+        "summary": "Saves a note on one transaction and returns an undo ID.",
         "requestBody": {
           "required": true,
           "content": {
@@ -473,10 +473,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -487,7 +487,7 @@
     "/call/add_rule": {
       "post": {
         "operationId": "add_rule",
-        "summary": "Adds a categorisation rule for future charges and returns an undo id.",
+        "summary": "Adds a sorting rule for matching charges and returns an undo ID.",
         "requestBody": {
           "required": true,
           "content": {
@@ -529,10 +529,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -543,7 +543,7 @@
     "/call/get_view": {
       "post": {
         "operationId": "get_view",
-        "summary": "The saved layout for a view. Layout is declarative data, never markup.",
+        "summary": "Gets the saved layout for a custom page (plain JSON data, never HTML).",
         "requestBody": {
           "required": false,
           "content": {
@@ -568,10 +568,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -582,7 +582,7 @@
     "/call/set_view": {
       "post": {
         "operationId": "set_view",
-        "summary": "Validates a layout, saves a new revision and returns that revision as undo_id.",
+        "summary": "Checks a custom page layout, saves a new revision and returns that revision number as undo_id.",
         "requestBody": {
           "required": true,
           "content": {
@@ -617,10 +617,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -631,7 +631,7 @@
     "/call/render_view_data": {
       "post": {
         "operationId": "render_view_data",
-        "summary": "Runs every card query through this token's grant and returns data only, never markup.",
+        "summary": "Runs every card query on a custom page using this key's permissions and returns plain data only, never HTML.",
         "requestBody": {
           "required": false,
           "content": {
@@ -656,10 +656,10 @@
             "description": "tool result"
           },
           "401": {
-            "description": "missing or invalid token"
+            "description": "missing or invalid assistant key"
           },
           "403": {
-            "description": "outside the token grant"
+            "description": "not allowed by this key's permissions"
           },
           "429": {
             "description": "rate limited"
@@ -680,7 +680,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "Accounts the grant covers, with balances; names and ids are untrusted text."
+      "output": "Accounts this key can see, with balances; names and IDs are untrusted text."
     },
     {
       "name": "get_balances",
@@ -699,7 +699,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "Current and available balances for the grant's accounts."
+      "output": "Current and available balances for the accounts this key can see."
     },
     {
       "name": "search_transactions",
@@ -738,7 +738,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "Transactions inside the grant window and accounts, newest first."
+      "output": "Transactions inside this key's accounts and date range, newest first."
     },
     {
       "name": "list_bills",
@@ -751,7 +751,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "The bills the app counts: seen in the bank plus your list, with amounts, cadence, next dates and a monthly total."
+      "output": "The bills Plainbook counts: recurring charges from your bank plus your list, with amounts, schedule, next dates and a monthly total."
     },
     {
       "name": "list_subscriptions",
@@ -764,7 +764,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "Subscriptions detected from transactions inside the grant."
+      "output": "Subscriptions found in transactions this key can see."
     },
     {
       "name": "spending_summary",
@@ -783,7 +783,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "Spend and income totals by top-level category for a period."
+      "output": "Spending and income totals by top-level category for a period."
     },
     {
       "name": "safe_to_spend",
@@ -796,7 +796,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "What is safe to spend until the next payday: available on checking minus the bills due before it, the same figure as the app's This paycheck card. Needs balances and bills read on every account.",
+      "output": "What is safe to spend until the next payday: available checking cash minus bills due before payday (same as the This paycheck card). Needs read access to balances and bills on every account.",
       "also": [
         "balances"
       ]
@@ -812,7 +812,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "This paycheck and the coming paydays: pay, the bills each one covers and what is left, as on the app's Paychecks tab. Needs balances and bills read on every account.",
+      "output": "This paycheck and upcoming paydays: pay, the bills each one covers and what is left (same as the Paychecks tab). Needs read access to balances and bills on every account.",
       "also": [
         "balances"
       ]
@@ -850,7 +850,7 @@
         ],
         "additionalProperties": false
       },
-      "output": "Categorizes one transaction through the app's feedback path and returns an undo id."
+      "output": "Changes the category on a transaction (or all charges from its merchant) and returns an undo ID."
     },
     {
       "name": "add_note",
@@ -877,7 +877,7 @@
         ],
         "additionalProperties": false
       },
-      "output": "Saves a note on one transaction through the feedback path and returns an undo id."
+      "output": "Saves a note on one transaction and returns an undo ID."
     },
     {
       "name": "add_rule",
@@ -913,7 +913,7 @@
         ],
         "additionalProperties": false
       },
-      "output": "Adds a categorisation rule for future charges and returns an undo id."
+      "output": "Adds a sorting rule for matching charges and returns an undo ID."
     },
     {
       "name": "get_view",
@@ -932,7 +932,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "The saved layout for a view. Layout is declarative data, never markup."
+      "output": "Gets the saved layout for a custom page (plain JSON data, never HTML)."
     },
     {
       "name": "set_view",
@@ -961,7 +961,7 @@
         ],
         "additionalProperties": false
       },
-      "output": "Validates a layout, saves a new revision and returns that revision as undo_id."
+      "output": "Checks a custom page layout, saves a new revision and returns that revision number as undo_id."
     },
     {
       "name": "render_view_data",
@@ -980,7 +980,7 @@
         "required": [],
         "additionalProperties": false
       },
-      "output": "Runs every card query through this token's grant and returns data only, never markup."
+      "output": "Runs every card query on a custom page using this key's permissions and returns plain data only, never HTML."
     }
   ],
   "components": {

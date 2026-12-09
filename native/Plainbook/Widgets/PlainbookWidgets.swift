@@ -60,7 +60,7 @@ struct MoneyWidgetView: View {
                             Text(displayMoney(row.amountCents, currency: row.currency, visible: entry.visible)).monospacedDigit().lineLimit(1)
                         }.font(.caption)
                     }
-                    if rows.isEmpty { Text(kind == "upcoming" && snapshot.upcoming.status != "available" ? unavailableMessage(snapshot.upcoming.reason) : "No available rows").font(.caption).foregroundStyle(.secondary) }
+                    if rows.isEmpty { Text(kind == "upcoming" && snapshot.upcoming.status != "available" ? unavailableMessage(snapshot.upcoming.reason) : "Nothing to show").font(.caption).foregroundStyle(.secondary) }
                 }
                 Spacer(minLength: 0)
                 Text("As of \(snapshot.asOf)").font(.caption2).foregroundStyle(.secondary)
@@ -78,7 +78,7 @@ struct MoneyWidgetView: View {
 struct SafeWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "Plainbook.Safe", provider: MoneyProvider()) { MoneyWidgetView(entry: $0, kind: "safe") }
-            .configurationDisplayName("Safe to spend").description("Your server-calculated available spending.")
+            .configurationDisplayName("Safe to spend").description("What you can safely spend until payday.")
             .supportedFamilies([.systemSmall, .systemMedium])
     }
 }
@@ -91,7 +91,7 @@ struct UpcomingWidget: Widget {
 struct RecentWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "Plainbook.Recent", provider: MoneyProvider()) { MoneyWidgetView(entry: $0, kind: "recent") }
-            .configurationDisplayName("Recent transactions").description("Recent transactions in your approved scope.").supportedFamilies([.systemMedium])
+            .configurationDisplayName("Recent transactions").description("Your recent transactions.").supportedFamilies([.systemMedium])
     }
 }
 @main struct PlainbookWidgets: WidgetBundle {
@@ -100,7 +100,7 @@ struct RecentWidget: Widget {
 
 struct MoneyPreviews: PreviewProvider {
     static var previews: some View {
-        MoneyWidgetView(entry: MoneyEntry(date: .now, snapshot: nil, visible: false, status: "Synthetic preview · connect to refresh"), kind: "safe")
+        MoneyWidgetView(entry: MoneyEntry(date: .now, snapshot: nil, visible: false, status: "Preview · open Plainbook to connect"), kind: "safe")
             .previewContext(WidgetPreviewContext(family: .systemSmall))
     }
 }

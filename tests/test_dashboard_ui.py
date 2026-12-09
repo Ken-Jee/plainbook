@@ -75,7 +75,7 @@ class _Dashboard:
             self.assertEqual(self.txt(page, "[data-card=net-worth] .hero"), money0(nw["total_cents"]))
             partial = [x for x in hist if x.get("partial")][-31:]
             if partial:
-                self.assertIn("Reconstructed partial history", self.txt(page, "[data-card=net-worth] .nw-partial"))
+                self.assertIn("Estimated partial history", self.txt(page, "[data-card=net-worth] .nw-partial"))
                 self.assertEqual(page.locator("[data-card=net-worth] .db-delta").count(), 0)
             elif len(hist) > 30:
                 dn = nw["total_cents"] - hist[-31]["cents"]
@@ -250,7 +250,7 @@ class _Dashboard:
                 self.assertIn(money0(d["net_worth"]["liabilities_cents"]), self.txt(page, "[data-k=nw-debt]"))
                 for key, types in (("nw-assets", ("depository", "investment")), ("nw-debt", ("credit", "loan"))):
                     ids = page.evaluate("""(key) => { const out = []; let e = document.querySelector(`[data-k=${key}]`).nextElementSibling;
-                      for (; e && !e.classList.contains('nw-sec') && !e.classList.contains('nw-utilization') && !(e.nextElementSibling && e.nextElementSibling.dataset.group === 'Needs classification'); e = e.nextElementSibling)
+                      for (; e && !e.classList.contains('nw-sec') && !e.classList.contains('nw-utilization') && !(e.nextElementSibling && e.nextElementSibling.dataset.group === 'Needs account type'); e = e.nextElementSibling)
                         e.querySelectorAll("a[href^='#/account?id=']").forEach((a) => out.push(decodeURIComponent(a.hash.split('id=')[1])));
                       return out; }""", key)
                     expected = [a for a in d["accounts"] if a["type"] in types]

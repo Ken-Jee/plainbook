@@ -1,6 +1,14 @@
+# Plainbook with Docker. In an empty folder, this file is all you need:
+#   docker compose up -d
+# It pulls the published image (ghcr.io/ken-jee/plainbook). In a copy of the repository,
+# `docker compose up -d --build` builds it from source instead. PLAINBOOK_VERSION=0.1.0 pins a release.
+# An error about a missing Dockerfile means the image could not be downloaded: check the network and
+# PLAINBOOK_VERSION (`docker compose pull` shows the real reason).
+# Your password is made in the app with the setup code from `docker compose logs app`; to keep it in a
+# file instead, add compose.password.yaml (see docs/install.md).
 services:
   app:
-    image: moneyhub-oss:local
+    image: ghcr.io/ken-jee/plainbook:${PLAINBOOK_VERSION:-latest}
     build: .
     init: true
     read_only: true
@@ -17,7 +25,6 @@ services:
       MONEYHUB_DATA_DIR: /data
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
-      MONEYHUB_PASSWORD_FILE: /run/secrets/moneyhub_password
       MONEYHUB_HELPER_DIR: /helper
     ports:
       - "127.0.0.1:${MONEYHUB_PORT:-8151}:8151"
@@ -25,16 +32,10 @@ services:
       - data:/data
       # The sync helper's public key and heartbeat: the app may read them, never change them.
       - helper:/helper:ro
-    secrets:
-      - source: moneyhub_password
-        target: moneyhub_password
-        uid: "10001"
-        gid: "10001"
-        mode: 0400
     restart: unless-stopped
 
   sync:
-    image: moneyhub-oss:local
+    image: ghcr.io/ken-jee/plainbook:${PLAINBOOK_VERSION:-latest}
     build: .
     init: true
     read_only: true
@@ -66,7 +67,7 @@ services:
     restart: unless-stopped
 
   jobs:
-    image: moneyhub-oss:local
+    image: ghcr.io/ken-jee/plainbook:${PLAINBOOK_VERSION:-latest}
     build: .
     init: true
     read_only: true
@@ -86,19 +87,12 @@ services:
       MONEYHUB_DATA_DIR: /data
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
-      MONEYHUB_PASSWORD_FILE: /run/secrets/moneyhub_password
     volumes:
       - data:/data
-    secrets:
-      - source: moneyhub_password
-        target: moneyhub_password
-        uid: "10001"
-        gid: "10001"
-        mode: 0400
     restart: unless-stopped
 
   demo:
-    image: moneyhub-oss:local
+    image: ghcr.io/ken-jee/plainbook:${PLAINBOOK_VERSION:-latest}
     build: .
     init: true
     read_only: true
@@ -121,6 +115,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.ocr
+      args:
+        MONEYHUB_IMAGE: ghcr.io/ken-jee/plainbook:${PLAINBOOK_VERSION:-latest}
     init: true
     read_only: true
     tmpfs:
@@ -147,7 +143,3 @@ volumes:
   data:
   bank-key:
   helper:
-
-secrets:
-  moneyhub_password:
-    file: ./secrets/moneyhub_password

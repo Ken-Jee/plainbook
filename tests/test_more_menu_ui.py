@@ -6,7 +6,7 @@ import unittest
 from tests.test_browser_ux import _Server, _available, sync_playwright
 
 MENU = ["Net worth", "Accounts", "Connections", "AI assistants", "Categories", "Receipts", "Settings"]  # receipts are on by default
-SETTINGS_ROWS = ["Accounts & connections", "AI assistants", "Categories", "Receipts", "Notifications & alerts", "Views", "What you've taught it"]
+SETTINGS_ROWS = ["Connections", "AI assistants", "Categories", "Receipts", "Notifications & alerts", "Custom pages", "What you've taught it"]
 OVERFLOW = "document.documentElement.scrollWidth > document.documentElement.clientWidth + 1"
 
 

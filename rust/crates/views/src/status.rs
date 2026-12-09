@@ -177,14 +177,15 @@ fn age_text(iso: &Value, now: &Dt) -> Result<String, Fail> {
         return Ok("Not synced yet".into());
     }
     let s = iso.as_str().ok_or(Fail::Crash("AttributeError"))?;
-    let Some(d) = Dt::parse(&s.replace('Z', "+00:00")) else { return Ok("Synced".into()) };
+    let Some(d) = Dt::parse(&s.replace('Z', "+00:00")) else { return Ok("Sync time unknown".into()) };
     let h = dt::seconds(now.minus(&d.with_utc()).unwrap_or(0)) / 3600.0;
     Ok(if h < 1.0 {
-        "Synced just now".into()
+        "Just now".into()
     } else if h < 48.0 {
-        format!("Synced {h:.0} h ago")
+        let n = format!("{h:.0}");
+        if n == "1" { "1 hour ago".into() } else { format!("{n} hours ago") }
     } else {
-        format!("Synced {:.0} days ago", h / 24.0)
+        format!("{:.0} days ago", h / 24.0)
     })
 }
 
@@ -204,7 +205,7 @@ fn institutions(items: &[Row], accounts: &[Row], syncing: bool, now: &Dt) -> Res
         let (status, text) = if syncing {
             ("syncing", "Syncing…".to_string())
         } else if truthy(&err) {
-            ("needs_attention", if login { "Needs your attention" } else { "Last sync failed" }.to_string())
+            ("needs_attention", if login { "Needs attention" } else { "Sync failed" }.to_string())
         } else {
             ("ok", age_text(&as_of, now)?)
         };
@@ -321,7 +322,7 @@ pub fn session(ctx: &Ctx) -> Res {
             let at = parse_dt(req.at("requested_at"))?.ok_or(Fail::Crash("ValueError"))?;
             if dt::seconds(now.minus(&at).ok_or(Fail::Crash("TypeError"))?) > 120.0 {
                 o.insert("state".into(), Value::from("failed"));
-                o.insert("error".into(), Value::from("the connection helper did not start"));
+                o.insert("error".into(), Value::from("the sync helper did not start"));
             }
         }
         Some("ready") if o.is("expires_at") => {
@@ -358,8 +359,8 @@ pub const HELPER_FRESH_S: f64 = 90.0;
 
 /// The commands the app shows for printing the bank key. The helper only says which applies: text it
 /// wrote is never shown as a command.
-pub const BANK_KEY_DOCKER: &str = "docker compose exec sync moneyhub bank-key --show";
-pub const BANK_KEY_LOCAL: &str = "moneyhub bank-key --show";
+pub const BANK_KEY_DOCKER: &str = "docker compose exec sync plainbook bank-key --show";
+pub const BANK_KEY_LOCAL: &str = "plainbook bank-key --show";
 
 /// Where the sync helper publishes `helper.json`: `MONEYHUB_HELPER_DIR`, else `~/.config/plainbook/helper`.
 /// The app reads it; only the sync helper should be able to write it (a read-only mount under Compose).
@@ -525,7 +526,7 @@ pub fn push(ctx: &Ctx) -> Res {
                                       [utc_stamp(local_midnight())], |r| r.get(0))?;
     let ready = pub_key.is_some();
     Ok(json!({"ready": ready, "public_key": pub_key,
-        "reason": if ready { Value::Null } else { Value::from("The server has no push key yet: run `moneyhub push-key --write-public` once, with MONEYHUB_VAPID_KEY set.") },
+        "reason": if ready { Value::Null } else { Value::from("The server has no push key yet: run `plainbook push-key --write-public` once, with MONEYHUB_VAPID_KEY set.") },
         "prefs": prefs, "delivered": delivered, "stale_hours": ctx.cfg.stale_hours, "devices": devices, "last_run": last, "queued": queued, "sent_today": sent, "cap": 3, "quiet": "22:00–07:00",
         "test_requested": ctx.cfg.data_dir.join("push-request").exists()}))
 }
@@ -576,6 +577,21 @@ mod tests {
     fn trial_turns_add_a_bank_off_at_ten_connections() {
         let c = cost(Some("trial"), 10);
         assert_eq!((&c["available"], &c["label"]), (&Value::Bool(false), &Value::from("all 10 Trial connections used")));
+    }
+
+    #[test]
+    fn sync_age_reads_plainly() {
+        let now = Dt::parse("2030-01-10T12:00:00+00:00").unwrap();
+        for (iso, want) in [
+            (Value::Null, "Not synced yet"),
+            (Value::from("not a time"), "Sync time unknown"),
+            (Value::from("2030-01-10T11:30:00Z"), "Just now"),
+            (Value::from("2030-01-10T11:00:00+00:00"), "1 hour ago"),
+            (Value::from("2030-01-10T09:00:00+00:00"), "3 hours ago"),
+            (Value::from("2030-01-07T12:00:00+00:00"), "3 days ago"),
+        ] {
+            assert_eq!(age_text(&iso, &now).unwrap(), want, "{iso}");
+        }
     }
 
     #[test]

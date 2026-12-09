@@ -166,7 +166,7 @@ def inspect(archive: Path) -> dict:
         with tarfile.open(archive, "r:gz") as tar:
             manifest = json.loads(_read(tar, MANIFEST))
     except (tarfile.TarError, OSError, KeyError, json.JSONDecodeError) as e:
-        raise BackupError(f"not a moneyhub backup: {e}") from None
+        raise BackupError(f"not a Plainbook backup: {e}") from None
     if manifest.get("format") != FORMAT:
         raise BackupError(f"unsupported backup format {manifest.get('format')!r}")
     return manifest

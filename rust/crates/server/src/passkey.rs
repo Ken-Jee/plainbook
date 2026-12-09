@@ -287,12 +287,12 @@ fn list(app: &App, r: &Req) -> Out {
 
 fn confirm_pin(app: &App, r: &Req, body: &Map<String, Value>) -> Out {
     let Some(token) = r.token().filter(|t| app.sessions.valid(Some(t)) && !app.sessions.no_auth) else {
-        return Out::error(403, "sign in with your PIN first");
+        return Out::error(403, &format!("sign in with your {} first", app.sessions.secret_word()));
     };
     let pin = body.get("pin").and_then(Value::as_str).unwrap_or("");
     match crate::http::password_attempt(app, r, pin) {
         crate::http::Attempt::Right => {}
-        crate::http::Attempt::Wrong => return Out::error(403, "wrong PIN"),
+        crate::http::Attempt::Wrong => return Out::error(403, &format!("wrong {}", app.sessions.secret_word())),
         crate::http::Attempt::Refused(out) => return out,
     }
     let mut fresh = lock(&app.passkeys.pin_at);
@@ -304,7 +304,8 @@ fn confirm_pin(app: &App, r: &Req, body: &Map<String, Value>) -> Out {
 fn register_start(app: &App, r: &Req, body: &Map<String, Value>) -> Out {
     let Some(on) = &app.passkeys.on else { return disabled() };
     let Some(session) = r.token().filter(|t| app.passkeys.pin_fresh(t)) else {
-        return Out::json(403, &json!({"error": "enter your PIN again first", "pin_required": true}));
+        let error = format!("enter your {} again first", app.sessions.secret_word());
+        return Out::json(403, &json!({"error": error, "pin_required": true}));
     };
     let label = match label_of(body) {
         Ok(l) => l,

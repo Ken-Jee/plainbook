@@ -77,7 +77,7 @@ def _bank_key_cmd(a) -> int:
             print(f"STOP: {e}")
             return 1
         if not key:
-            print("STOP: no bank key yet; start `moneyhub sync --watch` once to make one")
+            print("STOP: no bank key yet; start `plainbook sync --watch` once to make one")
             return 1
         print(f"{key}\nfingerprint {crypto.TokenCipher.fingerprint(key)}; keep this copy somewhere safe, away from your backups")
         return 0
@@ -592,7 +592,7 @@ def _demo_cmd(cfg, a) -> int:
 
 
 def _demo_hint(data_dir) -> str:
-    """`moneyhub demo` keeps its store under DATA_DIR/demo, so a key made there is unknown to DATA_DIR itself."""
+    """`plainbook demo` keeps its store under DATA_DIR/demo, so a key made there is unknown to DATA_DIR itself."""
     demo = data_dir / "demo"
     if (demo / "hub.sqlite").is_file():
         return f" (the demo keeps its data in {demo}: set MONEYHUB_DATA_DIR to that folder)"
@@ -607,7 +607,7 @@ def _mcp_cmd(cfg) -> int:
     try:
         grant = tokens.verify(hub.hub, raw)
         if grant is None:
-            sys.stderr.write("moneyhub: that agent token is unknown, expired or revoked" + _demo_hint(cfg.data_dir) + "\n")
+            sys.stderr.write("plainbook: that agent token is unknown, expired or revoked" + _demo_hint(cfg.data_dir) + "\n")
             return 2
         return mcp.serve_stdio(hub, grant, current=lambda: tokens.verify(hub.hub, raw))
     finally:
@@ -617,24 +617,24 @@ def _mcp_cmd(cfg) -> int:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if any("mha_" in str(item) for item in raw_argv):
-        sys.stderr.write("moneyhub: pass the agent token in MONEYHUB_AGENT_TOKEN or MONEYHUB_AGENT_TOKEN_FILE, never argv\n")
+        sys.stderr.write("plainbook: pass the agent token in MONEYHUB_AGENT_TOKEN or MONEYHUB_AGENT_TOKEN_FILE, never argv\n")
         return 2
-    p = argparse.ArgumentParser(prog="moneyhub")
+    p = argparse.ArgumentParser(prog="plainbook")
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("serve")
     s.add_argument("--bind")
     s.add_argument("--port", type=int)
-    dm = sub.add_parser("demo", help="build the synthetic demo store under DATA_DIR/demo and serve it")
+    dm = sub.add_parser("demo", help="build a demo database with made-up data in DATA_DIR/demo and run it")
     dm.add_argument("--bind")
     dm.add_argument("--port", type=int)
     sy = sub.add_parser("sync", help="run the configured bank source once, then match receipts and import bill statements")
     sy.add_argument("--watch", action="store_true", help="keep running: sync every 30 minutes (4 hours for SimpleFIN) and act on the app's resync and link requests")
-    lk = sub.add_parser("link", help="run the connection helper: finish one link request, then exit")
+    lk = sub.add_parser("link", help="run the sync helper once to finish one bank link request, then exit")
     lk.add_argument("--watch", action="store_true", help="keep running next to the app")
     lk.add_argument("--page", action="store_true", help="serve Plaid's page on this machine instead of the app's page")
     lk.add_argument("--bind", help="the private address to serve the link page on (with --page)")
     lk.add_argument("--port", type=int, help="the port to serve the link page on (with --page)")
-    bk = sub.add_parser("bank-key", help="write a new bank-credential key for the sync process's secret")
+    bk = sub.add_parser("bank-key", help="create a new bank key to lock saved bank logins")
     bko = bk.add_mutually_exclusive_group(required=True)
     bko.add_argument("--out", help="the file to write (the Docker secret)")
     bko.add_argument("--show", action="store_true", help="print the bank key the sync helper uses, to save a copy")
@@ -644,29 +644,29 @@ def main(argv: list[str] | None = None) -> int:
     bt.add_argument("--item", required=True, help="the item the token belongs to")
     bt.add_argument("--env", required=True, choices=("sandbox", "production"))
     bt.add_argument("--institution-name", help="the bank's name, when the item is new")
-    im = sub.add_parser("import-file", help="import one CSV, OFX or QFX statement into the bank store")
+    im = sub.add_parser("import-file", help="import one CSV, OFX or QFX statement into your bank database")
     im.add_argument("path")
     im.add_argument("--format", choices=("csv", "ofx", "qfx"), help="defaults to the file extension")
     im.add_argument("--map", dest="mapping", help="CSV column mapping as JSON")
-    im.add_argument("--preset", help="a CSV column preset (signed-amount, debit-credit, card-positive, "
+    im.add_argument("--preset", help="a saved CSV layout (signed-amount, debit-credit, card-positive, "
                                      "positional-no-header, quoted-withdrawal-deposit, iso-date-signed, card-clearing-date)")
     im.add_argument("--account", help="the account id to use when the statement has none")
     im.add_argument("--name", help="the bank's name in the app")
     im.add_argument("--currency", help="the ISO currency (default USD)")
-    it = sub.add_parser("intake", help="add files to the intake catalog and load what a parser recognises (counts only)")
+    it = sub.add_parser("intake", help="add files to the intake folder and import what Plainbook recognizes (counts only)")
     it.add_argument("files", nargs="*", metavar="FILE")
     it.add_argument("--retry", metavar="SHA", help="re-run the parse and load of one catalogued file by its sha")
     it.add_argument("--watch", metavar="DIR", help="watch a folder and ingest each new file until stopped")
     it.add_argument("--account", help="the account id to use when the statement names none")
     it.add_argument("--institution", help="the bank's name in the app")
     it.add_argument("--currency", help="the ISO currency (default USD)")
-    it.add_argument("--preset", help="a CSV column preset to use instead of header auto-detect")
+    it.add_argument("--preset", help="a saved CSV layout to use instead of automatic column detection")
     f = sub.add_parser("fixture")
     f.add_argument("path")
     f.add_argument("--as-of")
     f.add_argument("--seed", type=int, default=7)
     sub.add_parser("check")
-    mg = sub.add_parser("migrate", help="upgrade the app store to the schema this checkout expects (safe to re-run)")
+    mg = sub.add_parser("migrate", help="upgrade Plainbook's database to the latest version (safe to re-run)")
     mg.add_argument("--status", action="store_true", help="show the version and pending migrations; write nothing")
     mg.add_argument("--baseline", action="store_true", help="stamp an existing unversioned store as v1 instead of running it")
     mg.add_argument("--target", type=int, help="stop at this schema version")
@@ -728,16 +728,16 @@ def main(argv: list[str] | None = None) -> int:
     ea.add_argument("--source", default="cli", choices=("cli", "app", "import"))
     ea.add_argument("--today", help="the day the line was sent (YYYY-MM-DD): 'yesterday' is the day before it")
     ea.add_argument("--json", action="store_true")
-    sl = sub.add_parser("subs-list", help="every keyed subscription and bill as the app sees it (read-only)")
+    sl = sub.add_parser("subs-list", help="list every bill and subscription you added yourself (read-only)")
     sl.add_argument("--json", action="store_true")
-    bk = sub.add_parser("backup", help="write a consistent snapshot of the app store and your files")
+    bk = sub.add_parser("backup", help="save a backup archive of Plainbook's database and your files")
     bk.add_argument("--out", help="where to write the archive (default: DATA_DIR/backups)")
-    bk.add_argument("--no-files", action="store_true", help="stores and imports only; skip receipt photos and the logo cache")
-    rs = sub.add_parser("restore", help="restore a backup into DATA_DIR; stop the app first")
+    bk.add_argument("--no-files", action="store_true", help="databases and imports only; skip receipt photos and the logo cache")
+    rs = sub.add_parser("restore", help="restore a backup archive into DATA_DIR; stop Plainbook first")
     rs.add_argument("file")
     rs.add_argument("--force", action="store_true", help="replace the current files; they move to pre-restore-<time>/, never deleted")
     rs.add_argument("--dry-run", action="store_true", help="check the archive and print counts; write nothing")
-    sc = sub.add_parser("schedule", help="run the periodic jobs (sync, push, receipts, backup, audit, uploads) on a timer")
+    sc = sub.add_parser("schedule", help="run background jobs (sync, push, receipts, backup, audit, uploads) on a timer")
     sc.add_argument("--once", action="store_true", help="run what is due, then exit")
     sc.add_argument("--dry-run", action="store_true", help="list what is due; nothing is run")
     sc.add_argument("--jobs", default="sync,push,receipts,backup,audit,uploads",
@@ -749,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("aliases", help="print shell alias lines for the shorthand commands")
     sub.add_parser("passwd-hash", help="read a password from stdin and print the MONEYHUB_PASSWORD_HASH value")
     sub.add_parser("setup-code", help="print a new one-time code for creating the password in the app (first run only)")
-    mc = sub.add_parser("mcp", help="serve the agent tool table over MCP on stdin/stdout")
+    mc = sub.add_parser("mcp", help="serve Plainbook's assistant tools over MCP on stdin/stdout")
     mc.add_argument("--stdio", action="store_true", required=True, help="the stdio transport")
     from . import plugins as pluginmod
     from .config import Config

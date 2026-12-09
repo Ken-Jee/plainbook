@@ -138,7 +138,7 @@ class RefusalLog(SignedIn):
 
     def test_a_refused_write_is_logged_with_the_method_the_path_and_the_reason(self):
         line = self.captured(lambda: self.post_json("/api/nothing", {"Sec-Fetch-Site": "cross-site"}))
-        self.assertTrue(line.startswith("moneyhub: refused POST /api/nothing:"), line)
+        self.assertTrue(line.startswith("plainbook: refused POST /api/nothing:"), line)
         self.assertIn("another site", line)
 
     def test_the_log_carries_the_origin_host_and_nothing_else_from_the_headers(self):
@@ -150,20 +150,20 @@ class RefusalLog(SignedIn):
 
     def test_a_refused_sign_in_is_logged_too(self):
         line = self.captured(lambda: self.post_json("/api/login", {"Sec-Fetch-Site": "cross-site"}))
-        self.assertTrue(line.startswith("moneyhub: refused POST /api/login:"), line)
+        self.assertTrue(line.startswith("plainbook: refused POST /api/login:"), line)
         self.assertIn("another site", line)
 
     def test_a_sign_in_with_a_body_that_is_not_json_is_logged_as_such(self):
         line = self.captured(lambda: self.req("POST", "/api/login", body="password=secret",
                                               headers={"Content-Type": "text/plain"}, cookie=False))
-        self.assertTrue(line.startswith("moneyhub: refused POST /api/login:"), line)
+        self.assertTrue(line.startswith("plainbook: refused POST /api/login:"), line)
         self.assertIn("not json", line)
         self.assertNotIn("secret", line)
 
     def test_a_refused_write_does_not_stop_the_next_one_from_being_logged(self):
         self.captured(lambda: self.post_json("/api/nothing", {"Sec-Fetch-Site": "cross-site"}))
         line = self.captured(lambda: self.post_json("/api/nothing", {"Sec-Fetch-Site": "cross-site"}))
-        self.assertTrue(line.startswith("moneyhub: refused POST /api/nothing:"), line)
+        self.assertTrue(line.startswith("plainbook: refused POST /api/nothing:"), line)
 
 
 class Csrf(SignedIn):

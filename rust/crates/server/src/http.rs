@@ -610,7 +610,7 @@ fn login(app: &App, r: &Req) -> Out {
             Attempt::Right => {}
             Attempt::Refused(out) => return out,
             Attempt::Wrong => {
-                return Out::error(401, if app.sessions.mode() == "password" { "wrong password" } else { "wrong PIN" });
+                return Out::error(401, &format!("wrong {}", app.sessions.secret_word()));
             }
         }
     }

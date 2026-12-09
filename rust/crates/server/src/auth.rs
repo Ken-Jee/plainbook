@@ -275,6 +275,11 @@ impl Sessions {
         *lock(&self.mode)
     }
 
+    /// What the person signs in with, in messages: "password" or "PIN", the way the sign-in screen says it.
+    pub fn secret_word(&self) -> &'static str {
+        secret_word(self.mode())
+    }
+
     /// First run: keeps the hash of the password made in the app and switches to password sign-in. The caller
     /// holds `setting_up` and has checked the setup code.
     pub fn create_password(&self, cfg: &hub_store::config::Config, hash: String) -> Result<(), String> {
@@ -575,10 +580,22 @@ pub fn address_key(ip: std::net::IpAddr) -> String {
     }
 }
 
+/// "password" in password mode, else "PIN": the same choice the sign-in screen makes from `/api/login`'s `auth`.
+pub fn secret_word(mode: &str) -> &'static str {
+    if mode == "password" { "password" } else { "PIN" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn messages_name_what_the_person_signs_in_with() {
+        assert_eq!(secret_word("password"), "password");
+        assert_eq!(secret_word("pin"), "PIN");
+        assert_eq!(secret_word("off"), "PIN");
+    }
 
     fn cfg() -> hub_store::config::Config {
         hub_store::config::Config {

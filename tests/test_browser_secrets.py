@@ -54,7 +54,7 @@ class FirstRunUI(unittest.TestCase):
                                      has_touch=True, color_scheme=scheme).new_page()
                 page.goto(self.base + "/"); page.wait_for_selector("#first-run")
                 self.assertIn("Create a password", page.inner_text("#first-run"))
-                self.assertIn("moneyhub setup-code", page.inner_text("#first-run"))
+                self.assertIn("plainbook setup-code", page.inner_text("#first-run"))
                 shoot(page, "first-run", scheme)
                 if scheme == "dark":
                     b.close()

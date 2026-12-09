@@ -111,7 +111,7 @@ def trusted_peer(cfg: Config, peer: str) -> bool:
 def warn_origins(origins: tuple[str, ...]) -> None:
     for entry in origins:
         if not origin_key(entry):
-            sys.stderr.write(f"moneyhub: MONEYHUB_ORIGINS entry {log_host(entry)} has no scheme and is ignored\n")
+            sys.stderr.write(f"plainbook: MONEYHUB_ORIGINS entry {log_host(entry)} has no scheme and is ignored\n")
 
 
 def asset_version() -> str:
@@ -187,7 +187,7 @@ class App:
                 self.hub.hub.commit()
                 overridden = True
         if overridden:
-            sys.stderr.write("moneyhub: sign-in is set in the server's settings, so the password made in the app was "
+            sys.stderr.write("plainbook: sign-in is set in the server's settings, so the password made in the app was "
                              "removed and everyone signed in with it was signed out\n")
         if not auth.configured(cfg):
             # No sign-in in the server's settings: a password made in the app, or first-run setup.
@@ -328,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
         return log_host(urlsplit(origin).netloc.lower())
 
     def _refuse(self, status: int, error: str, reason: str) -> None:
-        sys.stderr.write(f"moneyhub: refused {self.command} {route_template(urlsplit(self.path).path)}: "
+        sys.stderr.write(f"plainbook: refused {self.command} {route_template(urlsplit(self.path).path)}: "
                          f"{reason} (origin host {self._origin_host()})\n")
         return self._json(status, {"error": error})
 
@@ -372,9 +372,9 @@ class Handler(BaseHTTPRequestHandler):
         with self.app.hub.lock:
             wait = self.app.lockout.fail(ip)
         if wait:
-            sys.stderr.write(f"moneyhub: sign-in locked for {wait}s from {ip}\n")
+            sys.stderr.write(f"plainbook: sign-in locked for {wait}s from {ip}\n")
             return self._locked(ip, wait, f"too many attempts; try again in {wait}s")
-        sys.stderr.write(f"moneyhub: wrong {self.app.auth_mode} from {ip}\n")
+        sys.stderr.write(f"plainbook: wrong {self.app.auth_mode} from {ip}\n")
         return self._json(401, {"error": "wrong password" if self.app.auth_mode == "password" else "wrong PIN"})
 
     def _setup_attempt(self, ip: str) -> None:
@@ -387,10 +387,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": str(e)})
         status, out = self.app.create_password(body.get("code"), body.get("password"))
         if status == 200:
-            sys.stderr.write("moneyhub: a password was created in the app; first-run setup is closed\n")
+            sys.stderr.write("plainbook: a password was created in the app; first-run setup is closed\n")
             return self._json(200, out, {"Set-Cookie": self._cookie_header(self.app.issue())})
         if status == 401:
-            sys.stderr.write(f"moneyhub: wrong setup code from {ip}\n")
+            sys.stderr.write(f"plainbook: wrong setup code from {ip}\n")
         return self._json(status, out)
 
     def _cookie_header(self, token: str, clear: bool = False) -> str:
@@ -815,7 +815,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
-            sys.stderr.write(f"moneyhub: {type(e).__name__} in {self.command} {route_template(urlsplit(self.path).path)}\n")
+            sys.stderr.write(f"plainbook: {type(e).__name__} in {self.command} {route_template(urlsplit(self.path).path)}\n")
             try:
                 self._json(500, {"error": f"server error ({type(e).__name__})"})
             except Exception:
@@ -830,8 +830,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def setup_banner(code: str) -> str:
-    return (f"moneyhub: no password yet. Open the app and enter this setup code to create one: {code}\n"
-            "moneyhub: (it works once; `moneyhub setup-code` makes a new one)")
+    return (f"plainbook: no password yet. Open the app and enter this setup code to create one: {code}\n"
+            "plainbook: (it works once; `plainbook setup-code` makes a new one)")
 
 
 def make_server(cfg: Config) -> ThreadingHTTPServer:
@@ -847,7 +847,7 @@ def make_server(cfg: Config) -> ThreadingHTTPServer:
 def serve(cfg: Config) -> None:
     srv = make_server(cfg)
     host, port = srv.server_address[:2]
-    print(f"moneyhub listening on http://{host}:{port} (assets v{srv.app.version}, auth={srv.app.auth_mode})", flush=True)
+    print(f"Plainbook listening on http://{host}:{port} (assets v{srv.app.version}, auth={srv.app.auth_mode})", flush=True)
     if srv.app.auth_mode == "setup":
         print(setup_banner(auth.make_setup_code(cfg.data_dir)), flush=True)
     try:

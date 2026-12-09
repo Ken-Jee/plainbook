@@ -428,7 +428,7 @@ fn py_int_words(s: &str) -> Option<Vec<u32>> {
     Some(words)
 }
 
-const HELP: &str = "usage: moneyhub fixture [-h] [--as-of AS_OF] [--seed SEED] path
+const HELP: &str = "usage: plainbook fixture [-h] [--as-of AS_OF] [--seed SEED] path
 
 positional arguments:
   path

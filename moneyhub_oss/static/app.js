@@ -382,7 +382,7 @@ const exclusionNote = (nw, reviewLink = true) => {
   if (!n) return '<p class="cap" data-nw-completeness>All accounts included</p>';
   const untyped = rows.filter(a => a.reasons.includes("unclassified")).length;
   const missing = rows.filter(a => a.reasons.includes("balance_unavailable")).length;
-  return `<p class="cap" data-nw-completeness>Current total incomplete · ${n} account${n === 1 ? "" : "s"} not counted: ${[untyped ? `${untyped} unclassified` : "", missing ? `${missing} balance unavailable` : ""].filter(Boolean).join("; ")}.${reviewLink ? ' <a class="link" href="#/networth?at=accounts">Review accounts</a>.' : ""}</p>`;
+  return `<p class="cap" data-nw-completeness>Current total incomplete · ${n} account${n === 1 ? "" : "s"} not counted: ${[untyped ? `${untyped} ${untyped === 1 ? "needs" : "need"} a type` : "", missing ? `${missing} balance unavailable` : ""].filter(Boolean).join("; ")}.${reviewLink ? ' <a class="link" href="#/networth?at=accounts">Review accounts</a>.' : ""}</p>`;
 };
 function monthBars(points, o = {}) {
   if (!points.length) return `<div class="empty">Nothing here yet.</div>`;
@@ -563,7 +563,7 @@ function firstRunForm() {
     <div class="mark" aria-hidden="true"></div>
     <div class="title">${APP_NAME}</div><p class="sub">Create a password to keep your money private</p>
     <div class="field"><label for="fr-code">Setup code</label><input id="fr-code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX" required></div>
-    <p class="cap fr-where">It's in your server's log. Or run <b>moneyhub setup-code</b> there.</p>
+    <p class="cap fr-where">It's in your server's log. Or run <b>plainbook setup-code</b> there.</p>
     <div class="field"><label for="fr-pw">New password</label><input id="fr-pw" type="password" autocomplete="new-password" minlength="${AUTH.min_length}" required></div>
     <button class="btn primary block" type="submit">Create password</button><p class="cap" id="login-err" role="alert"></p></form>`;
 }
@@ -746,11 +746,11 @@ async function home(q = {}) {
       aria: `Spent ${fmt.money(spent, { round: true })} by day ${dl.this.length}${lastSame != null ? `; ${fmt.money(lastSame, { round: true })} by the same day last month, ${fmt.money(lastTotal, { round: true })} in all` : ""}` }) : "",
     href: "#/spending?period=month", ic: "cash", row: "View spending" });
   const nwh = d.net_worth_history.filter(p => p.partial).slice(-31), nwAgo = nwh.length > 1 ? nwh[0].cents : null;
-  const nwInfo = `<button type="button" class="info" data-sheet="net-worth" aria-label="How net worth is computed">${icon("info")}</button>`;
+  const nwInfo = `<button type="button" class="info" data-sheet="net-worth" aria-label="How net worth is figured">${icon("info")}</button>`;
   const nwCard = dbCard({ k: "net-worth", aria: "Net worth", label: `<span>Net worth</span>${nwInfo}`, hero: esc(money0(nw.total_cents)),
-    chip: nwh.some(p => p.partial) ? '<span class="db-sub nw-partial">Reconstructed partial history · cash and cards only</span>' : nwAgo != null ? dbDelta(nw.total_cents - nwAgo, "30 days ago") : "",
+    chip: nwh.some(p => p.partial) ? '<span class="db-sub nw-partial">Estimated partial history · cash and cards only</span>' : nwAgo != null ? dbDelta(nw.total_cents - nwAgo, "30 days ago") : "",
     body: (C && nwh.length > 1 ? C.dashLine({ values: nwh.map((p) => p.cents), ref: nwh.map((p) => p.cents), zero: false,
-      aria: "Reconstructed cash and card history only; excludes investments, loans and manual items" }) : "") + exclusionNote(nw),
+      aria: "Estimated cash and card history only; excludes investments, loans and manual items" }) : "") + exclusionNote(nw),
     href: "#/networth", ic: "chart", row: "View accounts" });
   const safeCard = dbCard({ k: "safe", aria: "This paycheck: safe to spend", label: `<span>This paycheck</span><button type="button" class="info" data-sheet="how-safe" aria-label="How it's figured">${icon("info")}</button>`,
     tap: 'data-href="#/recurring?view=paychecks"', hero: s.complete === false ? "Unavailable" : esc(roundedMoney(s.safe_cents)), neg: s.complete !== false && s.safe_cents < 0, sub: `safe to spend until ${esc(fmt.date(s.until, { short: true }))}`,
@@ -765,7 +765,7 @@ async function home(q = {}) {
     actionLink = d.action.link;
     const a = d.action, link = `data-href="${esc(a.link)}"`;
     if (a.kind === "checks") action = actionCard(link, "Check these", `${checks} to confirm`, "check");
-    else if (a.kind === "subs") action = actionCard(link, "Your subscriptions", `${a.count} to confirm`, "check", "one reply: ✓ or ✗ each");
+    else if (a.kind === "subs") action = actionCard(link, "Your subscriptions", `${a.count} to confirm`, "check", "Tap ✓ or ✗ for each");
     else if (a.kind === "bill") {
       const b = soonBill(s), after = (a.text.match(/cash after it is (\S+?);?$/) || a.text.match(/cash after it is ([^ ]+)/) || [])[1];
       const est = /\(estimate\)\s*$/.test(a.text) || !!(b && b.estimate);
@@ -777,7 +777,7 @@ async function home(q = {}) {
   const g = acctGroups(accts);
   const netCash = g.checking.cents - g.cards.cents;
   const netCashIncomplete = g.checking.incomplete || g.cards.incomplete || !!g.other?.list.length;
-  const ncInfo = info("Net cash", [`Known checking ${MINUS} card balances: ${fmt.money(g.checking.cents, { round: true })} ${MINUS} ${fmt.money(g.cards.cents, { round: true })}.`, "Savings and investments are not in it; net worth has the whole picture.", ...(netCashIncomplete ? ["Incomplete: unavailable balances and unclassified accounts are excluded from this known subtotal."] : [])], "How net cash is figured");
+  const ncInfo = info("Net cash", [`Known checking ${MINUS} card balances: ${fmt.money(g.checking.cents, { round: true })} ${MINUS} ${fmt.money(g.cards.cents, { round: true })}.`, "Savings and investments are not in it; net worth has the whole picture.", ...(netCashIncomplete ? ["Incomplete: accounts with no balance or no account type are left out of this subtotal."] : [])], "How net cash is figured");
   const grp1 = [acctOpen(g.checking), acctOpen(g.cards), g.checking.list.length || g.cards.list.length ? `<div class="row sp-row" data-k="net-cash">${tile("wallet")}<div class="main"><div class="t">Net cash</div>${netCashIncomplete ? '<div class="s">Incomplete · known subtotal</div>' : ""}</div><div class="amt">${esc(money0(netCash))}</div>${ncInfo}</div>` : ""].join("");
   const grp2 = ["savings", "investments", "loans", "other"].map((k) => g[k] ? acctOpen(g[k]) : "").join("");
   const acctsHtml = `${eyebrowRow("Accounts", `<a href="#/connections">Add account</a>`)}
@@ -794,7 +794,7 @@ async function home(q = {}) {
   const moreRows = [
     checks && actionLink !== "#/checks" ? moreRow("Check these", "to confirm", 'data-href="#/checks"', amt(String(checks), "checks"), ["check", "var(--c-utilities)"]) : "",
     ins.length ? moreRow("Worth knowing", "from your data", 'data-sheet="insights"', amt(String(ins.length), "insights"), ["bulb", "var(--c-utilities)"]) : "",
-    ch.since ? moreRow("Since last visit", ch.new_count ? meta(`${delta(ch.new_cents, { good: "up", title: "net" })}`, ch.unusual.length ? `<span class="warn">${ch.unusual.length} unusual</span>` : "") : "nothing new", 'data-sheet="changed"', amt(`${ch.new_count} new`, "changed"), ["clock", "var(--c-utilities)"]) : "",
+    ch.since ? moreRow("Since your last visit", ch.new_count ? meta(`${delta(ch.new_cents, { good: "up", title: "net" })}`, ch.unusual.length ? `<span class="warn">${ch.unusual.length} unusual</span>` : "") : "nothing new", 'data-sheet="changed"', amt(`${ch.new_count} new`, "changed"), ["clock", "var(--c-utilities)"]) : "",
     rd ? moreRow("Receipts", rCheck ? `<span class="warn">${rCheck} to check</span>` : "this month", 'data-href="#/receipts"', amt(String(rMonth), "receipts"), ["receipt", "var(--c-utilities)"]) : "",
     moreRow("Cash", cashDelta == null ? "in your bank accounts" : `${delta(cashDelta, { good: "up", title: "in 30 days" })} 30 days`, 'data-href="#/networth?at=accounts"', amt(esc(money0(nw.cash_cents)), "cash"), ["cash", "var(--accent)"]),
     moreRow("This month", m.has_plan ? `${esc(money0(Math.abs(m.left_cents)))} ${m.left_cents >= 0 ? "left in plan" : "over plan"}` : m.typical_cents ? `typical ${esc(money0(m.typical_cents))} · day ${m.day} of ${m.days}` : `day ${m.day} of ${m.days}`,
@@ -931,7 +931,7 @@ function cbLegend(b, o = {}) {
   const all = b.period === "all", n = (b.typical_periods || []).length;
   const unit = { week: "wk", month: "mo", quarter: "qtr", year: "yr" }[b.period];
   const lines = all ? [`Total: ${b.basis.spent}.`, `Average a month: ${b.basis.average}.`]
-    : [`Spent so far: ${b.basis.spent}.`, `Still due (hatched on the end of the spent bar): ${b.basis.projected}.`, `Typical: ${b.basis.typical}.`,
+    : [`Spent so far: ${b.basis.spent}.`, `Still due (striped at the end of the spent bar): ${b.basis.projected}.`, `Typical: ${b.basis.typical}.`,
       "Under each row: what's coming and when. Open a group for the whole list. Each row's longest bar sets its scale."];
   const sw = (cls, label) => `<span class="cbl ${cls}"><i aria-hidden="true"></i>${label}</span>`;
   return `<div class="cb-legend">${all ? sw("spent", "Total") + sw("typ", "Avg a month")
@@ -1036,7 +1036,7 @@ async function spend(q) {
   const head = spHead("overview") + `<section class="sp-period" aria-label="Period">${chips}${tiles}${tiles ? legend : ""}</section>`;
   if (p.empty) { const html = `${head}<div class="card"><div class="empty">No transactions yet. They show here after the first sync.</div></div>`; remember("spending", html); return html; }
   const info2 = info("Net income", [`Income ${MINUS} total spend: ${fmt.money(p.income_cents, { round: true })} ${MINUS} ${fmt.money(p.spend_cents, { round: true })}.`,
-    "Income is money you earned (paychecks and the like); transfers between your accounts, card payments and refunds are not income. Refunds net against what they refund."], "How net income is figured");
+    "Income is money you earned (paychecks and the like); transfers between your accounts, card payments and refunds are not income. Refunds reduce what you spent."], "How net income is figured");
   const summary = `<section class="card list sp-summary">
     ${spRow({ href: "#/transactions?" + rq({ role: "income" }), ic: "down", t: "Income", amt: `<span class="pos">${esc(money0(p.income_cents))}</span>`, attrs: 'data-k="income"' })}
     ${spRow({ btn: `data-act="sp-open" aria-expanded="false" aria-controls="sp-split"`, ic: "cash", t: "Total spend", s: vsPrev(p), amt: esc(money0(p.spend_cents)), end: "⌄", attrs: 'data-k="spend"' })}
@@ -1107,7 +1107,7 @@ async function spend(q) {
       <tr class="tot"><td>Spent</td>${cols.map((c) => `<td>${esc(money0(c.spend_cents))}</td>`).join("")}</tr>
       <tr><td>Income</td>${cols.map((c) => `<td class="pos">${esc(money0(c.income_cents))}</td>`).join("")}</tr>
       <tr class="tot"><td>Net</td>${cols.map((c) => `<td class="${c.net_cents < 0 ? "neg" : ""}">${esc(fmt.money(c.net_cents, { round: true, plus: true }))}</td>`).join("")}</tr></tbody></table>
-      <p class="cap basis">* partial month. Transfers between your accounts are excluded; refunds net against what they refund. Tap a figure for its transactions.</p></div>`;
+      <p class="cap basis">* partial month. Transfers between your accounts are left out; refunds reduce what you spent. Tap a figure for its transactions.</p></div>`;
   }
   const mover = cur && kind === "month" ? (ins || []).find((i) => i.kind === "mover") : null, mm = mover && mover.text.match(/^(.+?) is (\S+) (above|below) its usual/);
   const moverRow = !mover ? "" : `<div class="row more-row mover" data-href="${esc(mover.link)}">${tile("trend")}<div class="main">${mm ? `<div class="eyebrow">${esc(mm[1])}</div><div class="t"><span class="delta ${mm[3] === "above" ? "bad" : "good"}">${mm[3] === "above" ? "▲" : "▼"} ${esc(mm[2])}</span> vs usual</div>` : `<div class="eyebrow">Worth a look</div><div class="t">${esc(mover.text)}</div>`}</div><span class="chev" aria-hidden="true">›</span></div>`;
@@ -1433,8 +1433,8 @@ async function merchant(q) {
       ${kpi("Charges", String(st.count), { k: "count" })}
     </div>
     <div class="card list quiet-list">
-      ${disc("Stats and basis", "min, max, bank text", `<div class="kv"><span>Min · max</span><span>${esc(fmt.money(st.min_cents))} · ${esc(fmt.money(st.max_cents))}</span></div>${cadence ? `<div class="kv"><span>Pattern</span><span>${esc(cadence)}</span></div>` : ""}${pc ? `<div class="kv"><span>Price changed</span><span>${esc(fmt.money(pc.from_cents))} → ${esc(fmt.money(pc.to_cents))}</span></div>` : ""}${b ? `<div class="kv"><span>On your list as</span><span>${esc(b.label)}</span></div>${b.amount_cents ? `<div class="kv"><span>List amount</span><span>${esc(pricedAmount(b.amount_cents))}${b.due_day ? ` · day ${b.due_day}` : ""}</span></div>` : ""}${b.note_auto ? `<p class="cap basis">${esc(b.note_auto)}</p>` : ""}` : ""}${basisLine(st.basis)}${basisLine(d.basis.monthly)}${d.raw_names && d.raw_names.length ? `<p class="cap basis">Bank text: ${d.raw_names.map(esc).join(" · ")}</p>` : ""}`, false, ["info", "var(--c-utilities)"])}
-      ${disc("Rename or re-file", "", `<div class="btn-row"><button class="btn" data-sheet="merchant-edit" data-key="${esc(d.merchant_key)}">Rename / re-file</button>${s && (s.kind === "subscription" || s.kind === "bill") ? `<button class="btn" data-sheet="series" data-key="${esc(s.series_key)}">Keep / cancel</button>` : ""}</div>`, false, ["tag", "var(--c-personal)"])}
+      ${disc("Details and bank text", "min, max, bank text", `<div class="kv"><span>Min · max</span><span>${esc(fmt.money(st.min_cents))} · ${esc(fmt.money(st.max_cents))}</span></div>${cadence ? `<div class="kv"><span>Pattern</span><span>${esc(cadence)}</span></div>` : ""}${pc ? `<div class="kv"><span>Price changed</span><span>${esc(fmt.money(pc.from_cents))} → ${esc(fmt.money(pc.to_cents))}</span></div>` : ""}${b ? `<div class="kv"><span>On your list as</span><span>${esc(b.label)}</span></div>${b.amount_cents ? `<div class="kv"><span>List amount</span><span>${esc(pricedAmount(b.amount_cents))}${b.due_day ? ` · day ${b.due_day}` : ""}</span></div>` : ""}${b.note_auto ? `<p class="cap basis">${esc(b.note_auto)}</p>` : ""}` : ""}${basisLine(st.basis)}${basisLine(d.basis.monthly)}${d.raw_names && d.raw_names.length ? `<p class="cap basis">Bank text: ${d.raw_names.map(esc).join(" · ")}</p>` : ""}`, false, ["info", "var(--c-utilities)"])}
+      ${disc("Rename or change category", "", `<div class="btn-row"><button class="btn" data-sheet="merchant-edit" data-key="${esc(d.merchant_key)}">Rename / change category</button>${s && (s.kind === "subscription" || s.kind === "bill") ? `<button class="btn" data-sheet="series" data-key="${esc(s.series_key)}">Keep / cancel</button>` : ""}</div>`, false, ["tag", "var(--c-personal)"])}
     </div>
     <h2 class="section">Transactions${sel ? ` <a class="pos sec-link" href="#/merchant?key=${encodeURIComponent(d.merchant_key)}">All ›</a>` : ""}</h2>
     ${list.length ? txnList(list, { merchant: true }) : `<div class="empty">Nothing in ${esc(fmt.month(sel))}.</div>`}
@@ -1462,7 +1462,7 @@ async function bills(q) {
     : fmt.rel(next).replaceAll(" ", "\u00a0");
   const row = (r) => lrow({ attrs: `data-href="#/merchant?key=${encodeURIComponent(r.merchant_key)}" ${teachAttrs("series", r.series_key)}`, lead: avatar(r.merchant, r.merchant_key, "sm"), eb: esc(CATS.label[r.category] || r.category), t: esc(r.merchant),
     s: meta(trialNote(r.keyed_bill_id && (d.trial_notes || {})[r.keyed_bill_id]), r.late ? `<span class="warn">late</span>` : "", esc(r.next_expected && !["cancelled", "notbill"].includes(r.status) ? trialNext((d.trial_notes || {})[r.keyed_bill_id], r.next_expected) : "last " + fmt.date(r.last_seen, { short: true })), r.kind === "subscription" ? `${esc(money0(r.yearly_cents))}/yr` : esc(r.cadence), r.variable && !r.keyed_bill_id ? "varies" : "", statusWord(r),
-      r.ends_on && !r.ended ? `ends ${esc(fmt.date(r.ends_on, { short: true }))}` : "", r.keyed_bill_id ? "keyed" : ""),
+      r.ends_on && !r.ended ? `ends ${esc(fmt.date(r.ends_on, { short: true }))}` : "", r.keyed_bill_id ? "added by you" : ""),
     amt: (() => { const txt = `${r.variable ? estMark("amount varies") : ""}${esc(fmt.money(r.kind === "income" ? r.typical_cents : -r.typical_cents, { plus: true }))}`;
       return forecast(r) && r.next_orig_date ? editIn({ key: r.series_key, label: r.merchant, date: r.next_expected, orig_date: r.next_orig_date, amount_cents: r.next_cents ?? r.typical_cents, uncertain: r.uncertain }, txt) : txt; })(),
     amtCls: r.kind === "income" ? "pos" : "" });
@@ -1482,7 +1482,7 @@ async function bills(q) {
       ${r.trial ? `<label class="csub-tend"><span>${r.trial_converted ? "Trial ended" : "Trial ends"}</span><input type="date" data-tend value="${esc(r.trial_ends_on || "")}" aria-label="${esc(r.label)}: the day the free trial ends"></label>` : ""}
       <div class="csub-ctl"><label class="csub-amt"><span aria-hidden="true">$</span><input type="text" inputmode="decimal" data-amt value="${r.amount_cents ? esc((r.amount_cents / 100).toFixed(2)) : ""}" placeholder="type it" aria-label="${esc(r.label)}: amount"></label>
       <button type="button" class="yn ok" data-yn="1" aria-pressed="false" aria-label="${esc(r.label)}: yes, I pay it">✓</button><button type="button" class="yn no" data-yn="0" aria-pressed="false" aria-label="${esc(r.label)}: no">✗</button></div></div></div>`;
-  const confirmCard = sug.length ? `<div class="card confirm-subs" data-confirm-subs><div class="hero-label"><span>Confirm subscriptions</span>${info("Confirm subscriptions", ["Proposed from your bank charges, receipts and what you've told me. Nothing here counts until you ✓ it.", "✓ the plans you pay (fix the amount if it's off), ✗ the ones that aren't yours. Rows you leave stay here for later.", "A confirmed plan feeds the bills calendar, safe to spend, Spend's bars and Ron's data; a cancelled one stops after its end date."])}</div>
+  const confirmCard = sug.length ? `<div class="card confirm-subs" data-confirm-subs><div class="hero-label"><span>Confirm subscriptions</span>${info("Confirm subscriptions", ["Suggested from your bank charges, receipts and your notes. Nothing here counts until you tap ✓.", "Tap ✓ on the ones you pay (fix the amount if it's off) and ✗ on the ones that aren't yours. Rows you skip stay here for later.", "A confirmed subscription shows up in the bills calendar, safe to spend, Spending bars and AI assistant tools. A cancelled one stops after its end date."])}</div>
       <p class="cap">${sug.length} suggested · ✓ or ✗ each, then Save</p><div class="list">${sug.map(csubRow).join("")}</div>
       <div class="btn-row"><button type="button" class="btn primary" data-act="subs-save">Save</button><button type="button" class="btn" data-act="subs-all">✓ all</button></div></div>` : "";
   const forecast = (r) => r.active && r.next_expected && !["cancelled", "notbill"].includes(r.status);
@@ -1495,7 +1495,7 @@ async function bills(q) {
     const manual = (d.keyed || []).filter((r) => r.cancel_intent && r.kind === "subscription" && !r.ended);
     const candidateRow = (r, manual) => lrow({ attrs: `data-sheet="cancel-detail" data-key="${esc(manual ? "" : r.series_key)}" data-id="${manual ? r.bill_id : ""}"`, lead: avatar(r.merchant, r.merchant_key, "sm"), t: esc(r.merchant), s: `<span class="candidate-date">${r.trial?.trial_ends_on ? "Trial ends " + esc(fmt.date(r.trial.trial_ends_on, { short: true })) : r.next_expected ? "Charges " + esc(fmt.date(r.next_expected, { short: true })) : "No next date"}</span>${r.yearly_cents == null ? "" : " · " + esc(money0(r.yearly_cents)) + "/yr"}`, amt: esc(r.typical_cents == null ? "Unavailable" : pricedAmount(r.typical_cents)), amtCls: r.typical_cents == null ? "unavailable" : "" });
     const yearly = [...candidates, ...manual].reduce((sum, r) => sum + r.yearly_cents, 0);
-    return band("Cancel candidates", { back: back("#/recurring?view=all", "Bills"), flat: true }) + `<section class="cancel-intro"><p class="cap">Cancel with the provider, then record it here.</p><p class="cap">Estimated annual cost · ${esc(knownTotal(yearly, [...candidates, ...manual].filter(r => r.yearly_cents == null).length))}</p></section><section class="card list">${candidates.length || manual.length ? candidates.map(r => candidateRow(r, false)).join("") + manual.map(r => candidateRow(r, true)).join("") : '<div class="empty">No cancel candidates<p class="cap">Flag a subscription from Bills to keep it on this list.</p><a class="btn" href="#/recurring?view=all">View all bills</a></div>'}</section>`;
+    return band("Cancel candidates", { back: back("#/recurring?view=all", "Bills"), flat: true }) + `<section class="cancel-intro"><p class="cap">Cancel directly with the company, then mark it cancelled here.</p><p class="cap">Estimated annual cost · ${esc(knownTotal(yearly, [...candidates, ...manual].filter(r => r.yearly_cents == null).length))}</p></section><section class="card list">${candidates.length || manual.length ? candidates.map(r => candidateRow(r, false)).join("") + manual.map(r => candidateRow(r, true)).join("") : '<div class="empty">No cancel candidates<p class="cap">Flag a subscription from Bills to keep it on this list.</p><a class="btn" href="#/recurring?view=all">View all bills</a></div>'}</section>`;
   }
   let body;
   if (view === "upcoming") {
@@ -1543,7 +1543,7 @@ async function bills(q) {
         t: esc(b.label), s: b.matched ? meta(moved ? `<span class="warn" title="${esc(note)}">moved</span>` : "", differs ? `<span class="${/amount differs/.test(note) ? "warn" : ""}">list ${esc(pricedAmount(b.amount_cents))}</span>` : "", day, b.real_variable ? "varies" : "", stmt) : meta("estimate", b.due_day ? "day " + b.due_day : "no day", stmt),
         amt: amount == null ? '<span class="cap">Amount unavailable</span>' : `${!b.matched && b.amount_cents ? estMark(b.basis) : ""}${esc(fmt.money(-amount))}` });
     }).join("");
-    body = `<div class="card hero-card"><div class="hero-label"><span>Found in the bank</span>${info("Your list vs the bank", ["Each bill on your list is matched to the bank's recurring charges: the real due day and amount, and any difference.", "A bill the bank data doesn't show is an estimate (hatched).", "Recurring charges that aren't on your list wait under Check these."])}</div>
+    body = `<div class="card hero-card"><div class="hero-label"><span>Found in the bank</span>${info("Your list vs the bank", ["Each bill on your list is matched to the bank's recurring charges: the real due day and amount, and any difference.", "A bill the bank hasn't shown yet is an estimate (striped).", "Recurring charges that aren't on your list wait under Check these."])}</div>
       <div class="hero">${sum.matched}<span class="unit"> of ${sum.listed}</span></div>
       <div class="split" role="img" aria-label="${sum.matched} found, ${sum.manual} not seen"><i class="c1" style="flex:${sum.matched} 1 0"></i>${sum.manual ? `<i class="bills-est" style="flex:${sum.manual} 1 0"></i>` : ""}</div>
       <div class="legend" data-legend="list"><span style="--c:var(--accent)"><b>${sum.matched}</b> found</span><span class="hatch" style="--c:var(--amber)"><b>${sum.manual}</b> not seen</span>${sum.unlisted ? `<span style="--c:var(--ink3)"><b>${sum.unlisted}</b> not listed</span>` : ""}</div></div>
@@ -1561,7 +1561,7 @@ async function bills(q) {
     const billRows = [...S.filter(isBill).map((r) => [r.yearly_cents, row(r)]), ...addedBills.map((b) => [yrOf(b), notSeenRow(b)])].sort((a, b) => b[0] - a[0]).map((x) => x[1]);
     const gone = [...S.filter((r) => !live(r) && !isBill(r)), ...ks.filter((k) => k.ended)];
     const moOf = (xs) => Math.floor(xs.reduce((a, r) => a + r.yearly_cents, 0) / 12);
-    const subsInfo = info("Subscriptions", ["Active recurring charges with a steady amount, grouped by merchant, and the plans you keyed in.", "A free trial still running isn't counted until it converts.", "Long-press one (or ⋮) to mark it keep, a cancel candidate or cancelled. Cancelling happens at the merchant; this app only keeps the list."]);
+    const subsInfo = info("Subscriptions", ["Active recurring charges with a steady amount, grouped by merchant, plus subscriptions you added yourself.", "A free trial still running isn't counted until it converts.", "Long-press one (or ⋮) to mark it keep, a cancel candidate or cancelled. Cancelling happens at the merchant; Plainbook only keeps the list."]);
     const subsHead = eyebrowRow("Subscriptions", `<span class="eb-r">${sumLine(`<span data-k="subs-count">${subsN}${pend.length ? ` + ${pend.length} trial${pend.length > 1 ? "s" : ""}` : ""}</span>`, `<span data-k="subs-month">${esc(knownTotal(subsMo, unknownSubs))} a month</span>`)}${subsInfo}</span>`);
     const cancelRow = spRow({ href: "#/recurring?view=cancel", attrs: 'data-k="subs-cancel"', cls: "cancel-entry", ic: "scissors", t: "Cancel candidates", s: `${sum.cancel_count} flagged${sum.unknown_cancel_count ? ` · ${sum.unknown_cancel_count} amount${sum.unknown_cancel_count === 1 ? "" : "s"} unavailable` : ""}`, amt: `${esc(sum.cancel_count === sum.unknown_cancel_count && sum.cancel_count ? "Unavailable" : fmt.money(sum.cancel_yearly_cents, { cents: true }))}<small>a year</small>` });
     const income = S.filter((r) => r.kind === "income" && live(r));
@@ -1710,7 +1710,7 @@ async function savePicks() {
 async function savePay(form) {
   const cents = Math.round(parseFloat((form.amt.value || "").replace(/[$,\s]/g, "")) * 100);
   const cad = (form.querySelector("[data-cad][aria-checked=true]") || {}).dataset.cad || "biweekly";
-  if (!form.date.value || !(cents > 0)) { toast("A date and an amount"); return; }
+  if (!form.date.value || !(cents > 0)) { toast("Enter a date and an amount"); return; }
   const body = { label: "Paycheck", cadence: cad, amount_cents: cents };
   if (cad === "semimonthly") body.days = [15, 31]; else body.anchor_date = form.date.value;
   await api("POST", "/api/pay-series", body);
@@ -1970,16 +1970,16 @@ async function accounts(q = {}) {
   const delta = earlier.length ? nw[field] - earlier[0].valuation.net_worth[field] : null;
   const change = delta == null ? "" : `${Math.round(Math.abs(delta) / 100) === 0 ? "No change" : `${delta < 0 ? "↓" : "↑"} ${esc(money0(Math.abs(delta)))}`} since ${esc(fmt.date(earlier[0].date, {short: true}))}`;
   const compactMoney = c => new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 1}).format(c / 100);
-  const periods = `<nav class="chips nw-periods" aria-label="Valuation period">${[["1m", "1 mo"], ["3m", "3 mo"], ["6m", "6 mo"], ["1y", "1 yr"], ["all", "All"]].map(([key, label]) => `<a class="chip${period === key ? " on" : ""}" href="${link(key)}"${period === key ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
+  const periods = `<nav class="chips nw-periods" aria-label="Net worth period">${[["1m", "1 mo"], ["3m", "3 mo"], ["6m", "6 mo"], ["1y", "1 yr"], ["all", "All"]].map(([key, label]) => `<a class="chip${period === key ? " on" : ""}" href="${link(key)}"${period === key ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
   const row = (a) => {
     const credit = a.type === "credit";
     const pct = credit && a.current_cents != null && a.limit_cents ? (100 * a.current_cents / a.limit_cents) : null;
     if (credit) return `<a href="#/account?id=${encodeURIComponent(a.account_id)}" class="row nw-credit">${tile(ACCOUNT_ICON(a), acctColor(a))}<div class="main"><div class="nw-credit-head"><div class="t">${esc(a.name)}</div><div class="amt">${esc(money0(a.current_cents))}</div></div>${pct != null ? `${meter(Math.min(pct, 100), 100, {label: `${Math.round(pct)}% of card limit used`})}<div class="s">${pct > 100 ? `⚠ Over limit by ${esc(fmt.money(a.current_cents - a.limit_cents, { cents: true }))} · ` : ""}${Math.round(pct)}% used</div>` : `<div class="s">${a.current_cents == null ? "Balance unavailable · Not counted" : "Limit unavailable"}</div>`}</div></a>`;
     return spRow({ href: `#/account?id=${encodeURIComponent(a.account_id)}`, lead: tile(ACCOUNT_ICON(a), acctColor(a)), t: esc(a.name),
-      s: a.current_cents == null ? "Balance unavailable · Review account" : !["depository", "investment", "credit", "loan"].includes(a.type) ? "Unclassified · Not counted" : meta(esc(a.subtype || a.type), a.mask ? `·· ${esc(a.mask)}` : "", a.available_cents != null && a.available_cents !== a.current_cents ? `${esc(money0(a.available_cents))} available` : ""),
+      s: a.current_cents == null ? "Balance unavailable · Review account" : !["depository", "investment", "credit", "loan"].includes(a.type) ? "Needs account type · Not counted" : meta(esc(a.subtype || a.type), a.mask ? `·· ${esc(a.mask)}` : "", a.available_cents != null && a.available_cents !== a.current_cents ? `${esc(money0(a.available_cents))} available` : ""),
       amt: esc(money0(a.current_cents)), cls: a.current_cents == null ? "nw-needs-balance" : "" });
   };
-  const groups = [["Cash", (a) => a.type === "depository"], ["Investments", (a) => a.type === "investment"], ["Credit cards", (a) => a.type === "credit"], ["Loans", (a) => a.type === "loan"], ["Needs classification", (a) => !["depository", "investment", "credit", "loan"].includes(a.type)]]
+  const groups = [["Cash", (a) => a.type === "depository"], ["Investments", (a) => a.type === "investment"], ["Credit cards", (a) => a.type === "credit"], ["Loans", (a) => a.type === "loan"], ["Needs account type", (a) => !["depository", "investment", "credit", "loan"].includes(a.type)]]
     .map(([label, f]) => [label, d.accounts.filter(f)]).filter(([, list]) => list.length);
   const nwInfo = `<button type="button" class="info" data-sheet="valuation-history" aria-label="Saved values and history">${icon("info")}</button>`;
   const isDebt = (label) => ["Credit cards", "Loans"].includes(label);
@@ -1989,23 +1989,23 @@ async function accounts(q = {}) {
   for (const [kind, items] of [["asset", d.manual_assets], ["debt", d.manual_debts]]) {
     for (const a of items) {
       const label = kind === "debt" && (a.category === "Loan" || a.category === "Debt") ? "Loans" : a.category;
-      const group = shownGroups.find((g) => g[0] === label && label !== "Needs classification" && side(g) === kind);
+      const group = shownGroups.find((g) => g[0] === label && label !== "Needs account type" && side(g) === kind);
       if (group) group[1].push({kind, ...a}); else shownGroups.push([label, [{kind, ...a}]]);
     }
   }
   const groupHtml = ([label, list]) => `${eyebrowRow(esc(label), list.every(a => !a.kind && a.valuation_bucket === "unclassified") ? "Not counted" : sumLine(esc(money0(list.reduce((t, a) => t + (a.counted === false ? 0 : a.current_cents ?? a.balance_cents ?? 0), 0))) + (list.some(a => !a.kind && a.current_cents == null) ? " known" : "")))}
       <section class="card list mo-accts nw-manual" data-group="${esc(label)}">${list.map(groupRow).join("")}</section>`;
   const section = (key, title, cents, list) => `<div class="nw-sec" data-k="${key}"><h2 class="t-headline">${title}</h2><span class="t-amount">${esc(money0(cents))}</span></div>${list.map(groupHtml).join("")}`;
-  const counted = (g) => g[0] !== "Needs classification";
+  const counted = (g) => g[0] !== "Needs account type";
   const assetGroups = shownGroups.filter((g) => counted(g) && side(g) === "asset"), debtGroups = shownGroups.filter((g) => counted(g) && side(g) === "debt");
-  const otherGroups = shownGroups.filter(([label]) => label === "Needs classification");
+  const otherGroups = shownGroups.filter(([label]) => label === "Needs account type");
   const groupRow = a => a.kind ? valuationRow(esc(a.name), a.counted === false ? `Manual ${esc(money0(a.balance_cents))} · counted in ${esc(a.linked_account_name)}` : `Manual · ${esc(fmt.date(a.balance_as_of))}`, `data-sheet="manual-edit" data-kind="${a.kind}" data-id="${a.id}"`, esc(money0(a.counted === false ? 0 : a.balance_cents))) : row(a);
   const html = `${band("Net worth", { nav: true, left: `<a class="nav-back" href="#/more" aria-label="Back to More">${icon("chev-l")}</a>`, right: `<button class="info" data-sheet="valuation-add" aria-label="Add asset or debt">${icon("plus")}</button>` })}<div class="card hero-card nw-hero"><div class="hero-label"><span>Net worth</span><span class="nw-history-label">${change}</span>${nwInfo}</div><div class="hero">${esc(money0(nw[field]))}</div>${periods}
-      ${excludedHere.length ? '<p class="cap nw-incomplete" data-k="valuation-incomplete">Incomplete · known total</p>' : ""}${history.length > 1 ? dateLine(history, {label: "Saved valuations and current total; no backfill", format: money0, formatAxis: compactMoney, height: 100, axisLeft: true, compact: true, endpoint: true}) : `<div class="nw-history-empty">${saved.length ? "One saved valuation in this period" : "No saved valuations in this period"}</div>`}</div>
+      ${excludedHere.length ? '<p class="cap nw-incomplete" data-k="valuation-incomplete">Incomplete · known total</p>' : ""}${history.length > 1 ? dateLine(history, {label: "Saved snapshots and current total; no backfill", format: money0, formatAxis: compactMoney, height: 100, axisLeft: true, compact: true, endpoint: true}) : `<div class="nw-history-empty">${saved.length ? "One saved snapshot in this period" : "No saved snapshots in this period"}</div>`}</div>
     ${shownGroups.length ? `${section("nw-assets", "Assets", nw.assets_cents, assetGroups)}${section("nw-debt", "Debt", nw.liabilities_cents, debtGroups)}
     ${d.utilization.pct != null ? `<section class="card nw-utilization">${eyebrowRow("Credit utilization", sumLine(`${d.utilization.pct}%`))}${meter(d.utilization.pct, 100, {label: "Aggregate credit utilization", ticks: [10,30]})}<p class="cap">Targets 10% / 30% · excludes cards with unknown balances or limits</p><p class="nw-paydown">Pay ${esc(fmt.money(Math.max(0, d.utilization.balance_cents - Math.floor(d.utilization.limit_cents * .3))))} to reach 30%</p></section>` : ""}
     ${otherGroups.map(groupHtml).join("")}` : `${eyebrowRow("Accounts", `<a href="#/connections">Add account</a>`)}<section class="card"><div class="empty">No accounts yet</div></section>`}
-    <section class="card">${exclusionNote(nw, false)}${d.accounts.filter(a => a.valuation_bucket === "unclassified").map(a => `<button class="btn block" data-sheet="account-classification" data-id="${esc(a.account_id)}">Classify ${esc(a.name)}</button>`).join("")}</section>`;
+    <section class="card">${exclusionNote(nw, false)}${d.accounts.filter(a => a.valuation_bucket === "unclassified").map(a => `<button class="btn block" data-sheet="account-classification" data-id="${esc(a.account_id)}">Set type for ${esc(a.name)}</button>`).join("")}</section>`;
   remember("networth", html);
   return html;
 }
@@ -2016,10 +2016,10 @@ async function accountPage(q) {
   const owed = ["credit", "loan"].includes(a.type);
   const guides = credit && a.limit_cents ? [{ value: a.limit_cents * 0.3, label: "30%" }, { value: a.limit_cents * 0.1, label: "10%" }] : [];
   const html = `${band(esc(a.name), { back: back("#/networth?at=accounts", "Net worth"), eyebrow: `${esc(a.official_name || a.subtype || "")}${a.mask ? ` ·· ${esc(a.mask)}` : ""}` })}
-    <div class="card hero-card"><div class="hero-label"><span>${owed ? "Balance owed" : "Balance"}</span>${info("How it's figured", [`The balance is the bank's reported figure (fetched ${fmt.time(a.fetched_at)}).`, reconstruct ? "The line is reconstructed from posted transactions, not saved bank balances." : "Historical valuations are not available for this linked account."])}</div>
+    <div class="card hero-card"><div class="hero-label"><span>${owed ? "Balance owed" : "Balance"}</span>${info("How it's figured", [`The balance is the bank's reported figure (fetched ${fmt.time(a.fetched_at)}).`, reconstruct ? "The line is estimated from posted transactions, not saved bank balances." : "Balance history is not available for this connected account."])}</div>
       <div class="hero">${esc(fmt.money(a.current_cents))}${owed ? '<span class="unit"> owed</span>' : ""}</div>
-      ${a.current_cents == null ? '<p class="cap" data-balance-unavailable>Balance unavailable from your bank · not counted in totals</p>' : reconstruct ? dateLine(a.history, { guides, zero: !credit, label: "Reconstructed balance history from posted transactions" }) : ""}</div>
-    <section class="card account-review"><p class="cap">Classification: ${esc(a.subtype || a.type || "Unknown")}${a.classification_source === "user_override" ? " · Your override" : ""}. Source type: ${esc(a.source_type || "Not supplied")}.</p><button class="btn" data-sheet="account-classification" data-id="${esc(a.account_id)}">Classify account</button>${a.current_cents == null ? `<a class="btn" href="#/connections?account=${encodeURIComponent(a.account_id)}">Review connection</a>` : ""}</section>
+      ${a.current_cents == null ? '<p class="cap" data-balance-unavailable>Balance unavailable from your bank · not counted in totals</p>' : reconstruct ? dateLine(a.history, { guides, zero: !credit, label: "Estimated balance history from posted transactions" }) : ""}</div>
+    <section class="card account-review"><p class="cap">Account type: ${esc(a.subtype || a.type || "Unknown")}${a.classification_source === "user_override" ? " · Your override" : ""}. Bank's account type: ${esc(a.source_type || "Not supplied")}.</p><button class="btn" data-sheet="account-classification" data-id="${esc(a.account_id)}">Set account type</button>${a.current_cents == null ? `<a class="btn" href="#/connections?account=${encodeURIComponent(a.account_id)}">Review connection</a>` : ""}</section>
     <div class="kpis">
       ${kpi(credit ? "Available credit" : "Available", esc(money0(a.available_cents)), { k: "available", cls: credit ? "" : "" })}
       ${credit ? kpi("Limit", esc(money0(a.limit_cents)), { k: "limit" }) : ""}
@@ -2166,7 +2166,7 @@ function viewsRevisionLine(list) {
   const rows = Array.isArray(list) ? list : [];
   const latest = rows.length ? rows[rows.length - 1] : null;
   if (!latest) return "";
-  if (latest.token_id != null) return "changed by agent token #" + latest.token_id + " at " + fmt.time(latest.at);
+  if (latest.token_id != null) return "changed by assistant key #" + latest.token_id + " at " + fmt.time(latest.at);
   return "changed by " + (latest.by || "owner") + " at " + fmt.time(latest.at);
 }
 
@@ -2176,14 +2176,14 @@ async function viewsPage(q) {
   const base = "/api/views/" + encodeURIComponent(id);
   const [view, data, revs] = await Promise.all([get(base), get(base + "/data"), get(base + "/revisions")]);
   const pages = Array.isArray(data.pages) ? data.pages : [];
-  const name = view.name || (pages[0] && pages[0].title) || "View";
-  const body = pages.length ? pages.map(viewsPageSection).join("") : '<div class="empty">This view has no pages.</div>';
+  const name = view.name || (pages[0] && pages[0].title) || "Custom page";
+  const body = pages.length ? pages.map(viewsPageSection).join("") : '<div class="empty">This custom page is empty.</div>';
   const line = viewsRevisionLine(revs.revisions);
   const revision = line ? `<p class="cap">${esc(line)}</p>` : "";
   const undo = `<button class="btn" type="button" data-act="view-undo" data-id="${esc(id)}">Undo</button>`;
   const reset = id === "home" ? `<button class="btn quiet" type="button" data-act="view-reset" data-id="${esc(id)}">Reset</button>` : "";
   const actions = '<div class="btn-row">' + undo + reset + '</div>';
-  const html = band(esc(name), { back: back("#/more", "More"), eyebrow: esc("Custom view") }) + revision + actions + body;
+  const html = band(esc(name), { back: back("#/more", "More"), eyebrow: esc("Custom page") }) + revision + actions + body;
   remember("views/" + id, html);
   return html;
 }
@@ -2271,7 +2271,7 @@ async function connections(q = {}) {
     : d.institutions.map(inst).join("");
   const helperNote = h.installed === false ? `<div class="banner">Not set up on the server yet: adding a bank through Plaid is off</div>`
     : h.running === false ? `<div class="banner" role="status">Sync helper not running. Bank sync and new connections wait until it starts again.</div>` : "";
-  const html = `${band("Connections", { back: back("#/more", "More"), flat: true, info: info("Accounts & connections", ["Balances are each bank's reported figures.", "Plaid's sign-in happens in Plaid's own window; this app never sees your bank password. The server never stores your bank keys, and never holds them at all when your browser locks them."], "How connections work") })}
+  const html = `${band("Connections", { back: back("#/more", "More"), flat: true, info: info("Connections", ["Balances are each bank's reported figures.", "Plaid's sign-in happens in Plaid's own window; Plainbook never sees your bank password. The web server never stores your bank keys, and never holds them at all when your browser locks them."], "How connections work") })}
     ${helperNote}${keyCard}${status}${body}${cards}`;
   state.conn = d;
   if (active) connPoll = setTimeout(() => { if (state.route.tab === "connections") route(); }, L.state === "ready" ? 5000 : 1500);
@@ -2328,7 +2328,7 @@ function fileSheet(s = { phase: "pick" }) {
       <p class="cap">OFX or QFX works best. Download it from your bank's website, usually under Statements or Export.</p>
       <div class="btn-row"><button class="btn primary" type="submit">Upload</button></div></form>`;
   } else if (s.phase === "busy") {
-    body = `${head(s.slow === "no-worker" ? "Not imported yet" : "Importing…", name)}<div class="banner info" role="status" data-file-busy="${s.sent ? "queued" : "sending"}"><span>${s.slow === "no-worker" ? "The app's background jobs aren't running. Start <code>moneyhub schedule</code> and the file imports on its own." : s.slow ? "Still waiting: the file is imported when the app's background jobs run." : "Importing…"}</span>${s.slow === "no-worker" ? "" : `<span class="spinner" aria-hidden="true"></span>`}</div>`;
+    body = `${head(s.slow === "no-worker" ? "Not imported yet" : "Importing…", name)}<div class="banner info" role="status" data-file-busy="${s.sent ? "queued" : "sending"}"><span>${s.slow === "no-worker" ? "The app's background jobs aren't running. Start <code>plainbook schedule</code> and the file imports on its own." : s.slow ? "Still waiting: the file is imported when the app's background jobs run." : "Importing…"}</span>${s.slow === "no-worker" ? "" : `<span class="spinner" aria-hidden="true"></span>`}</div>`;
   } else if (s.phase === "sent-error") {
     body = `${head("Not sent", name)}<div class="banner" role="alert" data-file-error>${esc(FILE_ERR[s.code] || `Not sent (error ${s.code})`)}</div><div class="btn-row">${again}</div>`;
   } else if (s.r.status === "loaded") {
@@ -2417,11 +2417,11 @@ function keysSheet(kind) {
     ${kind === "plaid" ? `<div class="field"><label for="k-env">Plaid environment</label><select id="k-env" name="env"><option value="sandbox">Sandbox: test banks</option><option value="production">Production: your real banks</option></select></div>
       <div class="field"><label for="k-redirect_uri">Redirect address</label><input id="k-redirect_uri" name="redirect_uri" type="url" value="${esc(location.origin)}/connect"></div>
       <p class="cap">Add this address to your Plaid dashboard's allowed redirect URIs. Plaid needs an https address; leave it empty if you don't use one.</p>` : ""}
-    ${how === "app" ? `${input(["current", `Current ${f.current}`])}<p class="cap">Keys are saved already. To replace them, enter the current ${f.current} too. Lost it? Run <b>moneyhub bank-settings --forget ${kind}</b> on the server, then set this up again.</p>` : ""}
+    ${how === "app" ? `${input(["current", `Current ${f.current}`])}<p class="cap">Keys are saved already. To replace them, enter the current ${f.current} too. Lost it? Run <b>plainbook bank-settings --forget ${kind}</b> on the server, then set this up again.</p>` : ""}
     ${sealable ? "" : `<fieldset class="field key-via"><legend>This page can't lock your keys itself</legend>
       <label><input type="radio" name="via" value="server" required> Send the keys to your server to lock them there. They pass through the server once and are stored locked.</label>
       <label><input type="radio" name="via" value="cli"> Set this up from the command line instead</label></fieldset>
-      <p class="cap" data-key-cli hidden>Put ${esc(f.cli)} in the sync helper's settings (<b>.env.sync</b> with Docker) and restart it. docs/bank-and-files.md in Plainbook's source has the steps.</p>`}
+      <p class="cap" data-key-cli hidden>Put ${esc(f.cli)} in the sync helper's settings (<b>.env.sync</b> with Docker) and restart it. See docs/bank-and-files.md in Plainbook's files for the steps.</p>`}
     <details class="key-how"><summary>How your keys are protected</summary><p class="cap">${sealable ? KEY_HOW.sealed : KEY_HOW.server}</p></details>
     <div class="btn-row"><button class="btn primary" type="submit">${f.go}</button></div></form>`, (root) => {
     const form = $("#keys-form", root);
@@ -2595,7 +2595,7 @@ function restoreKeySheet(k) {
 async function categories(q = {}) {
   const d = await get("/api/taxonomy");
   const rows = d.nodes.filter((n) => !n.archived).map((n) => `<div class="row node d${n.depth}" data-sheet="node-edit" data-id="${esc(n.id)}"><span class="dotc" style="--c:${catColor(n.id)}"></span><div class="main">${n.depth === 0 ? `<div class="eb">${esc(CATS.roles.find((r) => r.id === n.role)?.label || n.role)}</div>` : ""}<div class="t">${esc(n.label)}</div></div><span class="cap">${num(n.txn_count)}</span><span class="chev" aria-hidden="true">›</span></div>`).join("");
-  const html = `${band("Categories", { back: q.from === "more" ? back("#/more", "More") : back("#/spending", "Spending"), info: info("Categories", ["Tap one to rename, move or merge it.", "The tree is yours; the app only proposed what the data showed."], "About categories") })}
+  const html = `${band("Categories", { back: q.from === "more" ? back("#/more", "More") : back("#/spending", "Spending"), info: info("Categories", ["Tap any category to rename, move or merge it.", "You can change any category — Plainbook only started with a suggested list."], "About categories") })}
     <div class="card list">${rows}</div><div class="btn-row"><button class="btn" data-sheet="node-edit" data-id="">Add a category</button></div>`;
   remember("categories", html);
   return html;
@@ -2700,7 +2700,7 @@ function itemRow(rid, it, o = {}) {
   const attrs = o.teach ? `data-sheet="item" data-id="${esc(id)}" ${teachAttrs("item", id)}` : "";
   return lrow({ cls: "ritem", attrs, lead: cat ? catTile(cat) : tile("question", "var(--ink3)"), eb: esc(cat ? CATS.label[cat] || cat : "no category"),
     t: `${esc(it.description || it.raw_text || "Item")}${it.qty > 1 ? ` ×${esc(it.qty)}` : ""}`,
-    s: meta(esc(R_SRC[it.cat_source] || "not filed"), it.confidence === "unconfirmed" ? `<span class="warn">unconfirmed</span>` : ""),
+    s: meta(esc(R_SRC[it.cat_source] || "unsorted"), it.confidence === "unconfirmed" ? `<span class="warn">unconfirmed</span>` : ""),
     amt: esc(fmt.money(o.cents ?? rCents(it), { cents: true })), chev: !!o.teach });
 }
 const chargeRow = (t, attrs = "", o = {}) => lrow({ cls: "rcharge", attrs, lead: avatar(t.merchant, t.merchant_key), eb: t.pending ? "pending" : esc(o.eb || "posted"),
@@ -2838,7 +2838,7 @@ async function teachItem(id) {
   state.itemScope = state.itemScope || "everywhere";
   const scopes = [["everywhere", "Everywhere"], ["store", "This store"], ["this", "This line"]];
   openSheet(`${head(esc(it.description || it.raw_text || "Item"), esc(meta(rStore(r.store), fmt.money(rCents(it), { cents: true }))))}
-    <div class="cat-line">${cat ? pill(cat, { path: true }) : ""}<span class="cap">${esc(meta(R_SRC[it.cat_source] || "not filed", it.confidence === "unconfirmed" ? "unconfirmed" : ""))}</span></div>
+    <div class="cat-line">${cat ? pill(cat, { path: true }) : ""}<span class="cap">${esc(meta(R_SRC[it.cat_source] || "unsorted", it.confidence === "unconfirmed" ? "unconfirmed" : ""))}</span></div>
     <div class="seg rscope" role="group" aria-label="Apply to">${scopes.map(([k, l]) => `<button type="button" data-act="i-scope" data-scope="${k}" class="${state.itemScope === k ? "on" : ""}" aria-pressed="${state.itemScope === k}">${l}</button>`).join("")}</div>
     <div class="tgrid">${cat && it.confidence === "unconfirmed" ? tbtn(`✓ Yes, ${esc(CATS.label[cat] || cat)}`, `data-act="i-yes" data-id="${esc(id)}" data-cat="${esc(cat)}"`, "ok") : ""}${tbtn(cat ? "Wrong category" : "Pick a category", `data-act="i-pick" data-id="${esc(id)}" data-cat="${esc(cat || "")}"`)}</div>`);
 }
@@ -3051,7 +3051,7 @@ const sheets = {
     if (!r) return toast("This subscription is no longer available. Refresh and try again.");
     const amount = r.typical_cents ?? r.amount_cents;
     const yearly = r.yearly_cents ?? d.keyed.find(k => String(k.bill_id) === id)?.yearly_cents;
-    openSheet(`${head(esc(r.merchant || r.label), "Ways to cancel")}<div class="cancel-body"><p>${amount == null ? "Amount unavailable" : esc(fmt.money(amount, { cents: true }))} · ${esc(r.cadence || "monthly")}${amount == null || yearly == null ? "" : ` · about ${esc(money0(yearly))} a year`}</p><p>No provider instructions or cancellation link have been added for this subscription.</p><p class="cap">Use the provider's app or website to cancel. Recording it here only updates your plan.</p></div><div class="sheet-actions">${formErrorField}<button class="btn primary block" data-act="candidate-cancel" data-key="${esc(key)}" data-id="${esc(id)}">I cancelled it</button></div>`, root => {
+    openSheet(`${head(esc(r.merchant || r.label), "Ways to cancel")}<div class="cancel-body"><p>${amount == null ? "Amount unavailable" : esc(fmt.money(amount, { cents: true }))} · ${esc(r.cadence || "monthly")}${amount == null || yearly == null ? "" : ` · about ${esc(money0(yearly))} a year`}</p><p>No cancellation steps or link have been added for this subscription.</p><p class="cap">Cancel in the company's app or website. Marking it here only updates your plan.</p></div><div class="sheet-actions">${formErrorField}<button class="btn primary block" data-act="candidate-cancel" data-key="${esc(key)}" data-id="${esc(id)}">I cancelled it</button></div>`, root => {
       $(".sheet", root).classList.add("cancel-detail-sheet");
       $("[data-act=candidate-cancel]", root).addEventListener("click", async e => {
         e.stopPropagation(); e.target.disabled = true;
@@ -3105,7 +3105,7 @@ const sheets = {
   },
   async "merchant-edit"(el) {
     const d = await get("/api/merchant/" + encodeURIComponent(el.dataset.key));
-    openSheet(`${head("Rename or re-file", esc(d.merchant))}<form id="m-form">
+    openSheet(`${head("Rename or change category", esc(d.merchant))}<form id="m-form">
       ${field("label", "Name shown", d.meta.label || d.merchant)}
       ${catField("category", d.category)}
       <div class="btn-row"><button class="btn primary" type="submit">Save</button></div></form>`, (root) => {
@@ -3119,7 +3119,7 @@ const sheets = {
   },
   async refile(el) {
     openCatPicker({ current: el.dataset.cat, create: true, onPick: async (cat) => {
-      try { await api("POST", "/api/checks/" + encodeURIComponent(el.dataset.key), { action: "refile", category: cat }); toast("Filed"); closeSheet(); route(); }
+      try { await api("POST", "/api/checks/" + encodeURIComponent(el.dataset.key), { action: "refile", category: cat }); toast("Saved"); closeSheet(); route(); }
       catch (err) { toast(err.message); }
     } });
   },
@@ -3291,7 +3291,7 @@ const sheets = {
   async "how-safe"() {
     const d = state.lastHome || await get("/api/home");
     const s = d.safe;
-    openSheet(`${head("How safe to spend is computed", "")}
+    openSheet(`${head("How safe to spend is figured", "")}
       <div class="kv"><span>Available on checking</span><span>${esc(fmt.money(s.available_cents))}</span></div>
       ${s.bills.map((b) => `<div class="kv"><span>${MINUS} ${esc(b.merchant)}${b.late ? " " + tag("late", "amber") : ""}${b.estimate ? " " + estimate(b.basis) : ""}<br><span class="cap">${esc(fmt.date(b.date, { short: true }))} · ${esc(b.basis)}</span></span><span>${editIn({ key: b.series_key || (b.bill_id != null ? `bill:${b.bill_id}` : null), label: b.merchant, date: b.date, orig_date: b.orig_date, amount_cents: b.bill_cents ?? b.amount_cents, uncertain: b.uncertain || (b.estimate ? ["estimate"] : []) }, esc(pricedAmount(b.amount_cents)))}</span></div>`).join("")}
       <div class="kv" style="font-weight:600"><span>= Safe to spend until ${esc(fmt.date(s.until, { short: true }))}</span><span>${s.complete === false ? "Unavailable" : esc(fmt.money(s.safe_cents))}</span></div>
@@ -3340,7 +3340,7 @@ const sheets = {
       ${!g || !g.account_id ? `<div class="field"><label for="goal-saved">Saved so far ($)</label><input id="goal-saved" name="saved" type="number" inputmode="decimal" min="0" step="0.01" value="${g ? (g.saved_cents || 0) / 100 : 0}"></div>` : ""}
       <fieldset><legend>Contribution plan</legend><p class="cap">Planning only. Plainbook never moves money or changes your saved balance automatically.</p>
       <div class="field"><label for="goal-contribution">Amount ($)</label><input id="goal-contribution" name="contribution" type="number" inputmode="decimal" min="0" step="0.01" value="${(g?.contribution_cents || 0) / 100}"></div>
-      <div class="field"><label for="goal-frequency">Frequency</label><select id="goal-frequency" name="contribution_cadence">${["weekly", "biweekly", "monthly"].map((c) => `<option value="${c}" ${c === (g?.contribution_cadence || "monthly") ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
+      <div class="field"><label for="goal-frequency">Frequency</label><select id="goal-frequency" name="contribution_cadence">${[["weekly", "Weekly"], ["biweekly", "Every 2 weeks"], ["monthly", "Monthly"]].map(([c, l]) => `<option value="${c}" ${c === (g?.contribution_cadence || "monthly") ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
       <div class="field"><label for="goal-date">Starts</label><input id="goal-date" name="contribution_date" type="date" value="${esc(g?.contribution_date || state.today)}"></div>
       ${g?.next_contribution_date ? `<p class="cap">Next planned contribution: ${esc(fmt.date(g.next_contribution_date))}</p>` : ""}
       ${g?.timing ? `<p class="cap">Suggested review: ${esc(fmt.date(g.timing.date))}. ${esc(g.timing.basis)}</p>` : '<p class="cap">No timing recommendation yet. Review your balances and upcoming bills first.</p>'}</fieldset>
@@ -3360,7 +3360,7 @@ const sheets = {
   },
   async "net-worth"() {
     const nw = (await get("/api/accounts")).net_worth;
-    openSheet(`${head("How net worth is computed", "")}
+    openSheet(`${head("How net worth is figured", "")}
       <div class="kv"><span>Cash in the bank</span><span>${esc(fmt.money(nw.cash_cents))}</span></div>
       <div class="kv"><span>Investments</span><span>${esc(fmt.money(nw.investments_cents))}</span></div>
       <div class="kv"><span>Manual assets</span><span>${esc(fmt.money(nw.manual_assets_cents))}</span></div>
@@ -3373,13 +3373,13 @@ const sheets = {
   async "account-classification"(el) {
     const a = await get("/api/accounts/" + encodeURIComponent(el.dataset.id));
     const choices = [["depository", "checking"], ["depository", "savings"], ["depository", "cash"], ["depository", "other"], ["investment", "brokerage"], ["investment", "retirement"], ["investment", "other"], ["credit", "credit card"], ...["mortgage", "auto", "student", "personal", "other"].map(s => ["loan", s]), ["unknown", ""]];
-    openSheet(`${head("Classify account", esc(a.name))}<p class="cap">Your choice applies to current totals and reconstructed history. ${a.source_type ? `Source type remains ${esc(a.source_type)}.` : "No source type was supplied."} Saved valuations stay unchanged.</p><form id="classification-form"><div class="field"><label for="classification-choice">Account type</label><select id="classification-choice" name="choice" required>${!a.source_type && a.classification_source !== "user_override" ? '<option value="" selected disabled>Choose a type</option>' : ""}<option value="source">Use source classification</option>${choices.map(([t,s]) => `<option value="${t}|${s}" ${a.classification_source === "user_override" && a.type === t && (a.subtype || "") === s ? "selected" : ""}>${t === "unknown" ? "Unknown — exclude" : `${["credit", "loan"].includes(t) ? "Debt" : "Asset"} · ${t} · ${s}`}</option>`).join("")}</select></div><button class="btn primary" type="submit">Save classification</button></form>`, root => {
+    openSheet(`${head("Set account type", esc(a.name))}<p class="cap">Your choice applies to current totals and estimated history. ${a.source_type ? `Bank's account type stays ${esc(a.source_type)}.` : "Your bank didn't supply an account type."} Saved snapshots stay unchanged.</p><form id="classification-form"><div class="field"><label for="classification-choice">Account type</label><select id="classification-choice" name="choice" required>${!a.source_type && a.classification_source !== "user_override" ? '<option value="" selected disabled>Choose a type</option>' : ""}<option value="source">Use bank's account type</option>${choices.map(([t,s]) => `<option value="${t}|${s}" ${a.classification_source === "user_override" && a.type === t && (a.subtype || "") === s ? "selected" : ""}>${t === "unknown" ? "Unknown — exclude" : `${["credit", "loan"].includes(t) ? "Debt" : "Asset"} · ${t} · ${s}`}</option>`).join("")}</select></div><button class="btn primary" type="submit">Save account type</button></form>`, root => {
       $("#classification-form", root).addEventListener("submit", async e => {
         e.preventDefault();
         const choice = new FormData(e.target).get("choice"), [type, subtype] = choice.split("|");
         try {
           await api("PUT", "/api/account-classifications/" + encodeURIComponent(a.account_id), {type: choice === "source" ? null : type, subtype: subtype || ""});
-          accountsCache = null; closeSheet(); route(); toast("Classification saved");
+          accountsCache = null; closeSheet(); route(); toast("Account type saved");
         } catch (err) { toast(err.message); }
       });
     });
@@ -3388,7 +3388,7 @@ const sheets = {
     const d = await get("/api/accounts"), kind = el.dataset.kind, id = el.dataset.id;
     const item = (kind === "asset" ? d.manual_assets : d.manual_debts).find(a => String(a.id) === id);
     const history = d.manual_history.filter(v => v.kind === kind && v.item_id === item?.id);
-    openSheet(`${head(item ? esc(item.name) : `Add ${kind}`, "Manual valuation")}
+    openSheet(`${head(item ? esc(item.name) : `Add ${kind}`, "Manual item")}
       <form id="manual-form">
       <div class="field"><label for="manual-name">Name</label><input id="manual-name" name="name" required maxlength="200" value="${esc(item?.name || "")}"></div>
       <div class="field"><label for="manual-category">Category</label><input id="manual-category" name="category" required maxlength="200" value="${esc(item?.category || (kind === "asset" ? "Property" : "Debt"))}"></div>
@@ -3407,31 +3407,31 @@ const sheets = {
           } catch (err) { toast(err.message); button.disabled = false; }
         });
         $("#manual-delete", root)?.addEventListener("click", async () => {
-          if (!confirm("Delete this manual item and its value history? Saved valuations will stay.")) return;
+          if (!confirm("Delete this manual item and its value history? Saved snapshots will stay.")) return;
           try { await api("DELETE", `${url}/${item.id}`); state.lastHome = null; closeSheet(); await route(); } catch (err) { toast(err.message); }
         });
       });
   },
   async "valuation-save"() {
     const nw = (await get("/api/accounts")).net_worth;
-    openSheet(`${head("Save valuation", "Today's linked balances and latest manual values")}
-      ${exclusionNote(nw)}<p class="cap">This preserves the values currently on file, including their dates. It does not refresh bank balances.</p><button class="btn primary" id="save-valuation">Save valuation</button>`, root => {
+    openSheet(`${head("Save snapshot", "Today's connected balances and latest manual values")}
+      ${exclusionNote(nw)}<p class="cap">This saves the values currently on file, including their dates. It does not refresh bank balances.</p><button class="btn primary" id="save-valuation">Save snapshot</button>`, root => {
       $("#save-valuation", root).addEventListener("click", async e => {
         e.target.disabled = true;
-        try { await api("POST", "/api/valuations/snapshots", {}); closeSheet(); toast("Valuation saved"); await route(); } catch (err) { toast(err.message); e.target.disabled = false; }
+        try { await api("POST", "/api/valuations/snapshots", {}); closeSheet(); toast("Snapshot saved"); await route(); } catch (err) { toast(err.message); e.target.disabled = false; }
       });
     });
   },
   async "valuation-history"() {
     const d = await get("/api/accounts");
-    openSheet(`${head("Saved valuations", "Linked balances + manual values on file; no backfill")}<button class="btn" data-sheet="valuation-save">Save valuation</button>${d.valuation_snapshots.slice().sort((a,b) => b.date.localeCompare(a.date)).map(s => valuationRow(esc(fmt.date(s.date)), esc(s.recorded_at), `data-sheet="valuation-detail" data-id="${s.id}"`, esc(fmt.money(s.valuation.net_worth.total_cents)))).join("")}`);
+    openSheet(`${head("Saved snapshots", "Connected balances + manual values on file; no backfill")}<button class="btn" data-sheet="valuation-save">Save snapshot</button>${d.valuation_snapshots.slice().sort((a,b) => b.date.localeCompare(a.date)).map(s => valuationRow(esc(fmt.date(s.date)), esc(s.recorded_at), `data-sheet="valuation-detail" data-id="${s.id}"`, esc(fmt.money(s.valuation.net_worth.total_cents)))).join("")}`);
   },
   async "valuation-add"() {
     openSheet(`${head("Add to net worth", "")}<a class="btn" href="#/connections">Connect account</a><button class="btn" data-sheet="manual-edit" data-kind="asset">Add asset</button><button class="btn" data-sheet="manual-edit" data-kind="debt">Add debt</button>`);
   },
   async "valuation-detail"(el) {
     const d = await get("/api/accounts"), s = d.valuation_snapshots.find(s => String(s.id) === el.dataset.id), v = s.valuation;
-    openSheet(`${head("Saved valuation", esc(s.recorded_at))}<div class="big">${esc(fmt.money(v.net_worth.total_cents))}</div>${v.net_worth.exclusions ? exclusionNote(v.net_worth) : '<p class="cap">Completeness was not recorded for this older snapshot.</p>'}
+    openSheet(`${head("Saved snapshot", esc(s.recorded_at))}<div class="big">${esc(fmt.money(v.net_worth.total_cents))}</div>${v.net_worth.exclusions ? exclusionNote(v.net_worth) : '<p class="cap">Completeness was not recorded for this older snapshot.</p>'}
       ${v.accounts.map(a => `<div class="kv"><span>${esc(a.name)} · linked</span><span>${esc(fmt.money(a.current_cents))}</span></div>`).join("")}
       ${[...v.assets, ...v.debts].map(a => `<div class="kv"><span>${esc(a.name)} · ${a.source === "linked_account" ? "counted in linked account" : `manual ${esc(a.balance_as_of)}`}</span><span>${esc(fmt.money(a.balance_cents))}</span></div>`).join("")}`);
   },
@@ -3442,12 +3442,12 @@ const sheets = {
     const parents = d.nodes.filter((x) => !x.archived && x.depth <= 2 && (!n || (x.id !== n.id && !x.path.startsWith(n.path + " ›"))));
     openSheet(`${head(n ? esc(n.label) : "Add a category", n ? `${nOf(n.txn_count, "transaction", "transactions")} · ${esc(n.path)}` : "")}<form id="node-form">
       ${field("label", "Name", n ? n.label : "", "required maxlength=40")}
-      ${catField("parent_id", n ? n.parent_id || "" : "", "Under", "Top level (a bucket)")}
-      <div class="field"><label>Role (buckets only)</label><select name="role"><option value="">inherit</option>${CATS.roles.map((r) => `<option value="${r.id}" ${n && n.own_role === r.id ? "selected" : ""}>${esc(r.label)}</option>`).join("")}</select></div>
+      ${catField("parent_id", n ? n.parent_id || "" : "", "Under", "Top-level group")}
+      <div class="field"><label>Role (top-level groups only)</label><select name="role"><option value="">Use parent's role</option>${CATS.roles.map((r) => `<option value="${r.id}" ${n && n.own_role === r.id ? "selected" : ""}>${esc(r.label)}</option>`).join("")}</select></div>
       <div class="btn-row"><button class="btn primary" type="submit">${n ? "Save" : "Add"}</button></div>
       ${n ? `<h2 class="section">Merge into another</h2>${catField("merge_into", "", "Into", "Choose")}<button class="btn danger block" type="button" data-act="node-merge">Merge (moves every transaction, rule and plan row)</button>` : ""}</form>`, (root) => {
       const form = $("#node-form", root);
-      bindCatFields(root, { parent_id: { title: "Under", allow: (x) => parents.some((p) => p.id === x), none: "Top level", empty: "Top level (a bucket)" },
+      bindCatFields(root, { parent_id: { title: "Under", allow: (x) => parents.some((p) => p.id === x), none: "Top level", empty: "Top-level group" },
         merge_into: { title: "Merge into", allow: (x) => !n || x !== n.id } });
       form.addEventListener("submit", async (e) => {
         e.preventDefault(); const fd = new FormData(form);
@@ -3480,7 +3480,7 @@ const sheets = {
     const sheet = (name, ic, title, sub) => spRow({ btn: `data-sheet="${name}"`, ic, t: title, s: sub });
     openSheet(`${head("Settings", "")}
       <div class="field"><label for="theme">Appearance</label><select id="theme">${["auto", "light", "dark"].map((t) => `<option value="${t}" ${theme === t ? "selected" : ""}>${t[0].toUpperCase() + t.slice(1)}</option>`).join("")}</select></div>
-      <div class="list settings-list" data-k="settings-list">${go("#/connections", "link", "Accounts &amp; connections", "Banks, files and balances")}${go("/agents", "sparkle", "AI assistants", "Keys and what they can see")}${go("#/categories", "tag", "Categories", "Rename, group and merge")}${receiptsOn() ? go("#/receipts", "receipt", "Receipts", "Photos matched to purchases") : ""}${sheet("alerts", "bell", "Notifications &amp; alerts", "Limits, delivery and privacy")}${go("#/views/home", "chart", "Views", "Pages you and your assistant saved")}${sheet("taught", "bulb", "What you've taught it", "Your fixes, with undo")}</div>
+      <div class="list settings-list" data-k="settings-list">${go("#/connections", "link", "Connections", "Banks, files and balances")}${go("/agents", "sparkle", "AI assistants", "Assistant keys and permissions")}${go("#/categories", "tag", "Categories", "Rename, group and merge")}${receiptsOn() ? go("#/receipts", "receipt", "Receipts", "Photos matched to purchases") : ""}${sheet("alerts", "bell", "Notifications &amp; alerts", "Limits, delivery and privacy")}${go("#/views/home", "chart", "Custom pages", "Pages you and your assistant saved")}${sheet("taught", "bulb", "What you've taught it", "Your fixes, with undo")}</div>
       <details class="disc sync-status" data-k="sync-status"${open ? " open" : ""}><summary class="row more-row">${tile("repeat")}<div class="main"><div class="t">Sync and checks</div><div class="s">${health}</div></div><span class="chev" aria-hidden="true">›</span></summary><div class="disc-body">
         <div class="kv"><span>Bank data from</span><span class="${m.stale ? "warn" : ""}">${esc(fmt.time(m.as_of))} · ${esc(fmt.age(m.age_hours))}</span></div>
         <div class="kv"><span>Last bank sync</span><span class="${m.sync_ok === false ? "neg" : ""}">${m.sync_ok === false ? "failed" + (m.error ? " · " + esc(m.error) : "") : "ok"}</span></div>
@@ -3488,9 +3488,9 @@ const sheets = {
         <div class="btn-row"><button class="btn block" data-act="resync" ${sy.cooldown || busy ? "disabled" : ""}>↻ Resync now</button></div>
         ${sy.cooldown ? `<p class="cap">Available again ${esc(fmt.time(sy.cooldown_until))} (10-minute cooldown).</p>` : ""}
         <div class="list">${sheet("reconcile", "check", "Numbers check", `${checkBad ? '<span class="neg">a check failed</span>' : m.checks_ok == null ? "not run yet" : "all pass"}${m.checks_at ? " · " + esc(fmt.time(m.checks_at)) : ""}`)}</div>
-        <div class="kv"><span>Institution</span><span>${esc(m.institution || "—")}</span></div>
+        <div class="kv"><span>Bank</span><span>${esc(m.institution || "—")}</span></div>
         <div class="kv"><span>Transactions</span><span>${num(m.transactions)}</span></div>
-        <p class="cap">Syncs on a schedule, plus Resync now. Your edits live in the app's own database; bank data is never written.</p>
+        <p class="cap">Syncs on a schedule, plus Resync now. Your edits stay in Plainbook's own database; your bank data is never changed.</p>
       </div></details>
       ${formErrorField}<div class="btn-row"><button class="btn" data-act="reload">Refresh</button><button class="btn danger" data-act="logout">Sign out</button></div><div class="btn-row"><button class="btn" data-act="logout-all">Sign out everywhere</button></div>`, (root) => {
       $("#theme", root).addEventListener("change", (e) => { store.set("mh-theme", e.target.value); applyTheme(); });
@@ -3506,13 +3506,13 @@ const sheets = {
         'Low balance':['A balance reached your low limit.','#/networth?at=accounts','Review balances'],
         'High credit balance':['A credit balance reached your limit.','#/networth?at=accounts','Review balances'],
         'Large charge':['A posted charge reached your limit.','#/transactions','Review activity'],
-        'Budget nearing its limit':['Spending approached a budget limit.','#/plan','Review budget'],
-        'Budget limit reached':['Spending reached a budget limit.','#/plan','Review budget'],
+        'Plan nearing its limit':['Spending approached a plan limit.','#/plan','Review plan'],
+        'Plan limit reached':['Spending reached a plan limit.','#/plan','Review plan'],
         'Safe to spend is low':['Safe to spend reached your limit.','#/dashboard?sheet=how-safe','Review breakdown'],
         'Bill tomorrow':['A bill reminder was delivered.','#/dashboard?sheet=how-safe','Review upcoming bills'],
         'Unusual charge':['An unusual spending alert was delivered.','#/transactions','Review activity'],
         'Your week':['Your weekly recap was delivered.','#/transactions','Review spending'],
-      }[item.title] || (item.title.endsWith('bills tomorrow') ? ['Bill reminders were delivered.','#/dashboard?sheet=how-safe','Review upcoming bills'] : ['A money alert was delivered.',item.url,'Review summary']);
+      }[OLD_ALERT_TITLES[item.title] || item.title] || (item.title.endsWith('bills tomorrow') ? ['Bill reminders were delivered.','#/dashboard?sheet=how-safe','Review upcoming bills'] : ['A money alert was delivered.',item.url,'Review summary']);
       return moreRow(esc(item.title), `${esc(fmt.time(item.sent_at))} · ${i + 1} of ${push.delivered.length}<br>${description}<br>${action}`, `data-href="${esc(url)}" data-act="close"`);
     }).join('') || `<p class="sub">${push ? 'No delivered alerts yet.' : 'History unavailable.'}</p>`}</div></section>`, root => {
       if (!push) return;
@@ -3550,7 +3550,7 @@ const sheets = {
       const sourceTime = Math.max(Date.now(), Date.parse(meta?.as_of) || 0);
       const rows = accounts?.accounts || [];
       const fresh = a => a?.fetched_at && Number.isFinite(Date.parse(a.fetched_at)) && sourceTime - Date.parse(a.fetched_at) >= 0 && sourceTime - Date.parse(a.fetched_at) <= push.stale_hours * 3600000;
-      const affected = [['low_balance','Low balance'],['high_credit','High credit'],['large_charge','Large charge'],['budget','Budget'],['safe','Safe to spend']].filter(([kind]) => {
+      const affected = [['low_balance','Low balance'],['high_credit','High credit'],['large_charge','Large charge'],['budget','Plan limits'],['safe','Safe to spend']].filter(([kind]) => {
           if (!push.prefs[kind]) return false;
           if (!accounts || meta?.stale || meta?.sync_ok === false) return true;
           if (kind === 'low_balance' || kind === 'high_credit') return Object.entries(push.prefs.accounts || {}).some(([id, limits]) => {
@@ -3639,24 +3639,26 @@ function alertSection(st, accounts) {
   const rows = Array.isArray(accounts) ? accounts : (accounts?.accounts || []);
   const info = text => `<details class="alert-info"><summary aria-label="About this alert">ⓘ</summary><p class="cap">${text}</p></details>`;
   return `<form id="alert-settings">
-    ${[['low_balance','depository','Low balance','low_balance_cents','Available ≤ ($)'],['high_credit','credit','High credit balance','high_credit_cents','Owed ≥ ($)']].map(([kind,type,label,key,limit]) => `<section data-alert-group class="alert-group">${toggle(kind,label)}${rows.filter(a => a.type === type).map(a => input(key,`${a.name} · ${limit}`,p.accounts?.[a.account_id]?.[key],a.account_id)).join('')}<p class="cap" data-limit-hint hidden>Set an account limit.</p>${info('Alerts resume after recovery. Changing a limit starts a new check for that account.')}</section>`).join('')}
+    ${[['low_balance','depository','Low balance','low_balance_cents','Available at or below ($)'],['high_credit','credit','High credit balance','high_credit_cents','Owed at or above ($)']].map(([kind,type,label,key,limit]) => `<section data-alert-group class="alert-group">${toggle(kind,label)}${rows.filter(a => a.type === type).map(a => input(key,`${a.name} · ${limit}`,p.accounts?.[a.account_id]?.[key],a.account_id)).join('')}<p class="cap" data-limit-hint hidden>Set an account limit.</p>${info('Alerts resume after recovery. Changing a limit starts a new check for that account.')}</section>`).join('')}
     ${accounts ? '' : '<p class="sub">Accounts unavailable. Saved account thresholds will be kept.</p>'}
-    <section data-alert-group class="alert-group">${toggle('large_charge','Large charge')}${input('large_charge_cents','Charge ≥ ($)',p.large_charge_cents)}${info('Once per posted charge from the last two days. Editing the limit never repeats a delivered charge.')}</section>
-    <section data-alert-group class="alert-group">${toggle('budget','Budget limits')}${input('budget_percent','Near limit (%)',p.budget_percent)}${info('Resets monthly, including rollover. Near and at-limit alerts may arrive together.')}</section>
-    <section data-alert-group class="alert-group">${toggle('safe','Safe to spend')}${input('safe_cents','Available ≤ ($)',p.safe_cents)}</section>
+    <section data-alert-group class="alert-group">${toggle('large_charge','Large charge')}${input('large_charge_cents','Charge at or above ($)',p.large_charge_cents)}${info('Once per posted charge from the last two days. Editing the limit never repeats a delivered charge.')}</section>
+    <section data-alert-group class="alert-group">${toggle('budget','Plan limits')}${input('budget_percent','Near limit (%)',p.budget_percent)}${info('Resets monthly, including rollover. Near and at-limit alerts may arrive together.')}</section>
+    <section data-alert-group class="alert-group">${toggle('safe','Safe to spend')}${input('safe_cents','Available at or below ($)',p.safe_cents)}</section>
     <h2 class="section">Reminders</h2>${PUSH_KINDS.map(([key,label,sub]) => `${toggle(key,label)}<p class="cap">${esc(sub)}</p>`).join('')}
     <section class="alert-group alert-privacy"><div class="alert-label"><h2 class="section">Privacy</h2><span data-alert-info-slot="privacy"></span></div>${info('Details off hides names and amounts. Amounts off hides money values.')}</section>
     <div class="toggle"><label for="push-names">Notification details</label><input id="push-names" type="checkbox" data-push-pref="names" ${p.names ? 'checked' : ''}></div>
     <div class="toggle"><label for="push-amounts">Notification amounts</label><input id="push-amounts" type="checkbox" data-push-pref="amounts" ${p.amounts ? 'checked' : ''}></div>
     <div class="alert-actions"><p class="cap">Save applies to all limits, reminders and privacy settings above. Closing discards unsaved changes.</p><button class="btn primary block" type="submit">Save notifications &amp; alerts</button><button class="btn block" type="button" data-alert-cancel>Cancel changes</button><p role="status" class="cap" aria-live="polite"></p></div></form>`;
 }
+// Alerts delivered before plan limits were called plans keep their old titles in the history.
+const OLD_ALERT_TITLES = { 'Budget nearing its limit': 'Plan nearing its limit', 'Budget limit reached': 'Plan limit reached' };
 function pushSection(st, local) {
   if (!pushSupported()) {
     const ios = /iPhone|iPad/.test(navigator.userAgent);
     return `<p class="sub">${ios ? "In Safari, use Share, then Add to Home Screen. Open Plainbook there." : "Use a browser that supports web push to enable notifications."}</p><button class="btn" data-sheet="alerts">Check again</button>`;
   }
   if (!st) return "";
-  if (!st.ready) return `<p class="sub">Ask your administrator to enable delivery.</p><button class="btn" data-sheet="alerts">Check again</button>`;
+  if (!st.ready) return `<p class="sub">Push notifications aren't set up on this server yet.</p><button class="btn" data-sheet="alerts">Check again</button>`;
   const on = !!(local && st.devices.some((d) => d.endpoint === local.endpoint));
   if (!on) {
     if (Notification.permission === "denied") return `<p class="sub neg">Notifications are blocked for Plainbook. ${/iPhone|iPad/.test(navigator.userAgent) ? 'In iOS Settings, open Notifications, select this installed app and allow notifications.' : 'Open this site’s permissions in your browser settings and allow notifications.'}</p><button class="btn" data-sheet="alerts">Check again</button>`;
@@ -3974,7 +3976,7 @@ Object.assign(sheets, {
   async changed() {
     const d = state.lastHome || await get("/api/home");
     const ch = d.changed;
-    openSheet(`${head("Since you last opened", ch.since ? esc(fmt.time(ch.since)) : "")}
+    openSheet(`${head("Since your last visit", ch.since ? esc(fmt.time(ch.since)) : "")}
       <div class="kv"><span>New transactions</span><span>${ch.new_count} · ${esc(fmt.money(ch.new_cents, { plus: true }))} net</span></div>
       ${ch.posted_bills.length ? `<h2 class="section">Bills that posted</h2><div class="list">${ch.posted_bills.map((b) => `<div class="row" data-href="#/merchant?key=${encodeURIComponent(b.merchant_key)}"><div class="main"><div class="t">${esc(b.merchant)}</div><div class="s">${esc(fmt.date(b.date, { short: true }))}</div></div><div class="amt">${esc(fmt.money(b.amount_cents, { cents: true }))}</div></div>`).join("")}</div>` : ""}
       ${ch.unusual.length ? `<h2 class="section">Unusual</h2><div class="list">${ch.unusual.map((u) => `<div class="row" data-sheet="txn" data-id="${esc(u.id)}" ${teachAttrs("txn", u.id)}><div class="main"><div class="t">${esc(u.merchant)}</div><div class="s">${esc(fmt.date(u.date, { short: true }))} · ${u.why === "share" ? "half or more of its category's typical month" : "$150 or more"}</div></div><div class="amt">${esc(fmt.money(u.amount_cents, { cents: true }))}</div></div>`).join("")}</div>` : ""}
@@ -4062,8 +4064,8 @@ document.addEventListener("click", async (e) => {
   try {
     if (act === "close") { if (t.tagName === "A") { closeSheet(); location.hash = t.getAttribute("href"); } else await dismissSheet(); }
     else if (act === "reload") { closeSheet(); accountsCache = null; await refreshMeta(); await route(); }
-    else if (act === "view-undo") { t.disabled = true; await api("POST", "/api/views/" + encodeURIComponent(t.dataset.id) + "/undo"); toast("View undone"); await route(); }
-    else if (act === "view-reset") { if (!confirm("Reset this view to its built-in default?")) return; t.disabled = true; await api("POST", "/api/views/" + encodeURIComponent(t.dataset.id) + "/reset"); toast("View reset"); await route(); }
+    else if (act === "view-undo") { t.disabled = true; await api("POST", "/api/views/" + encodeURIComponent(t.dataset.id) + "/undo"); toast("Custom page undone"); await route(); }
+    else if (act === "view-reset") { if (!confirm("Reset this custom page to its default?")) return; t.disabled = true; await api("POST", "/api/views/" + encodeURIComponent(t.dataset.id) + "/reset"); toast("Custom page reset"); await route(); }
     else if (act === "logout") {
       const sheet = t.closest(".sheet"); formError(sheet);
       try {

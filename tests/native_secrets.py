@@ -1,5 +1,5 @@
 """Secrets kept in the app, against the native binary: the first-run password and its setup code, the bank key's
-recovery code copy locked by the real sync helper (`moneyhub sync --watch`) and brought back after a reinstall, and
+recovery code copy locked by the real sync helper (`plainbook sync --watch`) and brought back after a reinstall, and
 Face ID sign-in through Chromium's virtual authenticator (sign-in only: it never locks a copy). Synthetic data only.
 Usage: PYTHONPATH=. python tests/native_secrets.py path/to/moneyhub"""
 import argparse

@@ -33,3 +33,8 @@ libc = "0.2"
 tar = "0.4.46"
 flate2 = "1"
 zip = { version = "9.1.1", default-features = false, features = ["deflate", "bzip2", "lzma"] }
+
+[features]
+# Build OpenSSL from source and link it in, for the static release builds (`--features platform/vendored-openssl`).
+# Off by default, so a developer build uses the system OpenSSL as before.
+vendored-openssl = ["openssl/vendored"]

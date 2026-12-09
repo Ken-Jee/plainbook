@@ -11,7 +11,7 @@ use hub_store::config::Config;
 use std::io::Write;
 
 fn parser() -> Parser {
-    let mut p = Parser::new("moneyhub");
+    let mut p = Parser::new("plainbook");
     p.subparsers("cmd");
     p.sub("serve", None).add(Act::opt("--bind")).add(Act::opt("--port").int());
     p.sub("fixture", None).add(Act::pos("path")).add(Act::opt("--as-of")).add(Act::opt("--seed").int().default(Val::Int(7)));
@@ -67,7 +67,7 @@ fn parser() -> Parser {
         .add(Act::opt("--source").default(Val::Str("cli".into())).choices(&["cli", "app", "import"]))
         .add(Act::opt("--today").help("the day the line was sent (YYYY-MM-DD): 'yesterday' is the day before it"))
         .add(Act::flag("--json"));
-    p.sub("subs-list", Some("every keyed subscription and bill as the app sees it (read-only)")).add(Act::flag("--json"));
+    p.sub("subs-list", Some("list every bill and subscription you added yourself (read-only)")).add(Act::flag("--json"));
     p
 }
 

@@ -376,7 +376,7 @@ class Relay(SetupEndpoint):
         self.assertFalse({"copies", "paired"} & set(got))
         self.beat(bank_key={"missing": True, "docker": True, "code_at": "x" * 41})
         self.assertEqual(self.helper()["bank_key"], {"fingerprint": None, "missing": True, "saved": False,
-                                                     "command": "docker compose exec sync moneyhub bank-key --show",
+                                                     "command": "docker compose exec sync plainbook bank-key --show",
                                                      "code_at": None})
 
 

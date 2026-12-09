@@ -35,6 +35,18 @@ class Dockerfile(unittest.TestCase):
     def test_it_does_not_write_bytecode_in_the_image(self):
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", DOCKERFILE)
 
+    def test_the_published_image_uses_the_release_binaries(self):
+        prebuilt = DOCKERFILE.split("AS prebuilt", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("COPY --from=dist ${TARGETARCH}/moneyhub /usr/local/bin/moneyhub", prebuilt)
+        self.assertIn("NOTICES", prebuilt)
+        self.assertRegex(prebuilt, r"(?m)^USER moneyhub$")
+        self.assertRegex(DOCKERFILE, r"(?m)^FROM base AS prebuilt$")
+
+    def test_the_static_build_vendors_openssl_and_bundles_sqlite(self):
+        static = DOCKERFILE.split("AS static-build", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("--features workers/bundled,platform/vendored-openssl", static)
+        self.assertIn("--notices", static)
+
     def test_it_starts_the_server(self):
         self.assertRegex(DOCKERFILE, r'CMD\s+\["moneyhub",\s*"serve"\]')
 
@@ -49,6 +61,67 @@ class Dockerfile(unittest.TestCase):
             if line.startswith("COPY"):
                 self.assertNotIn("secret", line.lower())
                 self.assertNotIn(".env", line)
+
+
+class TwoNames(unittest.TestCase):
+    """The program is `plainbook`, and `moneyhub` (its old name) keeps working, in every way it ships."""
+
+    def test_both_image_stages_answer_to_plainbook(self):
+        for stage in ("AS runtime", "AS prebuilt"):
+            body = DOCKERFILE.split(stage, 1)[1].split("\nFROM ", 1)[0]
+            self.assertRegex(body, r"for name in plainbook .*; do ln -s moneyhub /usr/local/bin/\$name", stage)
+
+    def test_cargo_install_gets_both_commands(self):
+        cargo = (ROOT / "rust/crates/server/Cargo.toml").read_text()
+        self.assertIn('name = "moneyhub"', cargo)
+        self.assertIn('name = "plainbook"', cargo)
+
+    def test_the_installer_runs_the_program_as_plainbook(self):
+        install = (ROOT / "install.sh").read_text()
+        self.assertIn('ln -sf moneyhub "$prog/bin/plainbook"', install)
+        self.assertIn('exec "$pb__prog/bin/plainbook" "$@"', install)
+        self.assertIn("for f in bin/plainbook bin/moneyhub ", install, "uninstall removes both")
+
+    def test_the_release_checks_every_archive_for_both_names(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertEqual(workflow.count("tools/release/check-archive.sh"), 2, "the Linux and macOS jobs")
+
+    @unittest.skipUnless(shutil.which("tar") and shutil.which("gzip"), "needs tar and gzip")
+    def test_a_packed_archive_holds_both_names(self):
+        import tempfile
+        version = re.search(r'(?m)^version = "(.*)"', (ROOT / "rust/crates/server/Cargo.toml").read_text())[1]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            fake = d / "moneyhub"
+            fake.write_text(f'#!/bin/sh\necho "$(basename "$0") {version}"\n')
+            fake.chmod(0o755)
+            (d / "NOTICES").write_text("made-up notices\n")
+            target = "x86_64-unknown-linux-musl"
+            run = lambda *argv: subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            res = run("sh", str(ROOT / "tools/release/pack.sh"), target, str(fake), str(d / "NOTICES"), str(d / "out"))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            archive = d / "out" / f"plainbook-{target}.tar.gz"
+            res = run("sh", str(ROOT / "tools/release/check-archive.sh"), str(archive))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            (d / "x").mkdir()
+            self.assertEqual(run("tar", "-xzf", str(archive), "-C", str(d / "x")).returncode, 0)
+            top = d / "x" / f"plainbook-{target}"
+            self.assertEqual(run(str(top / "plainbook"), "--version").stdout.strip(), f"plainbook {version}")
+            self.assertEqual(run(str(top / "moneyhub"), "--version").stdout.strip(), f"moneyhub {version}")
+
+    def test_the_archive_check_refuses_an_archive_without_plainbook(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d) / "plainbook-x"
+            top.mkdir()
+            for f in ("moneyhub", "install.sh", "LICENSE", "NOTICES"):
+                (top / f).write_text("x\n")
+            archive = Path(d) / "plainbook-x.tar.gz"
+            subprocess.run(["tar", "-czf", str(archive), "-C", d, "plainbook-x"], check=True)
+            res = subprocess.run(["sh", str(ROOT / "tools/release/check-archive.sh"), str(archive)],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("plainbook -> moneyhub", res.stderr)
 
 
 class Compose(unittest.TestCase):
@@ -86,15 +159,27 @@ class Compose(unittest.TestCase):
                 self.assertTrue(port.startswith("127.0.0.1:"), f"{name} exposes {port}")
                 self.assertNotIn("0.0.0.0", port)
 
-    def test_the_password_comes_from_a_root_owned_secret_file(self):
-        svc = COMPOSE["services"]["app"]
-        self.assertNotIn("MONEYHUB_NO_AUTH", svc.get("environment", {}))
-        entry = svc["secrets"][0]
-        self.assertEqual(entry["source"], "moneyhub_password")
-        self.assertEqual(entry["target"], "moneyhub_password")
-        self.assertEqual((entry["uid"], entry["gid"]), ("10001", "10001"))
-        self.assertEqual(secret_mode(entry), 0o400)
-        self.assertEqual(COMPOSE["secrets"]["moneyhub_password"]["file"], "./secrets/moneyhub_password")
+    def test_it_starts_from_the_compose_file_alone(self):
+        # No secrets folder, no .env, no build: `docker compose up -d` in an empty folder.
+        self.assertNotIn("secrets", COMPOSE)
+        for name in ("app", "sync", "jobs", "demo"):
+            svc = COMPOSE["services"][name]
+            self.assertNotIn("secrets", svc, name)
+            self.assertEqual(svc["image"], "ghcr.io/ken-jee/plainbook:${PLAINBOOK_VERSION:-latest}", name)
+            self.assertEqual(svc["build"], ".", f"{name} keeps the build fallback for a copy of the repository")
+            self.assertNotIn("MONEYHUB_NO_AUTH", svc.get("environment", {}), name)
+
+    def test_the_optional_password_file_goes_to_the_app_and_jobs_only(self):
+        extra = yaml.safe_load((ROOT / "compose.password.yaml").read_text())
+        self.assertEqual(sorted(extra["services"]), ["app", "jobs"], "never the sync worker")
+        for name in ("app", "jobs"):
+            svc = extra["services"][name]
+            self.assertEqual(svc["environment"]["MONEYHUB_PASSWORD_FILE"], "/run/secrets/moneyhub_password")
+            entry = svc["secrets"][0]
+            self.assertEqual((entry["source"], entry["target"]), ("moneyhub_password", "moneyhub_password"))
+            self.assertEqual((entry["uid"], entry["gid"]), ("10001", "10001"))
+            self.assertEqual(secret_mode(entry), 0o400)
+        self.assertEqual(extra["secrets"]["moneyhub_password"]["file"], "./secrets/moneyhub_password")
         self.assertIn("secrets/", (ROOT / ".gitignore").read_text())
 
     def test_the_sync_worker_gets_no_sign_in_password(self):

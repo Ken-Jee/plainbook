@@ -15,7 +15,7 @@ pub fn run(argv: &[String]) -> i32 {
         }
         if ["--help", "-h"].contains(&arg.as_str()) {
             println!(
-                "usage: moneyhub intake [FILE ...] [--retry SHA] [--watch DIR] [--account ID] [--institution NAME] [--currency ISO] [--preset NAME]"
+                "usage: plainbook intake [FILE ...] [--retry SHA] [--watch DIR] [--account ID] [--institution NAME] [--currency ISO] [--preset NAME]"
             );
             return 0;
         }
@@ -33,7 +33,7 @@ pub fn run(argv: &[String]) -> i32 {
             ]
             .contains(&key)
             {
-                eprintln!("moneyhub: error: unrecognized argument --{key}");
+                eprintln!("plainbook: error: unrecognized argument --{key}");
                 return 2;
             }
             let value = if let Some(v) = inline {
@@ -41,14 +41,14 @@ pub fn run(argv: &[String]) -> i32 {
             } else {
                 i += 1;
                 let Some(v) = argv.get(i).filter(|v| !v.starts_with("--")) else {
-                    eprintln!("moneyhub: error: --{key} needs a value");
+                    eprintln!("plainbook: error: --{key} needs a value");
                     return 2;
                 };
                 v.clone()
             };
             flags.insert(key.into(), value);
         } else if arg.starts_with('-') {
-            eprintln!("moneyhub: error: unrecognized argument {arg}");
+            eprintln!("plainbook: error: unrecognized argument {arg}");
             return 2;
         } else {
             files.push(arg.clone());

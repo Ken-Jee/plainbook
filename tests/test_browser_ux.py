@@ -613,7 +613,7 @@ class SimpleFinSetupUI(_Server):
             self.assertIn("A paid bridge service, run by someone else", page.inner_text(".card.add-sf"))
             page.click(".card.bank-key"); page.wait_for_selector("#bk-code")
             page.click("summary:has-text('Or copy the key on your server')")
-            self.assertEqual(page.input_value("#bk-cmd"), "moneyhub bank-key --show")
+            self.assertEqual(page.input_value("#bk-cmd"), "plainbook bank-key --show")
             page.click("#bk-saved"); page.wait_for_selector(".card.add-sf")
             page.wait_for_function("() => !document.querySelector('.card.bank-key')")
             page.click(".card.add-sf"); page.wait_for_selector("#k-setup_token")
