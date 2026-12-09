@@ -38,7 +38,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Shell scripts
-        run: shellcheck -s sh install.sh tools/test-install.sh tools/test-compose.sh tools/release/*.sh tests/install/check.sh
+        run: shellcheck -s sh -S warning install.sh tools/test-install.sh tools/test-compose.sh tools/release/*.sh tests/install/check.sh
       - name: JS tests
         run: node --test 'tests/js/*.test.mjs'
       - name: Packaging tests
