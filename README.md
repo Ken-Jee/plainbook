@@ -16,8 +16,6 @@ See your spending, bills, subscriptions, plans and net worth in one private app.
   <img alt="Plainbook on a phone: the Home screen with safe to spend, and the plan for this paycheck" src="docs/images/hero-light.png" width="720">
 </picture>
 
-> **Early days.** Plainbook is new. Bank sync has only been tested against fake test servers, not live banks. Start with the demo, a Plaid test (sandbox) account, or a file exported from your bank.
-
 ## What it does
 
 - **Safe to spend:** see what is left in checking until your next payday, after upcoming bills.

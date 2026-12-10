@@ -14,8 +14,6 @@ Pick one method, or mix them:
 
 Plaid and SimpleFIN are paid services run by other companies, not by Plainbook.
 
-> **Early days:** bank sync has only been tested against fake test servers, not live banks. Start with a Plaid **sandbox** (test) account or a file from your bank.
-
 ### Plaid
 
 1. Create a Plaid developer account and copy your **Client ID** and **Secret**.
