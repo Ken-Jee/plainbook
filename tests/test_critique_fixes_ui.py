@@ -277,7 +277,7 @@ class NoWorkerUploadChromium(_Server):
             page.set_input_files("#bf-file", str(Path(__file__).parent / "data" / "banks" / "ofx-qfx" / "statement.ofx"))
             page.click(".sheet button[type=submit]")
             page.wait_for_selector("[data-file-done]", timeout=30000)
-            self.assertEqual(page.inner_text("[data-file-done]"), "39 transactions added · 0 already here · 1 account")
+            self.assertEqual(page.inner_text("[data-file-done]"), "39 transactions added · 0 updated · 0 already here · 1 account")
             self.assertEqual(errors, [])
             b.close()
 

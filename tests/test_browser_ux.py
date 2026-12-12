@@ -517,6 +517,31 @@ class FileUploadUI(_Server):
                    MONEYHUB_NOTIFIER="none", MONEYHUB_TODAY=AS_OF)
         subprocess.run([binary, "schedule", "--once", "--jobs", "uploads"], env=env, check=True, capture_output=True, timeout=120)
 
+    def test_foreign_statement_is_saved_but_excluded_from_dollar_totals(self):
+        import json
+        from datetime import datetime, timezone
+
+        at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        (Path(self.srv.app.hub.cfg.data_dir) / "schedule.json").write_text(json.dumps({"jobs": {"uploads": {"at": at}}}))
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p)
+            page.goto(self.base + "/#/connections")
+            page.click(".card.add-file")
+            page.set_input_files("#bf-file", {"name": "euros.ofx", "mimeType": "application/x-ofx",
+                                               "buffer": fixture._ofx().replace("CURDEF>USD", "CURDEF>EUR").encode()})
+            page.click(".sheet button[type=submit]")
+            page.wait_for_selector("[data-file-busy=queued]")
+            self.worker()
+            page.wait_for_selector("[data-file-done]", timeout=15000)
+            self.assertIn("USD", page.inner_text(".sheet [data-currency-warning]"))
+            page.click(".sheet [data-act=close]")
+            page.goto(self.base + "/#/networth")
+            page.wait_for_selector("[data-currency-excluded]")
+            self.assertIn("EUR", page.inner_text("[data-currency-excluded]"))
+            self.assertIn("USD", page.inner_text("#view [data-currency-warning]"))
+            self.assertEqual(errors, [])
+            b.close()
+
     def test_upload_a_bank_file_and_pick_a_layout(self):
         banks = Path(__file__).parent / "data" / "banks"
         import json
@@ -536,10 +561,12 @@ class FileUploadUI(_Server):
             page.wait_for_selector("[data-file-busy=queued]:has-text('Importing')")
             self.worker()
             page.wait_for_selector("[data-file-done]", timeout=15000)
-            self.assertEqual(page.inner_text("[data-file-done]"), "39 transactions added · 0 already here · 1 account")
+            self.assertEqual(page.inner_text("[data-file-done]"), "39 transactions added · 0 updated · 0 already here · 1 account")
             page.wait_for_function("(n) => document.querySelectorAll('.card.bank').length > n", arg=n0, timeout=15000)
             page.click("[data-file-again]"); page.wait_for_selector("#bf-file")
             page.set_input_files("#bf-file", str(banks / "bank-no-header" / "statement.csv"))
+            self.assertTrue(page.locator("#bf-account").evaluate("el => el.required"))
+            page.fill("#bf-account", "Daily")
             page.click(".sheet button[type=submit]"); page.wait_for_selector("[data-file-busy=queued]")
             self.worker()
             page.wait_for_selector("[data-file-error]", timeout=15000)

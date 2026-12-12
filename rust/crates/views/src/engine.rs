@@ -163,14 +163,19 @@ pub fn daily_balances(current: i64, txns: &[&Value], as_of: Day, days: usize, cr
 }
 
 pub fn net_worth(accounts: &[Value], debts_cents: i64) -> Value {
+    use rebuild::engine::dollar_account;
     let exclusions: Vec<_> = accounts.iter().filter_map(|a| {
         let mut reasons = Vec::new();
         if !matches!(a.s("type"), "depository" | "investment" | "credit" | "loan") { reasons.push("unclassified"); }
-        if a.at("current_cents").as_i64().is_none() { reasons.push("balance_unavailable"); }
+        if a.at("current_cents").as_i64().is_none() && !a.is("currency_excluded") {
+            reasons.push("balance_unavailable");
+        } else if !dollar_account(a) {
+            reasons.push("unsupported_currency");
+        }
         if reasons.is_empty() { None } else { Some(json!({"account_id":a.at("account_id"),"reasons":reasons})) }
     }).collect();
     let excluded: Vec<_> = exclusions.iter().map(|a| a.at("account_id").clone()).collect();
-    let sum = |ty: &str| -> i64 { accounts.iter().filter(|a| a.s("type") == ty).map(|a| a.i("current_cents")).sum() };
+    let sum = |ty: &str| -> i64 { accounts.iter().filter(|a| dollar_account(a) && a.s("type") == ty).map(|a| a.i("current_cents")).sum() };
     let (cash, cards) = (sum("depository"), sum("credit"));
     let (investments, loans) = (sum("investment"), sum("loan"));
     json!({"complete":excluded.is_empty(),"exclusions":exclusions,"excluded_account_ids": excluded, "cash_cents": cash, "cards_cents": cards, "debts_cents": debts_cents, "bank_cents": cash - cards,
@@ -182,6 +187,20 @@ pub fn net_worth(accounts: &[Value], debts_cents: i64) -> Value {
 #[cfg(test)]
 mod net_worth_tests {
     use super::*;
+    #[test]
+    fn missing_balance_is_distinct_from_an_excluded_currency() {
+        let accounts = vec![
+            json!({"type":"depository","currency":null,"current_cents":null}),
+            json!({"type":"depository","currency":null,"current_cents":1000}),
+            json!({"type":"depository","currency":"EUR","current_cents":null,"currency_excluded":true}),
+        ];
+        let result = net_worth(&accounts, 0);
+        assert_eq!(result["total_cents"], 0);
+        assert_eq!(result["exclusions"][0]["reasons"], json!(["balance_unavailable"]));
+        assert_eq!(result["exclusions"][1]["reasons"], json!(["unsupported_currency"]));
+        assert_eq!(result["exclusions"][2]["reasons"], json!(["unsupported_currency"]));
+    }
+
     #[test]
     fn linked_assets_and_liabilities_include_overdrafts_and_credit_balances() {
         let accounts = vec![json!({"type":"depository","current_cents":-100}),

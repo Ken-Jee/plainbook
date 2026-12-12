@@ -63,6 +63,9 @@ class PlaidSource:
                     st.save_failure(exc.path, exc.status, exc.info)
                     st.record_run(item_id, started, False, None, exc.code or "PLAID_ERROR")
                     failed.append(exc.code or "PLAID_ERROR")
+                except net.Incomplete:
+                    st.record_run(item_id, started, False, None, "INCOMPLETE_RESPONSE")
+                    failed.append("INCOMPLETE_RESPONSE")
                 except net.NetError:
                     st.record_run(item_id, started, False, None, "NETWORK")
                     failed.append("NETWORK")
@@ -73,12 +76,13 @@ class PlaidSource:
             st.close()
 
     def _one(self, client, st, item_id, env, blob, token, started, total) -> None:
-        info = plaid.parse_item(client.item(token))
-        st.upsert_item(item_id, env, blob, info.get("institution_id"), info.get("institution_name"),
-                       info.get("item_error"), info.get("bank_success"), info.get("bank_failure"))
-        st.upsert_accounts(item_id, client.accounts(token), store.now())
+        info = plaid.parse_item(client.item(token), item_id)
+        accounts = plaid.checked_accounts(client.accounts(token))
         cur = st.cursor(item_id)
         changes = plaid.fetch_changes(client, token, cur, item_id)
+        st.upsert_item(item_id, env, blob, info.get("institution_id"), info.get("institution_name"),
+                       info.get("item_error"), info.get("bank_success"), info.get("bank_failure"))
+        st.upsert_accounts(item_id, accounts, store.now())
         counts = st.apply_sync(item_id, changes["added"], changes["modified"], changes["removed"],
                                changes["cursor"], replace=cur is None)
         for k in total:

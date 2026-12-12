@@ -81,6 +81,10 @@ SimpleFIN links must use `https://` and point to a public internet address — l
 
 Download a CSV, OFX, or QFX file from your bank's website (usually under **Statements** or **Export**). OFX and QFX work best.
 
+Plainbook shows totals in US dollars. It saves accounts in other currencies but leaves their balances and transactions out of dollar totals and forecasts. Check **Net worth** to see which accounts it left out. It also leaves out accounts with missing or conflicting currency records.
+
+Plainbook reads the currency from OFX or QFX and checks any currency you supply against the file. If the file lacks a currency code, use `--currency` with `plainbook intake`. CSV files without a currency column default to USD unless you give a different code.
+
 In Plainbook, open **More › Connections** and tap **Upload a bank file**. Or run from the command line:
 
 ```sh
@@ -211,7 +215,7 @@ Built-in guesses stay unconfirmed and appear under **Check these**, biggest doll
 
 Give Plainbook a file and it automatically detects whether it is a bank statement, store order export, receipt, or bill statement. Duplicate files are only stored once.
 
-**In the app:** open **More › Connections** and tap **Upload a bank file**. Plainbook shows **Importing…**, then reports how many transactions were added, skipped as duplicates, and which accounts were updated. If Plainbook cannot guess a CSV's columns, it lets you pick a [CSV layout](#bank-statements) and retry. (A CSV that matches none of the built-in layouts needs `plainbook import-file --map`.)
+**In the app:** open **More › Connections** and tap **Upload a bank file**. Plainbook shows **Importing…**, then shows how many transactions it added, updated, or found unchanged. It also shows the number of accounts in the file. If Plainbook cannot guess a CSV's columns, it lets you pick a [CSV layout](#bank-statements) and retry. (A CSV that matches none of the built-in layouts needs `plainbook import-file --map`.)
 
 Uploaded files are saved in `<data folder>/file-uploads` and imported within seconds by the `jobs` worker (`uploads` job). If background jobs have not run in the last 90 seconds (such as in `plainbook demo` or standalone `plainbook serve`), the web app imports the file itself. Neither holds your bank keys.
 
@@ -242,6 +246,12 @@ You can upload receipt photos and PDFs right in the app (set `MONEYHUB_RECEIPTS=
 | `--retry SHA` | Retry importing a file that failed |
 
 ### Bank statements
+
+For a CSV, enter a short account nickname like **Daily checking**. Use a different nickname for each account, even at different banks. Use the same nickname for later files from that account. Leave out account numbers. OFX and QFX usually name the account for you. Export one account at a time.
+
+Older CSV uploads used the name `imported` by default. Use that name again only if those files all belong to this account. If files from different accounts were mixed together, compare them with your original statements before you import more.
+
+Plainbook uses the date beside the closing balance. An older or undated balance cannot replace a newer dated one. Older imports did not save that date. To restore it, run `plainbook import-file statement.ofx` with the original file and the same account and bank details.
 
 Built-in CSV layouts (`--preset` names):
 

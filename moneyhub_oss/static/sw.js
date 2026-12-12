@@ -1,6 +1,6 @@
 const VERSION = "__VERSION__";
 importScripts("/session.js?v=" + VERSION);
-const CACHE = "mh-shell-" + VERSION;
+const CACHE = "mh-shell-v2-" + VERSION;
 const SHELL = ["/", "/tokens.css?v=" + VERSION, "/app.css?v=" + VERSION, "/session.js?v=" + VERSION, "/app.js?v=" + VERSION, "/charts.css?v=" + VERSION, "/charts.js?v=" + VERSION, "/catsearch.js?v=" + VERSION, "/seal.js?v=" + VERSION, "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png",
   "/fonts/Inter-latin-var.woff2"];
 
@@ -10,7 +10,7 @@ self.addEventListener("install", (e) => {
 
 self.addEventListener("activate", (e) => {
   e.waitUntil(
-    caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+    caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith("mh-shell-") && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -21,15 +21,20 @@ self.addEventListener("fetch", (e) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
-  if (url.pathname === "/agents" || url.pathname === "/agents.html") return;
+  // App routes live in the hash. Other documents (including /connect) need the network.
   const isNav = req.mode === "navigate";
+  if (isNav && url.pathname !== "/" && url.pathname !== "/index.html") return;
   const key = isNav ? "/" : url.pathname + url.search;
-  e.respondWith(
-    fetch(req).then((res) => {
-      if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(key, copy)); }
-      return res;
-    }).catch(() => caches.match(key).then((m) => m || (isNav ? caches.match("/") : Response.error())))
-  );
+  if (!SHELL.includes(key)) return;
+  e.respondWith((async () => {
+    let res;
+    try { res = await fetch(req); }
+    catch { return (await (await caches.open(CACHE)).match(key)) || Response.error(); }
+    if (res.ok && !res.redirected) {
+      try { await (await caches.open(CACHE)).put(key, res.clone()); } catch { /* full cache */ }
+    }
+    return res;
+  })());
 });
 
 self.addEventListener("push", (e) => {

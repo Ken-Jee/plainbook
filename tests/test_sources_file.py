@@ -14,7 +14,7 @@ from moneyhub_oss.config import Config
 from moneyhub_oss.sources import file_source, store as bankstore
 
 CSV_MAP = {"date": "Date", "amount": "Amount", "description": "Description", "id": "Reference"}
-AMOUNTS = {"imp-1": 425, "imp-2": -150000, "imp-3": 120000}
+AMOUNTS = {"Bean Cafe": 425, "Payroll": -150000, "Rent": 120000}
 
 
 class FileCase(unittest.TestCase):
@@ -55,6 +55,7 @@ class Formats(FileCase):
         cases = (("csv", fixture.write_csv, {"mapping": CSV_MAP, "fmt": "csv"}),
                  ("ofx", fixture.write_ofx, {"fmt": "ofx"}),
                  ("qfx", fixture.write_qfx, {"fmt": "qfx"}))
+        previous = None
         for name, writer, kw in cases:
             with self.subTest(fmt=name):
                 self.fresh_bank()
@@ -62,8 +63,11 @@ class Formats(FileCase):
                 src = file_source.FileSource(path=path, account=fixture.IMPORT_ACCOUNT,
                                              institution=fixture.IMPORT_BANK, **kw)
                 self.assertEqual(src.sync(self.cfg), {"added": 3, "modified": 0, "removed": 0})
-                got = {r[0]: r[2] for r in self.rows("SELECT transaction_id, date, amount_cents FROM transactions")}
-                self.assertEqual({k.split(":")[-1]: v for k, v in got.items()}, AMOUNTS)
+                got = self.rows("SELECT transaction_id, name, amount_cents FROM transactions ORDER BY date")
+                self.assertEqual({name: cents for _, name, cents in got}, AMOUNTS)
+                if previous is not None:
+                    self.assertEqual(got, previous)
+                previous = got
                 self.assertEqual(self.rows("SELECT COUNT(*) FROM accounts")[0][0], 1)
                 item = self.rows("SELECT env, token_item, institution_name FROM items")[0]
                 self.assertEqual(item, ("file", "", fixture.IMPORT_BANK))
@@ -78,7 +82,7 @@ class Formats(FileCase):
     def test_identical_rows_in_one_file_keep_distinct_ids(self):
         path = self.root / "twins.csv"
         path.write_text("Date,Description,Amount\n2030-06-02,Bean Cafe,-4.25\n2030-06-02,Bean Cafe,-4.25\n")
-        src = file_source.FileSource(path=path, mapping={"date": "Date", "amount": "Amount",
+        src = file_source.FileSource(path=path, account="checking", mapping={"date": "Date", "amount": "Amount",
                                                         "description": "Description"})
         self.assertEqual(src.sync(self.cfg)["added"], 2)
         self.assertEqual(self.rows("SELECT COUNT(*) FROM transactions")[0][0], 2)
@@ -198,7 +202,7 @@ class Guards(FileCase):
         path.write_text('Date,Description,Amount\n2030-06-02,Bean Cafe,"12,50"\n'
                         '2030-06-03,Corner Shop,"1.234,56"\n')
         mapping = {"date": "Date", "amount": "Amount", "description": "Description", "decimal": ","}
-        src = file_source.FileSource(path=path, mapping=mapping)
+        src = file_source.FileSource(path=path, mapping=mapping, account="checking")
         self.assertEqual(src.sync(self.cfg)["added"], 2)
         got = {r[0]: r[1] for r in self.rows("SELECT name, amount_cents FROM transactions")}
         self.assertEqual(got, {"Bean Cafe": -1250, "Corner Shop": -123456})

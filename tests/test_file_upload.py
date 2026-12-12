@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import http.client
+import sqlite3
 import io
 import json
 import tempfile
@@ -23,8 +25,9 @@ BAD_CSV = b"Item,Colour,Size\nshirt,blue,M\n"
 
 class UploadEndpoint(SignedIn):
 
-    def upload(self, body=OFX, name="statement.ofx", preset=None, headers=None, cookie=True):
-        query = "?" + urlencode({"name": name, **({"preset": preset} if preset else {})})
+    def upload(self, body=OFX, name="statement.ofx", preset=None, headers=None, cookie=True, account=None):
+        query = "?" + urlencode({"name": name, **({"preset": preset} if preset else {}),
+                                **({"account": account} if account else {})})
         return self.req("POST", uploads.PATH + query, body=body, cookie=cookie,
                         headers={"Content-Type": "application/octet-stream", "Origin": f"http://127.0.0.1:{self.port}",
                                  **(headers or {})})
@@ -70,14 +73,14 @@ class UploadEndpoint(SignedIn):
     def test_a_good_upload_waits_in_the_inbox_for_the_jobs_worker(self):
         self.worker_seen()
         self.addCleanup((Path(self.cfg.data_dir) / "schedule.json").unlink, missing_ok=True)
-        st, data, _ = self.upload(body=NO_HEADER, name="My Bank.csv", preset="positional-no-header")
+        st, data, _ = self.upload(body=NO_HEADER, name="My Bank.csv", preset="positional-no-header", account="Daily")
         self.assertEqual(st, 201, data)
         got = json.loads(data)
         self.assertEqual((got["state"], got["worker"]), ("queued", True))
         d = uploads.inbox(self.cfg.data_dir)
         self.assertEqual((d / f"{got['id']}.upload").read_bytes(), NO_HEADER)
         self.assertEqual(json.loads((d / f"{got['id']}.request.json").read_text()),
-                         {"name": "My Bank.csv", "preset": "positional-no-header"})
+                         {"name": "My Bank.csv", "preset": "positional-no-header", "account": "Daily"})
         self.assertEqual(oct(d.stat().st_mode & 0o777), "0o700")
         st, data, _ = self.req("GET", f"{uploads.PATH}?id={got['id']}")
         self.assertEqual((st, json.loads(data)), (200, {"id": got["id"], "state": "queued", "worker": True}))
@@ -111,8 +114,8 @@ class UploadImport(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def send(self, body, name, preset=None):
-        return uploads.receive(io.BytesIO(body), len(body), name, preset, self.cfg.data_dir)
+    def send(self, body, name, preset=None, account=None):
+        return uploads.receive(io.BytesIO(body), len(body), name, preset, self.cfg.data_dir, account=account)
 
     def run_job(self, *ids):
         from moneyhub_oss import cli
@@ -138,8 +141,54 @@ class UploadImport(unittest.TestCase):
             self.assertIn("positional-no-header", got["presets"])
         wrong, = self.run_job(self.send(NO_HEADER, "statement.csv", "debit-credit"))
         self.assertEqual((wrong["status"], wrong["error"]), ("failed", uploads.WRONG_LAYOUT))
-        fixed, = self.run_job(self.send(NO_HEADER, "statement.csv", "positional-no-header"))
+        fixed, = self.run_job(self.send(NO_HEADER, "statement.csv", "positional-no-header", "Daily"))
         self.assertEqual((fixed["status"], fixed["added"], fixed["presets"]), ("loaded", 39, []))
+
+    def test_unlabelled_csvs_need_a_destination(self):
+        for n in (1, 9):
+            data = f"Date,Description,Amount,Reference\n2026-01-01,Shop,-{n},1\n".encode()
+            result, = self.run_job(self.send(data, f"{n}.csv"))
+            self.assertEqual(result["status"], "failed", result)
+            self.assertIn("account", result["error"])
+        with contextlib.closing(sqlite3.connect(self.cfg.bank_db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM transactions").fetchone()[0], 0)
+
+    def test_named_csv_uploads_separate_reused_references_and_retry(self):
+        for name, amount in (("Daily", 1), ("Savings", 9)):
+            data = f"Date,Description,Amount,Reference\n2026-01-01,Shop,-{amount},1\n".encode()
+            for status in ("loaded", "duplicate"):
+                got, = self.run_job(self.send(data, "export.csv", account=name))
+                self.assertEqual(got["status"], status, got)
+        with contextlib.closing(sqlite3.connect(self.cfg.bank_db)) as db:
+            self.assertEqual(db.execute("SELECT accounts.name,amount_cents FROM transactions "
+                                        "JOIN accounts USING(item_id,account_id) ORDER BY amount_cents").fetchall(),
+                             [("Daily", 100), ("Savings", 900)])
+
+    def test_balances_overlap_corrections_and_duplicate(self):
+        from tests.test_statement_import import statement
+
+        extra = "<STMTTRN><DTPOSTED>20240102<TRNAMT>-3<FITID>Y</STMTTRN>"
+        for data, counts in [(statement(), (1, 0, 0)), (statement(balance="99"), (0, 0, 1)),
+                             (statement(amount="16"), (0, 1, 0)), (statement(amount="16", extra=extra), (1, 0, 1))]:
+            result, = self.run_job(self.send(data.encode(), "one.ofx"))
+            self.assertEqual(result["status"], "loaded", result)
+            self.assertEqual(result["accounts"], 1)
+            self.assertEqual((result["added"], result.get("modified"), result["skipped"]), counts)
+            self.assertEqual(result["transactions"], sum(counts))
+        again, = self.run_job(self.send(data.encode(), "again.ofx"))
+        self.assertEqual(again["status"], "duplicate")
+
+    def test_backfill_does_not_replace_the_balance_through_the_upload_worker(self):
+        from moneyhub_oss.source import MoneySource
+        from tests.test_statement_import import statement
+
+        for text, expected in [(statement(), 5000), (statement(date="20240101", balance="200"), 5000),
+                               (statement(date="20260101", balance="49"), 4900),
+                               (statement(date="20260201", balance="0"), 0)]:
+            got, = self.run_job(self.send(text.encode(), "one.qfx"))
+            self.assertEqual(got["status"], "loaded", got)
+            with contextlib.closing(MoneySource(self.cfg.bank_db)) as money:
+                self.assertEqual(money.accounts()[0]["current_cents"], expected)
 
     def test_a_lost_upload_gives_a_plain_error(self):
         rid = self.send(OFX, "statement.ofx")

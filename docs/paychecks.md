@@ -11,6 +11,8 @@ Plainbook plans your money one paycheck at a time.
 
 **Safe to spend = available checking balance − bills due before your next payday.**
 
+Without a checking account, Safe to spend is unavailable. Savings do not count as checking.
+
 A bill due *on* payday belongs to that paycheck, not this one.
 
 ## Set up your paycheck

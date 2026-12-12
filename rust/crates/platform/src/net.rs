@@ -315,8 +315,7 @@ pub fn plaid_post(
             ("PLAID-SECRET", secret),
         ],
     )?;
-    let payload = serde_json::from_slice::<Value>(if raw.is_empty() { b"{}" } else { &raw })
-        .unwrap_or(json!({}));
+    let payload = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
     if status != 200 {
         let mut info = json!({});
         for key in [
@@ -462,7 +461,7 @@ pub fn simplefin_get(access: &str, path: &str, params: &[(&str, String)]) -> Res
             "SimpleFIN {path}: the bridge answered {status}"
         )));
     }
-    let value = serde_json::from_slice::<Value>(if body.is_empty() { b"{}" } else { &body })
+    let value = serde_json::from_slice::<Value>(&body)
         .map_err(|_| Error::Network(format!("SimpleFIN {path}: the bridge did not answer JSON")))?;
     if !value.is_object() {
         return Err(Error::Network(format!(

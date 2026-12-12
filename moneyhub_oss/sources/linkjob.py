@@ -156,8 +156,8 @@ class LinkWorker:
                                  (cipher.encrypt(access), item_id))
         info: dict = {}
         try:
-            info = plaid.parse_item(client.item(access))
-            accounts = client.accounts(access)
+            info = plaid.parse_item(client.item(access), item_id)
+            accounts = plaid.checked_accounts(client.accounts(access))
             self._state(rid, "syncing", message="Pulling your accounts")
             cur = store.cursor(item_id)
             changes = plaid.fetch_changes(client, access, cur, item_id)

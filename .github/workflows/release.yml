@@ -7,7 +7,7 @@
 #   Linux:  static musl binaries (OpenSSL and SQLite built in), built in Docker, x86_64 and aarch64
 #   macOS:  aarch64 and x86_64, built on an Apple silicon runner
 #   Image:  ghcr.io/ken-jee/plainbook:{X.Y.Z, X.Y, latest} for linux/amd64 and linux/arm64, from the same Linux binaries
-#   Release: plainbook-<target>.tar.gz, install.sh, install.ps1, compose.yaml, compose.password.yaml, SHA256SUMS
+#   Release: plainbook-<target>.tar.gz, install.sh, install.ps1, compose.yaml, compose.password.yaml, IMAGE_DIGEST, SHA256SUMS
 #   The image and the release files carry build-provenance attestations (gh attestation verify).
 #
 # A tag publishes only when it names the program's version and its commit is on main. A pre-release
@@ -34,8 +34,6 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
-      latest: ${{ steps.version.outputs.latest }}
-      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,22 +48,33 @@ jobs:
             echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; only commits on main are released"
             exit 1
           fi
-      - name: The version, and whether it becomes the latest release
+      - name: Read the program version
         id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
+        run: sed -n 's/^version = "\(.*\)"/version=\1/p' rust/crates/server/Cargo.toml >> "$GITHUB_OUTPUT"
+
+  suite:
+    name: Full suite on the release commit
+    runs-on: ubuntu-24.04
+    needs: [check]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install test tools
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/crates/server/Cargo.toml | head -n 1)
-          prerelease=false latest=true
-          case $version in *-*) prerelease=true latest=false ;; esac
-          current=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
-          current=${current#v}
-          if [ "$latest" = true ] && [ -n "$current" ]; then
-            newest=$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)
-            if [ "$newest" != "$version" ] || [ "$current" = "$version" ]; then latest=false; fi
-          fi
-          echo "version $version; latest release now: ${current:-none}; prerelease=$prerelease latest=$latest"
-          { echo "version=$version"; echo "prerelease=$prerelease"; echo "latest=$latest"; } >> "$GITHUB_OUTPUT"
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+          python3 -m venv .venv
+          .venv/bin/pip install -e '.[test]'
+          .venv/bin/python -m playwright install --with-deps chromium webkit
+      - name: Test this checkout
+        run: tools/test-all.sh
+      - name: Check Windows removal with fake Docker and WSL commands on Linux
+        run: pwsh -NoProfile -NonInteractive -File tests/install/windows.ps1
+      - name: Shell scripts
+        run: shellcheck -s sh -S warning install.sh tools/test-install.sh tools/test-compose.sh tools/release/*.sh tests/install/check.sh
 
   linux:
     name: Linux ${{ matrix.arch }}
@@ -181,9 +190,12 @@ jobs:
   publish:
     name: Publish the image and the release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [check, linux, macos, image-test]
+    needs: [check, suite, linux, macos, image-test]
     runs-on: ubuntu-24.04
     environment: release
+    concurrency:
+      group: plainbook-publication
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -193,8 +205,6 @@ jobs:
       IMAGE: ghcr.io/ken-jee/plainbook
       SOURCE: https://github.com/${{ github.repository }}
       VERSION: ${{ needs.check.outputs.version }}
-      LATEST: ${{ needs.check.outputs.latest }}
-      PRERELEASE: ${{ needs.check.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -203,15 +213,18 @@ jobs:
         with:
           merge-multiple: true
           path: dist
-      - name: Release files and checksums
+      - name: Collect release files
         run: |
           mkdir release
           cp dist/plainbook-*.tar.gz install.sh install.ps1 compose.yaml compose.password.yaml release/
           cd release
           set -- plainbook-*.tar.gz
           [ $# -eq 4 ] || { echo "expected 4 archives, got: $*"; exit 1; }
-          sha256sum plainbook-*.tar.gz install.sh install.ps1 compose.yaml compose.password.yaml > SHA256SUMS
-          cat SHA256SUMS
+      - name: Check for an earlier attempt
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release/publish.py prepare
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: arm64
@@ -220,11 +233,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Build and push the image (amd64 and arm64)
+      - name: Publish the image by digest only
+        if: steps.prepare.outputs.published == 'false'
         id: image
         run: |
-          set -- -t "$IMAGE:$VERSION"
-          if [ "$LATEST" = true ]; then set -- "$@" -t "$IMAGE:${VERSION%.*}" -t "$IMAGE:latest"; fi
           docker buildx build --platform linux/amd64,linux/arm64 --target prebuilt --build-context dist=dist \
             --label "org.opencontainers.image.source=$SOURCE" \
             --label "org.opencontainers.image.version=$VERSION" \
@@ -232,24 +244,26 @@ jobs:
             --annotation "index:org.opencontainers.image.source=$SOURCE" \
             --annotation "index:org.opencontainers.image.description=Plainbook, a private money app that runs on your own computer" \
             --annotation "index:org.opencontainers.image.licenses=AGPL-3.0-or-later" \
-            --metadata-file image.json "$@" --push .
+            --metadata-file image.json --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
           digest=$(jq -r '."containerimage.digest"' image.json)
           case $digest in sha256:*) ;; *) echo "no image digest in image.json"; exit 1 ;; esac
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest" > release/IMAGE_DIGEST
+          cd release
+          sha256sum plainbook-*.tar.gz install.sh install.ps1 compose.yaml compose.password.yaml IMAGE_DIGEST > SHA256SUMS
       - name: Attest the image
+        if: steps.prepare.outputs.published == 'false'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
       - name: Attest the release files
+        if: steps.prepare.outputs.published == 'false'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/*
-      - name: Publish the release
+      - name: Verify the release and update its aliases
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -- --verify-tag --title "Plainbook $GITHUB_REF_NAME" --generate-notes --latest="$LATEST"
-          if [ "$PRERELEASE" = true ]; then set -- "$@" --prerelease; fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$@" release/*
+        run: python3 tools/release/publish.py promote

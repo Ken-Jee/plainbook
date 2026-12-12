@@ -90,7 +90,7 @@ def run(binary):
             assert len(plan_keys) == len(plans)
             proc.terminate(); proc.wait(timeout=10)
             with sqlite3.connect(env['MONEYHUB_BANK_DB']) as db:
-                db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,name,merchant_name,pending,category_primary,updated_at) VALUES('plan-unmatched',?,?,'2030-06-14',999999,'Generated Plans 0','Generated Plans 0',0,'ENTERTAINMENT','2030-06-15')",(aid,iid))
+                db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,name,merchant_name,pending,category_primary,updated_at) VALUES('plan-unmatched',?,?,'2030-06-14',999999,'USD','Generated Plans 0','Generated Plans 0',0,'ENTERTAINMENT','2030-06-15')",(aid,iid))
             proc = start()
             assert api('GET','/api/transactions/plan-unmatched')['recurring'] is None
             original = api('GET','/api/transactions?limit=500')['items']
@@ -191,7 +191,7 @@ def run(binary):
                     generated.append((pending,posted,amount))
                     hub.execute("INSERT INTO txn_overrides(transaction_id,tags,note,updated_at) VALUES(?,?,'Pending note','2030-06-15')",(pending,json.dumps(['Pending tag'])))
                     for ident, is_pending in [(pending,1),(posted,0)]:
-                        db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,name,merchant_name,pending,pending_transaction_id,category_primary,updated_at) VALUES(?,?,?,'2030-06-15',?,'Scenario charge','Scenario charge',?,?,'FOOD_AND_DRINK','2030-06-15T12:00:00Z')",(ident,aid,iid,amount,is_pending,None if is_pending else pending))
+                        db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,name,merchant_name,pending,pending_transaction_id,category_primary,updated_at) VALUES(?,?,?,'2030-06-15',?,'USD','Scenario charge','Scenario charge',?,?,'FOOD_AND_DRINK','2030-06-15T12:00:00Z')",(ident,aid,iid,amount,is_pending,None if is_pending else pending))
                     rid = hub.execute("INSERT INTO receipts(created_at,updated_at,status,source,total_cents,store) VALUES('2030-06-15','2030-06-15','linked','test',?,'Scenario shop')",(amount,)).lastrowid
                     hub.execute("INSERT INTO receipt_links(receipt_id,transaction_id,state,created_at,updated_at) VALUES(?,?,'linked','2030-06-15','2030-06-15')",(rid,posted))
                     for ident in [pending,posted]:
@@ -217,8 +217,8 @@ def run(binary):
             proc.terminate(); proc.wait(timeout=10)
             with sqlite3.connect(env['MONEYHUB_BANK_DB']) as db, sqlite3.connect(root/'hub/hub.sqlite') as hub:
                 for case in range(601):
-                    db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,name,pending,updated_at) VALUES(?,?,?,'2030-06-14',?,'Bulk export',0,'2030-06-15')",(f'bulk-{case}',aid,iid,case+1))
-                db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,name,pending,pending_transaction_id,updated_at) VALUES('transition-posted',?,?,'2030-06-15',1001,'Receipt transition',0,'gone-pending','2030-06-15')",(aid,iid))
+                    db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,name,pending,updated_at) VALUES(?,?,?,'2030-06-14',?,'USD','Bulk export',0,'2030-06-15')",(f'bulk-{case}',aid,iid,case+1))
+                db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,name,pending,pending_transaction_id,updated_at) VALUES('transition-posted',?,?,'2030-06-15',1001,'USD','Receipt transition',0,'gone-pending','2030-06-15')",(aid,iid))
                 rid=hub.execute("INSERT INTO receipts(created_at,updated_at,status,source,total_cents,subtotal_cents,tax_cents,store,purchased_at) VALUES('2030-06-15','2030-06-15','pending_hint','test',1001,1001,0,'Synthetic shop','2030-06-15')").lastrowid
                 for line,(category,amount) in enumerate(zip(cats,[333,668]),1):
                     hub.execute("INSERT INTO receipt_items(receipt_id,line,description,line_cents,category,cat_source) VALUES(?,?,?,?,?,'line')",(rid,line,'Synthetic item',amount,category))

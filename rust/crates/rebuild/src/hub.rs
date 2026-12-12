@@ -39,10 +39,26 @@ pub fn bank_view(money: &Connection, hub: &Connection) -> Result<Vec<Value>, Err
     Ok(engine::apply_overlays(transactions(money)?, &merchants, &overrides, &rules, &tax, &HashMap::new()))
 }
 
+// Older file imports could label a foreign balance USD. Check both sides of the ledger.
+pub fn currency_exclusions(money: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    let mut query = money.prepare(
+        "SELECT account_id FROM balances WHERE currency IS NOT 'USD'
+         UNION SELECT account_id FROM transactions WHERE currency IS NOT 'USD'",
+    )?;
+    query.query_map([], |row| row.get(0))?.collect()
+}
+
 pub fn classified_accounts(money: &Connection, hub: &Connection) -> Result<Vec<Value>, Error> {
     let mut accounts = accounts(money)?;
+    let excluded = currency_exclusions(money)?;
     let classifications = rows(hub, "SELECT * FROM account_classifications", [])?;
     for a in &mut accounts {
+        if excluded.contains(a.s("account_id")) {
+            a["currency_excluded"] = json!(true);
+            for key in ["current_cents", "available_cents", "limit_cents"] {
+                a[key] = Value::Null;
+            }
+        }
         a["source_type"] = a.at("type").clone();
         a["source_subtype"] = a.at("subtype").clone();
         a["classification_source"] = json!("bank");
@@ -57,12 +73,13 @@ pub fn classified_accounts(money: &Connection, hub: &Connection) -> Result<Vec<V
 }
 
 fn accounts(money: &Connection) -> Result<Vec<Value>, Error> {
+    let order = crate::store::balance_order(money)?;
     let mask = if has_col(money, "accounts", "mask")? { "a.mask" } else { "NULL AS mask" };
     let sql = format!(
         "SELECT a.account_id, a.item_id, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask}, \
          b.current_cents, b.available_cents, b.limit_cents, b.currency, b.fetched_at FROM accounts a \
          LEFT JOIN items i ON i.item_id = a.item_id LEFT JOIN balances b ON b.account_id = a.account_id \
-         AND b.fetched_at = (SELECT MAX(fetched_at) FROM balances WHERE account_id = a.account_id) ORDER BY a.type, a.subtype, a.name"
+         AND b.fetched_at = (SELECT fetched_at FROM balances WHERE account_id = a.account_id ORDER BY {order} LIMIT 1) ORDER BY a.type, a.subtype, a.name"
     );
     rows(money, &sql, [])
 }
@@ -253,7 +270,10 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
     let merchants = keyed(rows(hub, "SELECT * FROM merchants", [])?, "merchant_key");
     let overrides = keyed(rows(hub, "SELECT * FROM txn_overrides", [])?, "transaction_id");
     let rules = rows(hub, "SELECT * FROM rules ORDER BY id", [])?;
+    let accounts = classified_accounts(money, hub)?;
+    let excluded: HashSet<_> = accounts.iter().filter(|a| a.t("currency_excluded")).map(|a| a.s("account_id")).collect();
     let mut raw = transactions(money)?;
+    raw.retain(|t| t.s("currency") == "USD" && !excluded.contains(t.s("account_id")));
     let bank = entries::Bank::view(&raw);
     let bank_amounts: FastIndexMap<String, Cents> = bank.iter().map(|b| (value_str(b.id), Cents(py::int_of(b.amount)))).collect();
     let entry_rows = rows(hub, "SELECT * FROM entries ORDER BY id", [])?;
@@ -279,7 +299,6 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
         }
     }
     let txns = engine::apply_splits(engine::apply_overlays(raw, &merchants, &overrides, &rules, &tax, &receipt_cats), &splits, &tax)?;
-    let accounts = classified_accounts(money, hub)?;
     let tv = tx::view(&txns);
     let merged = engine::merge_splits(&txns)?;
     let base = txns.as_ptr() as usize;
@@ -340,9 +359,11 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
         .map(|r| value_str(r.at("category"))));
     refs.extend(folders::live_category_refs(&fdata));
     let mut history: HashMap<String, Vec<Value>> = HashMap::new();
+    let snapshot = if has_col(money, "balances", "observed_at")? { "COALESCE(observed_at, fetched_at)" } else { "fetched_at" };
     for a in &accounts {
+        if a.t("currency_excluded") { continue; }
         let aid = value_str(a.at("account_id"));
-        let h = rows(money, "SELECT fetched_at, current_cents, available_cents, limit_cents FROM balances WHERE account_id=? ORDER BY fetched_at", [&aid])?;
+        let h = rows(money, &format!("SELECT {snapshot} AS fetched_at, current_cents, available_cents, limit_cents FROM balances WHERE account_id=? ORDER BY fetched_at, balances.fetched_at"), [&aid])?;
         history.insert(aid, h);
     }
     let all_splits: Vec<Value> = splits.values().flatten().cloned().collect();

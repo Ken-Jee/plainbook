@@ -135,10 +135,9 @@ impl Settings {
                 .unwrap_or(json!({"date":"date","amount":"amount","description":"description"})),
             preset: selected,
             account: option("account", "MONEYHUB_IMPORT_ACCOUNT")
-                .unwrap_or_else(|| "imported".into()),
+                .unwrap_or_default(),
             institution: option("name", "MONEYHUB_IMPORT_NAME"),
-            currency: option("currency", "MONEYHUB_IMPORT_CURRENCY")
-                .unwrap_or_else(|| "USD".into()),
+            currency: option("currency", "MONEYHUB_IMPORT_CURRENCY").unwrap_or_default(),
         })
     }
     pub fn parse(&self) -> Result<Value> {
@@ -179,7 +178,7 @@ impl Settings {
         let got = self.parse()?;
         let store = Store::open(bank_path)?;
         let started = crate::now();
-        let (counts, item) = load_file(&store, &got, &self.currency, self.institution.as_deref())?;
+        let (counts, item) = load_file(&store, &got, got.s("currency"), self.institution.as_deref())?;
         store.record_run(&item, &started, true, Some(&counts), None)?;
         Ok(counts)
     }

@@ -218,6 +218,44 @@ class BudgetMaths(unittest.TestCase):
               txn(date(2030, 5, 30), -7000, "B", "dining")]
         self.assertEqual(engine.spent_by_category(tx, "2030-06"), {"dining": 3500, "debt.loan": 12000})
 
+    def test_nested_budgets_count_each_split_and_refund_once(self):
+        budgets = [{"category": c, "month_from": "2030-06", "amount_cents": 10000}
+                   for c in ("dining", "dining.coffee")]
+        coffee = txn(AS_OF, -425, "Coffee", "dining.coffee")
+        plan = engine.plan_month([coffee], budgets, "2030-06")
+        self.assertEqual((plan["spent_all_cents"], plan["spent_cents"], plan["left_cents"]), (425, 425, 19575))
+        self.assertEqual(plan["overlaps"], [{"parent": "dining", "child": "dining.coffee"}])
+        split = [dict(coffee, role="superseded"), dict(coffee, amount_cents=-300),
+                 txn(AS_OF, -125, "Food"), txn(AS_OF, 50, "Refund", "dining.coffee")]
+        tax = engine.Taxonomy.default()
+        tax.nodes["dining.coffee"]["parent_id"] = None
+        self.assertEqual(engine.plan_month(split, budgets, "2030-06", tax)["overlaps"], [])
+        tax.nodes["dining.coffee"]["parent_id"] = "dining"
+        plan = engine.plan_month(split, budgets, "2030-06", tax)
+        self.assertEqual([(r["category"], r["spent_cents"]) for r in plan["rows"]],
+                         [("dining", 125), ("dining.coffee", 250)])
+        self.assertEqual(plan["spent_cents"], plan["spent_all_cents"])
+        self.assertEqual(plan["unplanned"], [])
+
+    def test_rollover_uses_the_prior_limit_after_a_gap(self):
+        budgets = [{"category": "dining", "month_from": "2030-01", "amount_cents": 10000},
+                   {"category": "dining", "month_from": "2030-04", "amount_cents": 20000}]
+        tx = [txn(date(2030, 1, 1), -15000, "Food")]
+        self.assertEqual(engine.plan_month(tx, budgets, "2030-04")["carried_cents"], 10000)
+        self.assertEqual(engine.plan_month(tx, budgets[1:], "2030-01")["spent_all_cents"], 15000)
+
+    def test_rollover_tracks_the_previous_close_for_two_years_and_corrections(self):
+        budgets = [{"category": "dining", "month_from": "2030-01", "amount_cents": 10000}]
+        tx = [txn(date(2030 + i // 12, 1 + i % 12, 2), -9900, "Food") for i in range(25)]
+        for i, t in enumerate(tx):
+            plan = engine.plan_month(tx, budgets, t["date"][:7])
+            self.assertEqual((plan["carried_cents"], plan["left_cents"]), (100 * i, 100 * (i + 1)))
+        tx[0]["amount_cents"] = -9950
+        self.assertEqual(engine.plan_month(tx, budgets, "2032-01")["carried_cents"], 2350)
+        budgets += [dict(budgets[0], month_from="2031-10", rollover=0),
+                    dict(budgets[0], month_from="2031-11")]
+        self.assertEqual(engine.plan_month(tx, budgets, "2032-01")["carried_cents"], 200)
+
     def test_rollover_carries_unspent_capped_at_plan(self):
         tx = [txn(date(2030, 4, 10), -10000, "A", "dining"), txn(date(2030, 5, 10), -5000, "B", "dining")]
         p = engine.plan_month(tx, self.budgets(), "2030-06")
@@ -271,6 +309,42 @@ class CashAndSafe(unittest.TestCase):
         tx = [txn(AS_OF, -2000, "Buy")]
         hist = engine.daily_balances(50000, tx, AS_OF, days=2, credit=True)
         self.assertEqual(hist[0][1], 48000)
+
+    def test_missing_balance_is_distinct_from_an_excluded_currency(self):
+        accounts = [{"account_id": "missing", "type": "depository", "currency": None, "current_cents": None},
+                    {"account_id": "unknown", "type": "depository", "currency": None, "current_cents": 1000},
+                    {"account_id": "euro", "type": "depository", "currency": "EUR", "current_cents": None,
+                     "currency_excluded": True}]
+        net = engine.net_worth(accounts)
+        self.assertEqual(net["total_cents"], 0)
+        self.assertEqual([e["reasons"] for e in net["exclusions"]],
+                         [["balance_unavailable"], ["unsupported_currency"], ["unsupported_currency"]])
+
+    def test_only_dollar_accounts_contribute_to_checking_and_net_worth(self):
+        accounts = [{"account_id": str(code), "type": "depository", "subtype": "checking",
+                     "current_cents": 10000, "available_cents": 9000, "currency": code}
+                    for code in ("USD", "EUR", None, "ZZZ")]
+        self.assertEqual(engine.net_worth(accounts)["total_cents"], 10000)
+        self.assertEqual(engine.checking_balance(accounts, [])["posted_cents"], 10000)
+        self.assertEqual(engine.safe_to_spend(accounts, [], AS_OF)["available_cents"], 9000)
+
+    def test_incomplete_checking_keeps_only_known_dollar_contributors(self):
+        def checking(key, code, cents):
+            return {"account_id": key, "type": "depository", "subtype": "checking",
+                    "currency": code, "current_cents": cents}
+
+        accounts = [checking("known", "USD", 3000), checking("missing", "USD", None),
+                    checking("euro", "EUR", 2000)]
+        balance = engine.checking_balance(accounts, [])
+        self.assertEqual(balance["excluded_account_ids"], ["missing", "euro"])
+        self.assertEqual(balance["available_cents"], 3000)
+        for projection in (None, {"occurrences": []}):
+            safe = engine.safe_to_spend(accounts, [], AS_OF, projection=projection)
+            self.assertEqual(safe["account_ids"], ["known"])
+            self.assertEqual(safe["excluded_account_ids"], ["missing", "euro"])
+            self.assertEqual(safe["known_safe_cents"], 3000)
+            self.assertIsNone(safe["safe_cents"])
+            self.assertFalse(safe["complete"])
 
     def test_safe_to_spend_uses_available_and_bills_before_payday(self):
         accounts = [{"account_id": "c", "type": "depository", "subtype": "checking", "current_cents": 100000, "available_cents": 90000},
@@ -392,6 +466,21 @@ if __name__ == "__main__":
 
 
 class CheckingBalance(unittest.TestCase):
+    def test_safe_and_balance_use_only_checking(self):
+        savings = {"account_id": "s", "type": "depository", "subtype": "savings", "current_cents": 200000}
+        checking = dict(savings, account_id="c", subtype="checking", current_cents=3000)
+        for accounts, expected in [([savings], None), ([], None), ([savings, checking], 3000)]:
+            for projection in (None, {"occurrences": []}):
+                safe = engine.safe_to_spend(accounts, [], AS_OF, projection=projection)
+                self.assertEqual(safe["safe_cents"], expected)
+                self.assertEqual(safe["complete"], expected is not None)
+                self.assertEqual(safe["account_ids"], [] if expected is None else ["c"])
+                self.assertIn("checking", safe["basis"])
+                balance = engine.checking_balance(accounts, [])
+                self.assertEqual(balance["available_cents"], safe["available_cents"])
+                self.assertEqual([a["account_id"] for a in balance["accounts"]], safe["account_ids"])
+                self.assertEqual(balance["complete"], safe["complete"])
+
     def test_available_posted_pending(self):
         accts = [{"account_id": "c1", "type": "depository", "subtype": "checking", "name": "A", "current_cents": 10000, "available_cents": 9000},
                  {"account_id": "c2", "type": "depository", "subtype": "checking", "name": "B", "current_cents": 500, "available_cents": None},

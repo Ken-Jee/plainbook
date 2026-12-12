@@ -601,41 +601,59 @@ def budget_for(budgets: list[dict], category: str, month: str) -> dict | None:
     for b in budgets:
         if b["category"] == category and b["month_from"] <= month and (best is None or b["month_from"] > best["month_from"]):
             best = b
-    return best
+    return None if best and best.get("removed") else best
 
 
-def plan_month(txns: list[dict], budgets: list[dict], month: str, tax: Taxonomy | None = None, depth: int = 12) -> dict:
+def plan_month(txns: list[dict], budgets: list[dict], month: str, tax: Taxonomy | None = None) -> dict:
     tax = tax or Taxonomy.default()
-    cats = sorted({b["category"] for b in budgets})
-    chain = [month]
-    for _ in range(depth):
-        chain.append(prev_month(chain[-1]))
-    chain.reverse()
-    carry: dict[str, int] = defaultdict(int)
-    rows = []
-    for m in chain:
-        spent = rollup(spent_by_category(txns, m, tax), tax)
-        rows = []
-        new_carry: dict[str, int] = defaultdict(int)
-        for c in cats:
-            b = budget_for(budgets, c, m)
-            if not b:
-                continue
-            planned = b["amount_cents"]
-            carried = carry[c] if b.get("rollover", 1) else 0
-            s = spent.get(c, 0)
-            left = planned + carried - s
-            rows.append({"category": c, "label": tax.label(c), "path": tax.path(c), "role": tax.plan_role(c),
-                         "planned_cents": planned, "carried_cents": carried, "spent_cents": s, "left_cents": left,
-                         "rollover": bool(b.get("rollover", 1))})
-            new_carry[c] = min(max(0, left), planned) if b.get("rollover", 1) else 0
-        carry = new_carry
-    leaf_all = spent_by_category(txns, month, tax)
-    budgeted = {r["category"] for r in rows}
+    first = min([month] + [b["month_from"] for b in budgets])
+    changes = defaultdict(list)
+    spending = defaultdict(lambda: defaultdict(int))
+    for b in budgets:
+        if b["month_from"] <= month:
+            changes[b["month_from"]].append(b)
+    for t in txns:
+        m = month_of(t["date"])
+        if first <= m <= month and is_spend(t):
+            spending[m][t["category"]] -= t["amount_cents"]
+
+    active, carry = {}, {}
+    rows, overlaps = [], []
     unplanned_leaf: dict[str, int] = defaultdict(int)
-    for c, v in leaf_all.items():
-        if not any(a in budgeted for a in tax.ancestors(c)):
-            unplanned_leaf[tax.ancestors(c)[1] if len(tax.ancestors(c)) > 1 else c] += v
+    previous = None
+    for m in sorted(changes.keys() | spending.keys() | {month}):
+        # A single empty month fills each rolling budget to its cap.
+        if previous and previous != prev_month(m):
+            carry = {c: b["amount_cents"] for c, b in active.items() if b.get("rollover", 1)}
+        previous = m
+        for b in changes[m]:
+            if b.get("removed"):
+                active.pop(b["category"], None)
+                carry.pop(b["category"], None)
+            else:
+                active[b["category"]] = b
+        spent = defaultdict(int)
+        for c, value in spending[m].items():
+            path = tax.ancestors(c) or [c]
+            match = next((a for a in reversed(path) if a in active), None)
+            if match is not None:
+                spent[match] += value
+            elif m == month:
+                unplanned_leaf[path[1] if len(path) > 1 else c] += value
+        for c in sorted(active):
+            b = active[c]
+            planned = b["amount_cents"]
+            ro = bool(b.get("rollover", 1))
+            carried = carry.get(c, 0) if ro else 0
+            left = planned + carried - spent[c]
+            carry[c] = min(max(0, left), planned) if ro else 0
+            if m == month:
+                parent = next((a for a in reversed(tax.ancestors(c)) if a != c and a in active), None)
+                if parent is not None:
+                    overlaps.append({"parent": parent, "child": c})
+                rows.append({"category": c, "label": tax.label(c), "path": tax.path(c), "role": tax.plan_role(c),
+                             "planned_cents": planned, "carried_cents": carried, "spent_cents": spent[c],
+                             "left_cents": left, "rollover": ro})
     unplanned = [{"category": c, "label": tax.label(c), "spent_cents": v}
                  for c, v in sorted(unplanned_leaf.items(), key=lambda kv: -kv[1]) if v > 0]
     planned = sum(r["planned_cents"] for r in rows)
@@ -643,7 +661,7 @@ def plan_month(txns: list[dict], budgets: list[dict], month: str, tax: Taxonomy 
     spent = sum(r["spent_cents"] for r in rows)
     return {"month": month, "rows": rows, "unplanned": unplanned, "planned_cents": planned, "carried_cents": carried,
             "spent_cents": spent, "left_cents": planned + carried - spent,
-            "spent_all_cents": sum(leaf_all.values())}
+            "spent_all_cents": sum(spending[month].values()), "overlaps": overlaps}
 
 
 def suggest_budgets(txns: list[dict], as_of: date, tax: Taxonomy | None = None, months: int = 3) -> list[dict]:
@@ -1001,14 +1019,36 @@ def _rule_ok(r: dict) -> bool:
         return False
 
 
+def _dollar_account(account: dict) -> bool:
+    return not account.get("currency_excluded") and account.get("currency", "USD") == "USD"
+
+
+def _has_dollar_balance(account: dict) -> bool:
+    return _dollar_account(account) and account.get("current_cents") is not None
+
+
+def _checking_accounts(accounts: list[dict]) -> list[dict]:
+    return [a for a in accounts if a["type"] == "depository" and a.get("subtype") == "checking"]
+
+
+def _safe_totals(checking: list[dict], available: int, bills: int, estimates: int) -> dict:
+    ids = [a["account_id"] for a in checking if _has_dollar_balance(a)]
+    excluded = [a["account_id"] for a in checking if not _has_dollar_balance(a)]
+    complete = bool(ids) and not excluded
+    basis = "available balance on checking, minus every bill expected before the next payday"
+    if estimates:
+        basis += " (incl. estimates from your list)"
+    return {"account_ids": ids, "excluded_account_ids": excluded, "complete": complete,
+            "known_safe_cents": available - bills, "safe_cents": available - bills if complete else None,
+            "available_cents": available, "bills_cents": bills, "basis": basis if checking else "no checking account"}
+
+
 def safe_to_spend(accounts: list[dict], recurring: list[dict], as_of: date, manual_bills: list[dict] | None = None,
                   payday_hint: date | None = None, projection: dict | None = None, next_payday: date | None = None,
                   payday_source: str | None = None) -> dict:
-    checking = [a for a in accounts if a["type"] == "depository" and (a.get("subtype") or "") == "checking"]
-    if not checking:
-        checking = [a for a in accounts if a["type"] == "depository"]
-    available = sum((a.get("available_cents") if a.get("available_cents") is not None else a.get("current_cents") or 0)
-                    for a in checking)
+    checking = _checking_accounts(accounts)
+    available = sum((a["available_cents"] if a.get("available_cents") is not None else a["current_cents"])
+                    for a in checking if _has_dollar_balance(a))
     incomes = [r for r in recurring if r["kind"] == "income" and r["active"] and r["next_expected"]]
     incomes.sort(key=lambda r: -r["typical_cents"])
     payday = _parse(incomes[0]["next_expected"]) if incomes else payday_hint
@@ -1025,7 +1065,7 @@ def safe_to_spend(accounts: list[dict], recurring: list[dict], as_of: date, manu
     by_id = {a["account_id"]: a for a in accounts}
     checking_ids = {a["account_id"] for a in checking}
     left = {aid: max(0, (a.get("available_cents") if a.get("available_cents") is not None else a.get("current_cents") or 0))
-            for aid, a in by_id.items() if a["type"] == "depository" and aid not in checking_ids}
+            for aid, a in by_id.items() if a["type"] == "depository" and aid not in checking_ids and _dollar_account(a)}
     items = []
     for r in sorted(due, key=lambda r: r["next_expected"]):
         full = r["typical_cents"]
@@ -1065,16 +1105,13 @@ def safe_to_spend(accounts: list[dict], recurring: list[dict], as_of: date, manu
     items.sort(key=lambda x: x["date"])
     bills = sum(x["amount_cents"] for x in items)
     return {
-        "safe_cents": available - bills,
-        "available_cents": available,
-        "bills_cents": bills,
+        **_safe_totals(checking, available, bills, estimates),
         "bills_count": len(items),
         "estimates": estimates,
         "until": horizon.isoformat(),
         "payday_known": payday is not None,
         "payday_source": "deposits" if incomes else ("calendar" if payday_hint else None),
         "bills": items,
-        "basis": "available balance on checking, minus every bill expected before the next payday" + (" (incl. estimates from your list)" if estimates else ""),
     }
 
 
@@ -1114,7 +1151,7 @@ def _safe_from_projection(accounts: list[dict], projection: dict, as_of: date,
     by_id = {a["account_id"]: a for a in accounts}
     checking_ids = {a["account_id"] for a in checking}
     left = {aid: max(0, (a.get("available_cents") if a.get("available_cents") is not None else a.get("current_cents") or 0))
-            for aid, a in by_id.items() if a["type"] == "depository" and aid not in checking_ids}
+            for aid, a in by_id.items() if a["type"] == "depository" and aid not in checking_ids and _dollar_account(a)}
     items, estimates = [], 0
     for o in projection["occurrences"]:
         if not _safe_due(o, as_of, window):
@@ -1141,20 +1178,20 @@ def _safe_from_projection(accounts: list[dict], projection: dict, as_of: date,
     items.sort(key=lambda x: x["date"])
     bills = sum(x["amount_cents"] for x in items)
     return {
-        "safe_cents": available - bills, "available_cents": available, "bills_cents": bills, "bills_count": len(items),
+        **_safe_totals(checking, available, bills, estimates), "bills_count": len(items),
         "estimates": estimates, "until": horizon.isoformat(), "payday_known": payday is not None,
         "payday_source": payday_source, "bills": items,
-        "basis": "available balance on checking, minus every bill expected before the next payday" + (" (incl. estimates from your list)" if estimates else ""),
     }
 
 
 def checking_balance(accounts: list[dict], txns: list[dict]) -> dict:
-    checking = [a for a in accounts if a["type"] == "depository" and (a.get("subtype") or "") == "checking"] \
-        or [a for a in accounts if a["type"] == "depository"]
+    accounts = _checking_accounts(accounts)
+    excluded = [a["account_id"] for a in accounts if not _has_dollar_balance(a)]
+    checking = [a for a in accounts if _has_dollar_balance(a)]
     ids = {a["account_id"] for a in checking}
     pend: dict[str, list[int]] = defaultdict(list)
     for t in txns:
-        if t.get("pending") and t.get("account_id") in ids:
+        if t.get("pending") and t.get("account_id") in ids and t.get("currency", "USD") == "USD":
             pend[t["account_id"]].append(t["amount_cents"])
     rows = []
     for a in checking:
@@ -1164,7 +1201,7 @@ def checking_balance(accounts: list[dict], txns: list[dict]) -> dict:
                      "posted_cents": posted, "pending_cents": sum(pend[a["account_id"]]), "pending_count": len(pend[a["account_id"]])})
     return {"available_cents": sum(r["available_cents"] for r in rows), "posted_cents": sum(r["posted_cents"] for r in rows),
             "pending_cents": sum(r["pending_cents"] for r in rows), "pending_count": sum(r["pending_count"] for r in rows),
-            "accounts": rows,
+            "accounts": rows, "complete": bool(rows) and not excluded, "excluded_account_ids": excluded,
             "basis": "checking accounts: available is the bank's figure (what safe to spend starts from); posted is the current balance; "
                      "pending is the charges (−) and deposits (+) the bank still lists as pending"}
 
@@ -1260,7 +1297,7 @@ def _bills_on_total(iso: str, items: list[dict], safe: dict) -> dict:
         elif x["statement"]:
             extra += x["amount_cents"] - counted[k]
     return {"date": iso, "bills": items, "total_cents": sum(x["amount_cents"] for x in items if not x["card"]),
-            "cash_after_cents": cash_after(safe, iso) - extra if items else None, "estimate": any(x["estimate"] or x["variable"] for x in items),
+            "cash_after_cents": cash_after(safe, iso) - extra if items and safe.get("complete", True) else None, "estimate": any(x["estimate"] or x["variable"] for x in items),
             "basis": "available on checking, minus every bill expected up to that day (the safe-to-spend list), minus these"}
 
 
@@ -1312,13 +1349,24 @@ def unusual_charges(txns: list[dict], ts_nodes: dict, recurring: list[dict], sin
 
 
 def net_worth(accounts: list[dict]) -> dict:
+    excluded = [a for a in accounts if not _dollar_account(a)]
+    if excluded:
+        accounts = [a for a in accounts if _dollar_account(a)]
     cash = sum(a.get("current_cents") or 0 for a in accounts if a["type"] == "depository")
     cards = sum(a.get("current_cents") or 0 for a in accounts if a["type"] == "credit")
     investments = sum(a.get("current_cents") or 0 for a in accounts if a["type"] == "investment")
     loans = sum(a.get("current_cents") or 0 for a in accounts if a["type"] == "loan")
-    return {"cash_cents": cash, "cards_cents": cards, "bank_cents": cash - cards, "investments_cents": investments,
+    result = {"cash_cents": cash, "cards_cents": cards, "bank_cents": cash - cards, "investments_cents": investments,
             "loans_cents": loans, "assets_cents": cash + investments, "liabilities_cents": cards + loans,
             "total_cents": cash + investments - cards - loans}
+    if excluded:
+        reasons = []
+        for a in excluded:
+            missing = a.get("current_cents") is None and not a.get("currency_excluded")
+            reasons.append({"account_id": a.get("account_id"),
+                            "reasons": ["balance_unavailable" if missing else "unsupported_currency"]})
+        result.update(complete=False, excluded_account_ids=[a.get("account_id") for a in excluded], exclusions=reasons)
+    return result
 
 
 def utilization(accounts: list[dict]) -> dict:
@@ -1356,7 +1404,7 @@ def insights(txns: list[dict], recurring: list[dict], accounts: list[dict], as_o
     out = []
     cur, day = ts["current"], as_of.day
     if safe:
-        if safe["bills_count"]:
+        if safe.get("complete", True) and safe["bills_count"]:
             n, after = safe["bills_count"], safe["safe_cents"]
             out.append({"kind": "cash", "title": f"{_fmt(after)} left after bills" if after >= 0 else f"{_fmt(-after)} short for bills",
                         "text": f"{n} bill{'s' if n > 1 else ''} ({_fmt(safe['bills_cents'])}) come out before "
@@ -1663,7 +1711,7 @@ def reconcile(txns: list[dict], accounts: list[dict], tax: Taxonomy, as_of: date
         payees = [((b.get("merchant") or "").strip().lower(), b.get("orig_date") or b.get("date")) for b in safe["bills"]]
         same_payee = len(payees) - len(set(payees))
         ok = len(keys) == len(set(keys)) and sum(b["amount_cents"] for b in safe["bills"]) == safe["bills_cents"] \
-            and safe["available_cents"] - safe["bills_cents"] == safe["safe_cents"] and double == 0 and same_payee == 0
+            and safe["available_cents"] - safe["bills_cents"] == safe.get("known_safe_cents", safe["safe_cents"]) and double == 0 and same_payee == 0
         checks.append({"id": "safe", "label": "Safe to spend adds up", "ok": ok,
                        "detail": f"{len(keys)} bills, {len(keys) - len(set(keys))} duplicate keys, {double} already charged this cycle, {same_payee} payees listed twice",
                        "basis": "available − bills = safe; no bill counted twice, including one whose charge is already pending or posted"})

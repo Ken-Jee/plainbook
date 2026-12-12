@@ -164,7 +164,7 @@ def run(binary):
             api('PUT','/api/push/prefs',{'low_balance':False,'large_charge':True,'large_charge_cents':10000})
             clear_events(); bank('DELETE FROM transactions')
             def charge(id, amount=10000, pending=0, primary='FOOD_AND_DRINK'):
-                bank("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,name,merchant_name,pending,category_primary,category_detailed,updated_at) SELECT ?,account_id,item_id,'2030-06-15',?,'Synthetic Charge','Synthetic Charge',?,?,?,'2030-06-15T12:00:00Z' FROM accounts WHERE account_id=?",(id,amount,pending,primary,primary+'_OTHER',account['account_id']))
+                bank("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,name,merchant_name,pending,category_primary,category_detailed,updated_at) SELECT ?,account_id,item_id,'2030-06-15',?,'USD','Synthetic Charge','Synthetic Charge',?,?,?,'2030-06-15T12:00:00Z' FROM accounts WHERE account_id=?",(id,amount,pending,primary,primary+'_OTHER',account['account_id']))
             charge('pending',pending=1); charge('transfer',primary='TRANSFER_OUT'); charge('refund',amount=-20000); charge('below',amount=9999)
             assert tick()['queued']['queued'] == 0
             charge('exact')

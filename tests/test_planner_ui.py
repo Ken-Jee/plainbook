@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import unittest
 
-from tests.test_browser_ux import _Server, _available, _launch, money0
+from tests.test_browser_ux import NOTICE, _Server, _available, _launch, money0
+from tests.test_subs_ui import _SubsServer
 
 try:
     from playwright.sync_api import sync_playwright
@@ -611,6 +612,83 @@ class _Planner:
                     self.api("PATCH", f"/api/pay-series/{x['pay_id']}", {"active": False})
             self.api("POST", "/api/pay-series", {"series_key": pay["key"], "active": True})
             self.hub._bump()
+
+
+@unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
+class MoneyEntryChromium(_SubsServer):
+    def check_amount(self, page, field, submit, endpoint):
+        writes = []
+        page.on("request", lambda r: writes.append(r.post_data_json) if r.url.endswith(endpoint) and r.method == "POST" else None)
+        for raw in ("12,34", "123abc", "1.234,56", "1,2,345", "12.345", "1 23", "1e3", "90071992547409.92"):
+            field.fill(raw)
+            submit.click()
+            self.assertIn("1,234.56", page.locator(NOTICE).first.inner_text(timeout=3000), raw)
+            self.assertEqual(writes, [], raw)
+        field.fill("1,234.56")
+        with page.expect_response(lambda r: r.url.endswith(endpoint) and r.request.method == "POST") as sent:
+            submit.click()
+        self.assertTrue(sent.value.ok, sent.value.text())
+        self.assertEqual(len(writes), 1)
+        return writes[0]
+
+    def test_add_pay_rejects_unclear_amounts_before_writing(self):
+        with sync_playwright() as pw:
+            browser, _, page, errors = self.page(pw)
+            page.goto(self.base + "/" + PLAN)
+            for action in ("adjust", "pick-pay", "add-pay"):
+                page.click(f"[data-sheet={action}]")
+            page.fill("#ap-date", "2030-06-26")
+            body = self.check_amount(page, page.locator("#ap-amt"), page.locator("[data-addpay] button[type=submit]"), "/api/pay-series")
+            self.assertEqual(body["amount_cents"], 123456)
+            self.assertEqual(errors, [])
+            browser.close()
+
+    def test_edit_pay_rejects_unclear_amounts_before_writing(self):
+        with sync_playwright() as pw:
+            browser, _, page, errors = self.page(pw)
+            page.goto(self.base + "/" + PLAN)
+            page.locator(".pcol-pay .amt-edit:not([data-amt='123456'])").first.click(timeout=5000)
+            form = page.locator("[data-edit-form]")
+            body = self.check_amount(page, form.locator("[name=amt]"), form.locator("[data-k=save]"), "/api/series-rules")
+            self.assertEqual((body["field"], body["value"]), ("amount", 123456))
+            self.assertEqual(errors, [])
+            browser.close()
+
+    def test_subscription_rejects_unclear_amounts_before_writing(self):
+        with sync_playwright() as pw:
+            browser, _, page, errors = self.page(pw)
+            page.goto(self.base + "/#/recurring?view=subs")
+            row = page.locator("[data-csub]", has_text="Paperwing")
+            row.locator("[data-yn='1']").click(timeout=5000)
+            body = self.check_amount(page, row.locator("[data-amt]"), page.locator("[data-act=subs-save]"), "/api/subscriptions/confirm")
+            self.assertEqual(body["items"][0]["amount_cents"], 123456)
+            self.assertEqual(errors, [])
+            browser.close()
+
+    def test_edit_rollover_preserves_cents_and_removal_uses_the_selected_month(self):
+        with sync_playwright() as pw:
+            browser, _, page, errors = self.page(pw)
+            for month, amount in [("2030-03", 12345), ("2030-06", 12355)]:
+                self.api("PUT", "/api/plan", {"month_from": month, "amount_cents": amount, "category": "dining"})
+                page.goto(self.base + "/#/spending?view=plan&month=" + month)
+                page.click(f".plan-row[data-cat=dining][data-month='{month}']", timeout=5000)
+                page.uncheck("#roll")
+                with page.expect_request(lambda r: r.method == "PUT" and r.url.endswith("/api/plan")) as sent:
+                    page.click("#cat-form button[type=submit]")
+                self.assertEqual(sent.value.post_data_json["amount_cents"], amount)
+                self.assertFalse(sent.value.post_data_json["rollover"])
+                page.wait_for_selector("#cat-form", state="detached")
+            self.api("PUT", "/api/plan", {"month_from": "2030-03", "amount_cents": 500, "category": "dining.coffee"})
+            page.goto(self.base + "/#/spending?view=plan&month=2030-03")
+            page.wait_for_selector("text=Overlapping budgets", timeout=5000)
+            page.click(".plan-row[data-cat=dining][data-month='2030-03']")
+            with page.expect_response(lambda r: r.request.method == "DELETE" and "/api/plan/" in r.url) as removed:
+                page.click("[data-act=del-budget]")
+            self.assertTrue(removed.value.url.endswith("/api/plan/dining?month=2030-03"))
+            self.assertEqual([r["category"] for r in self.api("GET", "/api/plan", query={"month": "2030-03"})["rows"]], ["dining.coffee"])
+            self.assertEqual(self.api("GET", "/api/plan", query={"month": "2030-06"})["rows"][0]["planned_cents"], 12355)
+            self.assertEqual(errors, [])
+            browser.close()
 
 
 @unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")

@@ -45,6 +45,24 @@ def run(binary, browser=False):
 
         proc = start()
         try:
+            def plan(month):
+                return api("GET", "/api/plan?month=2030-" + month)
+
+            for month, amount in [("01", 10000), ("03", 20000), ("07", 30000)]:
+                api("PUT", "/api/plan", {"category": "dining", "month_from": "2030-" + month, "amount_cents": amount})
+            before = plan("02")
+            assert api("DELETE", "/api/plan/dining?month=2030-03")["deleted"] == 1
+            assert plan("02") == before
+            assert not plan("03")["rows"] and not plan("06")["has_plan"]
+            assert not api("GET", "/api/home")["month"]["has_plan"]
+            assert (plan("07")["planned_cents"], plan("07")["carried_cents"]) == (30000, 0)
+            assert api("DELETE", "/api/plan/dining?month=2030-03")["deleted"] == 0
+            api("PUT", "/api/plan", {"category": "dining", "month_from": "2030-03", "amount_cents": 0})
+            assert plan("03")["rows"][0]["planned_cents"] == 0
+            assert api("DELETE", "/api/plan/dining?month=2030-05")["deleted"] == 1
+            assert plan("04")["has_plan"] and not plan("05")["has_plan"]
+            assert plan("07")["planned_cents"] == 30000
+
             token = api("POST", "/api/agents/tokens", {"label": "Synthetic money paths", "scopes": [{"data_type": k, "mode": "read", "redaction": "full"} for k in ["accounts", "balances"]] + [{"data_type": "views", "mode": "write"}]})["token"]
             layout = {"version": 1, "pages": [{"id": "money", "title": "Money", "cards": [{"id": "net", "title": "Net worth", "widget": "stat", "query": {"source": "balances"}}]}]}
             result = api("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "set_view", "arguments": {"id": "money", "layout": layout}}}, token)["result"]
@@ -93,7 +111,15 @@ def run(binary, browser=False):
                 excluded = {a for a, (k, _, b, _) in expected.items() if k not in ["depository", "investment", "credit", "loan"] or b is None}
                 assert set(nw["excluded_account_ids"]) == excluded
                 assert nw["complete"] == (not excluded)
-                home = api("GET", "/api/home")["net_worth"]
+                dashboard = api("GET", "/api/home")
+                home = dashboard["net_worth"]
+                safe, balance = dashboard["safe"], dashboard["balance"]
+                contributing = {aid for aid, (k, st, b, _) in expected.items() if k == "depository" and st == "checking" and b is not None}
+                assert set(safe["account_ids"]) == {row["account_id"] for row in balance["accounts"]} == contributing
+                assert safe["available_cents"] == balance["available_cents"]
+                if not contributing:
+                    assert not balance["complete"] and not safe["complete"] and safe["safe_cents"] is None
+                    assert api("GET", "/api/planner")["current"]["safe_cents"] is None
                 for key in ["total_cents", "assets_cents", "liabilities_cents", "complete", "exclusions"]:
                     assert home[key] == nw[key]
                 cli = json.loads(subprocess.check_output([binary, "short", "bal", "--json"], env=env))

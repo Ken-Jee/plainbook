@@ -206,6 +206,36 @@ class ReadApi(ServerCase):
         self.assertGreater(g[0]["target_cents"], 100000)
 
 
+class BudgetHistory(ServerCase):
+    def test_removing_from_march_keeps_previous_and_later_versions(self):
+        def put(month, amount):
+            self.assertEqual(self.req("PUT", "/api/plan", {"category": "dining", "month_from": "2030-" + month,
+                                                         "amount_cents": amount})[0], 200)
+
+        def plan(month):
+            return self.req("GET", "/api/plan?month=2030-" + month)[1]
+
+        for month, amount in [("01", 10000), ("03", 20000), ("07", 30000)]:
+            put(month, amount)
+        before = plan("02")
+        self.assertEqual(self.req("DELETE", "/api/plan/dining?month=2030-03")[1]["deleted"], 1)
+        self.assertEqual(plan("02"), before)
+        self.assertEqual(plan("03")["rows"], [])
+        self.assertFalse(plan("06")["has_plan"])
+        self.assertFalse(self.req("GET", "/api/home")[1]["month"]["has_plan"])
+        self.assertEqual((plan("07")["planned_cents"], plan("07")["carried_cents"]), (30000, 0))
+        self.assertEqual(self.req("DELETE", "/api/plan/dining?month=2030-03")[1]["deleted"], 0)
+        self.assertEqual(self.req("DELETE", "/api/plan/dining?month=2030-13")[0], 400)
+        put("02", 12345)
+        self.assertEqual(plan("03")["rows"], [])
+        put("03", 0)
+        self.assertEqual(plan("03")["rows"][0]["planned_cents"], 0)
+        self.assertEqual(self.req("DELETE", "/api/plan/dining?month=2030-05")[1]["deleted"], 1)
+        self.assertTrue(plan("04")["has_plan"])
+        self.assertFalse(plan("05")["has_plan"])
+        self.assertEqual(plan("07")["planned_cents"], 30000)
+
+
 class WriteApi(ServerCase):
     def tearDown(self):
         self.assertEqual(self.money_db.read_bytes(), self.money_sha, "money store changed")

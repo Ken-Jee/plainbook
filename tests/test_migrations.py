@@ -31,6 +31,24 @@ class MigrationRunner(unittest.TestCase):
         conn.execute("INSERT INTO budgets(category, month_from, amount_cents) VALUES('groceries', '2030-01', 40000)")
         return db, conn
 
+    def test_budget_history_matches_the_native_upgrade(self):
+        sql = Path(__file__).resolve().parents[1] / "rust/crates/hub-store/src/migrations/023.sql"
+        self.assertEqual(migrations.BUDGET_HISTORY.strip(), sql.read_text().strip())
+
+    def test_budget_history_upgrade_keeps_zero_and_fractional_limits(self):
+        db, conn = self.v1()
+        migrations.apply(conn, target=15)
+        conn.execute("INSERT INTO budgets VALUES('groceries', '2030-03', 12345, 1)")
+        conn.execute("INSERT INTO budgets VALUES('groceries', '2030-07', 0, 0)")
+        old = [tuple(r) for r in conn.execute("SELECT * FROM budgets ORDER BY month_from")]
+        conn.close()
+        conn = hubdb.open_hub(db)
+        try:
+            after = [tuple(r) for r in conn.execute("SELECT * FROM budget_versions ORDER BY month_from")]
+            self.assertEqual(after, [(*row, 0) for row in old])
+        finally:
+            conn.close()
+
     def test_the_head_is_pinned_to_the_migrations_we_ship(self):
         self.assertEqual(hubdb.HEAD, 15)
 

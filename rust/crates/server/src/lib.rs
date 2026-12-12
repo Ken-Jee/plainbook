@@ -73,7 +73,11 @@ are answered. Set MONEYHUB_PASSWORD to reach Plainbook from another device or th
     }
     let hub = hub::Hub::open(cfg.clone())?;
     if cfg.agent_audit_days != 0 {
-        platform::agents::prune(&hub.hub, cfg.agent_audit_days)?;
+        match platform::agents::prune(&hub.hub, cfg.agent_audit_days) {
+            Err(error) if error == platform::agents::BAD_CHAIN => eprintln!("{error}"),
+            Err(error) => return Err(error),
+            Ok(_) => (),
+        }
     }
     let key = auth::load_key(&cfg.session_key()).map_err(|e| e.to_string())?;
     let assets = assets::Assets::load(&assets::dir()).map_err(|e| format!("static files: {e}"))?;

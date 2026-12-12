@@ -40,6 +40,18 @@ class MoneySource:
     def _has_col(self, table: str, col: str) -> bool:
         return col in [d[0] for d in self.conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
 
+    def balance_order(self) -> str:
+        # Read-only clients may open an old bank before its first import.
+        if self._has_col("balances", "observed_at"):
+            return "observed_at DESC, fetched_at DESC"
+        return "fetched_at DESC"
+
+    def currency_exclusions(self) -> set[str]:
+        # An older import may have labeled a foreign balance USD.
+        return {r[0] for r in self.conn.execute(
+            "SELECT account_id FROM balances WHERE currency IS NOT 'USD' "
+            "UNION SELECT account_id FROM transactions WHERE currency IS NOT 'USD'")}
+
     def accounts(self) -> list[dict]:
         mask = "a.mask" if self._has_col("accounts", "mask") else "NULL AS mask"
         sql = f"""SELECT a.account_id, a.item_id, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask},
@@ -47,13 +59,20 @@ class MoneySource:
                  FROM accounts a
                  LEFT JOIN items i ON i.item_id = a.item_id
                  LEFT JOIN balances b ON b.account_id = a.account_id
-                   AND b.fetched_at = (SELECT MAX(fetched_at) FROM balances WHERE account_id = a.account_id)
+                   AND b.fetched_at = (SELECT fetched_at FROM balances WHERE account_id = a.account_id ORDER BY {self.balance_order()} LIMIT 1)
                  ORDER BY a.type, a.subtype, a.name"""
-        return [dict(r) for r in self.conn.execute(sql)]
+        accounts = [dict(r) for r in self.conn.execute(sql)]
+        excluded = self.currency_exclusions()
+        for account in accounts:
+            if account["account_id"] in excluded:
+                account.update(currency_excluded=True, current_cents=None, available_cents=None, limit_cents=None)
+        return accounts
 
     def balance_history(self, account_id: str) -> list[dict]:
+        snapshot = "COALESCE(observed_at, fetched_at)" if self._has_col("balances", "observed_at") else "fetched_at"
         return [dict(r) for r in self.conn.execute(
-            "SELECT fetched_at, current_cents, available_cents, limit_cents FROM balances WHERE account_id=? ORDER BY fetched_at",
+            f"SELECT {snapshot} AS fetched_at, current_cents, available_cents, limit_cents FROM balances "
+            "WHERE account_id=? ORDER BY fetched_at, balances.fetched_at",
             (account_id,))]
 
     def items(self) -> list[dict]:

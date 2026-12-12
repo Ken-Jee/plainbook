@@ -42,6 +42,8 @@ cp "$root/install.sh" "$work/"
 repack() {
   stage=$(mktemp -d)
   (cd "$stage" && gzip -dc "$archive" | tar -xf -)
+  # A different Linux binary for testing the no-downgrade path. ELF ignores trailing bytes.
+  if [ "${3:-}" = changed ]; then printf '\n' >> "$stage/plainbook-$target/moneyhub"; fi
   {
     sed -n 1p "$root/install.sh"
     if [ -n "${2:-}" ]; then
@@ -56,6 +58,10 @@ repack() {
 }
 repack "$work"
 repack "$work/longer" 1000
+if [ "$(uname -s)" = Linux ]; then
+  mkdir "$work/changed"
+  repack "$work/changed" 1000 changed
+fi
 cp "$work/plainbook-$target.tar.gz" "$work/bad/"
 sed 's/^[0-9a-f]\{8\}/00000000/' "$work/SHA256SUMS" > "$work/bad/SHA256SUMS"
 chmod -R a+rX "$work"

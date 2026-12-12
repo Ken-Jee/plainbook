@@ -517,9 +517,16 @@ pub fn audit_entries(conn: &Connection, limit: i64, before: Option<i64>) -> Resu
     )
 }
 
+pub const BAD_CHAIN: &str = "Activity log check failed. No entries were removed. Keep a copy of the database and review the log against a trusted backup.";
+
 pub fn prune(conn: &Connection, days: i64) -> Result<usize> {
     if days < 0 {
         return Err("keep_days must be a whole number of days".into());
+    }
+    // Check and prune the same snapshot. A failed second check rolls back the deletion.
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if !verify_chain(&tx)? {
+        return Err(BAD_CHAIN.into());
     }
     if days == 0 {
         return Ok(0);
@@ -529,7 +536,6 @@ pub fn prune(conn: &Connection, days: i64) -> Result<usize> {
         .plus(-days.checked_mul(86400_000000).ok_or("date overflow")?)
         .ok_or("date overflow")?
         .isoformat();
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let row: Option<(i64, String, String)> = tx
         .query_row(
             "SELECT id,at,row_hash FROM agent_audit WHERE at<? ORDER BY id DESC LIMIT 1",
@@ -561,6 +567,9 @@ pub fn prune(conn: &Connection, days: i64) -> Result<usize> {
         .map_err(|e| e.to_string())?
         .unwrap_or(digest);
     set_state(&tx, &latest)?;
+    if !verify_chain(&tx)? {
+        return Err(BAD_CHAIN.into());
+    }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(n)
 }

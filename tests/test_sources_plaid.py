@@ -60,6 +60,51 @@ class PlaidSync(PlaidSourceCase):
         self.assertEqual((row[0], row[1], bool(row[2])), ("First Platypus Bank", 1, True))
         self.assertEqual(self.rows("SELECT ok, added FROM sync_runs")[0], (1, 120))
 
+    def test_incomplete_page_or_stalled_cursor_preserves_the_last_good_read(self):
+        self.fake.add(1)
+        _, item = self.connect()
+        self.src.sync(self.cfg)
+        self.store.db.execute("UPDATE items SET bank_last_success='before'")
+        cur = self.store.cursor(item)
+        page = dict(added=[], modified=[], removed=[], has_more=False, next_cursor=cur)
+        before = self.rows("SELECT * FROM balances")
+        for bad in [{}, dict(page, added=None), dict(page, removed=[{}]), dict(page, modified=[{}]),
+                    dict(page, has_more=1), dict(page, next_cursor=""), dict(page, has_more=True)]:
+            with self.subTest(bad=bad), mock.patch.object(self.client, "sync_page", side_effect=[bad, page]) as get:
+                with self.assertRaises(plaid_source.SourceError):
+                    self.src.sync(self.cfg)
+                self.assertEqual(get.call_count, 1)
+                self.assertEqual(self.rows("SELECT cursor,bank_last_success,last_sync_ok FROM items"), [(cur, "before", 0)])
+                self.assertEqual(self.rows("SELECT * FROM balances"), before)
+                self.assertEqual(self.rows("SELECT COUNT(*) FROM transactions"), [(1,)])
+        self.fake.add(1)
+        self.assertEqual(self.src.sync(self.cfg)["added"], 1)
+        self.assertEqual(self.rows("SELECT last_sync_ok FROM items"), [(1,)])
+
+    def test_missing_item_or_invalid_accounts_are_failed_runs(self):
+        self.connect()
+        for method, bad in [("item", {}), ("accounts", None), ("accounts", [{"account_id": "a"}])]:
+            with self.subTest(method=method), mock.patch.object(self.client, method, return_value=bad):
+                with self.assertRaises(plaid_source.SourceError):
+                    self.src.sync(self.cfg)
+                self.assertEqual(self.rows("SELECT cursor,bank_last_success,last_sync_ok FROM items"), [(None, None, 0)])
+                self.assertEqual(self.rows("SELECT COUNT(*) FROM accounts"), [(0,)])
+
+    def test_an_empty_body_or_invalid_json_is_not_a_page(self):
+        for body in (b"", b"{"):
+            with mock.patch.object(net, "_send", return_value=(200, body)), self.assertRaises(net.NetError):
+                self.client.sync_page("synthetic", None)
+
+    def test_page_and_time_limits_apply_across_the_whole_read(self):
+        page = dict(added=[], modified=[], removed=[], has_more=True, next_cursor="b")
+        with mock.patch.object(self.client, "sync_page", return_value=page) as get:
+            with mock.patch.object(plaid, "MAX_SYNC_PAGES", 1), self.assertRaises(net.Incomplete):
+                plaid.fetch_changes(self.client, "synthetic", "a", "i")
+            self.assertEqual(get.call_count, 1)
+            with mock.patch.object(plaid, "MAX_SYNC_SECONDS", 0), self.assertRaises(net.Incomplete):
+                plaid.fetch_changes(self.client, "synthetic", "a", "i")
+            self.assertEqual(get.call_count, 1)
+
     def test_a_second_pass_is_quiet_and_only_applies_what_changed(self):
         self.fake.add(60)
         self.connect()

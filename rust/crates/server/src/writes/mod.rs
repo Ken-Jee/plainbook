@@ -281,7 +281,7 @@ pub fn select<'a>(
             c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.'
         })
     {
-        return with!(hub, _access, FinancialWrite, 200, plan::delete_budget(hub, cat));
+        return with!(hub, _access, FinancialWrite, 200, plan::delete_budget(hub, cat, views::Q::new(query).get("month")));
         }
     if let Some(t) = path.strip_prefix("/api/trials/") {
         let (id, undo) = match t.strip_suffix("/undo") {

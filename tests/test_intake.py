@@ -325,6 +325,68 @@ class IngestCase(unittest.TestCase):
             with self.subTest(fmt=fmt):
                 self.parity(fmt, writer, mapping)
 
+    def test_ofx_currency_reaches_the_balance_and_conflicts_stop_before_writes(self):
+        path = self.root / "euro.ofx"
+        path.write_text(fixture._ofx().replace("CURDEF>USD", "CURDEF>EUR"))
+        cfg, hub = self.hub_for("euro")
+        self.addCleanup(hub.close)
+        self.assertEqual(pipeline.ingest(hub, path)["status"], "loaded")
+        direct = self.config("direct")
+        file_source.FileSource(path=path).sync(direct)
+        for bank in (cfg.bank_db, direct.bank_db):
+            self.assertEqual(self.bank_rows(bank, "SELECT DISTINCT b.currency, t.currency FROM balances b "
+                                             "JOIN transactions t USING(account_id) WHERE t.item_id LIKE 'imp_%'"),
+                             [("EUR", "EUR")])
+        with self.assertRaisesRegex(file_source.SourceError, "currency"):
+            file_source.FileSource(path=path, currency="USD").sync(self.config("conflict"))
+        path.write_text(fixture._ofx())
+        with self.assertRaisesRegex(file_source.SourceError, "currency"):
+            file_source.FileSource(path=path).sync(direct)
+        self.assertEqual(self.bank_rows(direct.bank_db, "SELECT currency FROM balances"), [("EUR",)])
+
+    def test_currency_column_and_amount_signs_cannot_silently_become_dollars(self):
+        parser = parsers.CsvBankParser()
+        path = self.root / "cash.csv"
+        path.write_text("Date,Description,Amount,Currency\n2030-06-01,Coffee,-4,EUR\n")
+        self.assertEqual(parser.parse(path).currency, "EUR")
+        path.write_text(path.read_text() + "2030-06-02,Tea,-3,USD\n")
+        with self.assertRaisesRegex(file_source.SourceError, "currency"):
+            parser.parse(path)
+        path.write_text("Date,Description,Amount\n2030-06-01,Coffee,-€4\n")
+        with self.assertRaisesRegex(file_source.SourceError, "currency"):
+            parser.parse(path)
+
+    def test_non_dollar_accounts_never_enter_dollar_totals(self):
+        from types import SimpleNamespace
+        from moneyhub_oss.agents.query import AgentInputError, Query
+
+        for currency in ("EUR", "ZZZ", None, "USD"):
+            with self.subTest(currency=currency):
+                cfg = self.config(f"mixed-{currency}")
+                path = self.root / "mixed.ofx"
+                for code in ("EUR", "USD"):
+                    path.write_text(fixture._ofx().replace("CURDEF>USD", "CURDEF>" + code)
+                                    .replace(fixture.IMPORT_ACCOUNT, code).replace("1200.00", "100.00"))
+                    file_source.FileSource(path=path).sync(cfg)
+                with sqlite3.connect(cfg.bank_db) as db:
+                    db.execute("UPDATE accounts SET type='depository',subtype='checking'")
+                    changed = db.execute("UPDATE balances SET currency=? WHERE account_id IN "
+                                         "(SELECT account_id FROM transactions WHERE currency='EUR')", (currency,))
+                    self.assertEqual(changed.rowcount, 1)
+                db.close()
+                hub = Hub(cfg)
+                try:
+                    data = hub.data()
+                    self.assertEqual(hub.accounts()["net_worth"]["total_cents"], 10000)
+                    self.assertEqual(data["safe"]["available_cents"], 10000)
+                    self.assertEqual({t["currency"] for t in data["txns"]}, {"USD"})
+                    self.assertEqual(hub.meta()["currency_excluded_count"], 1)
+                    query = Query(hub, SimpleNamespace(scopes=[], allowed={("transactions", "read")}))
+                    with self.assertRaisesRegex(AgentInputError, "USD"):
+                        query.transaction_summary()
+                finally:
+                    hub.close()
+
     def test_re_ingesting_the_same_file_is_a_no_op(self):
         cfg, hub = self.hub_for("again")
         path = fixture.write_csv(self.root / "statement.csv")
@@ -441,7 +503,7 @@ class IngestCase(unittest.TestCase):
         path.write_bytes(make_zip([("notes.md", b"hello"),
                                    ("one.csv", b"Date,Description,Amount\n2030-06-02,Bean Cafe,-4.25\n")]))
         try:
-            got = pipeline.ingest(hub, path)
+            got = pipeline.ingest(hub, path, account="checking")
         finally:
             hub.close()
         self.assertEqual((got["status"], got["transactions"]), ("loaded", 1))
@@ -465,7 +527,7 @@ class IngestCase(unittest.TestCase):
                 cat.get(sha).write_bytes(b"Date,Description,Amount\n2030-06-02,Bean Cafe,-4.25\n")
             finally:
                 conn.close()
-            again = pipeline.retry(hub, sha)
+            again = pipeline.retry(hub, sha, account="checking")
         finally:
             hub.close()
         self.assertEqual((again["status"], again["added"], again["transactions"]), ("loaded", 1, 1))
@@ -520,7 +582,7 @@ class IngestCase(unittest.TestCase):
                 conn.close()
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = cli.main(["intake", "--retry", sha])
+                code = cli.main(["intake", "--retry", sha, "--account", "checking"])
         self.assertEqual(code, 0, err.getvalue())
         self.assertIn("loaded=1", out.getvalue())
 
@@ -540,7 +602,8 @@ class IngestCase(unittest.TestCase):
             item = st.db.execute("SELECT institution_name FROM items").fetchone()
         finally:
             st.close()
-        self.assertEqual(tuple(txn), ("acc_cli", "GBP"))
+        expected = "file_" + hashlib.sha256(b"Cli Bank\0acc_cli").hexdigest()
+        self.assertEqual(tuple(txn), (expected, "GBP"))
         self.assertEqual(item[0], "Cli Bank")
 
     def test_the_cli_institution_flag_wins_over_the_ofx_org(self):
@@ -559,7 +622,8 @@ class IngestCase(unittest.TestCase):
         finally:
             st.close()
         self.assertEqual(item[0], "Cli Bank")
-        self.assertEqual(tuple(txn), (fixture.IMPORT_ACCOUNT, "USD"))
+        expected = "file_" + hashlib.sha256(f"Cli Bank\0{fixture.IMPORT_ACCOUNT}".encode()).hexdigest()
+        self.assertEqual(tuple(txn), (expected, "USD"))
 
     def test_the_ofx_org_names_the_bank_when_no_flag_is_given(self):
         path = self.root / "statement.ofx"
@@ -583,7 +647,7 @@ class IngestCase(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, {"MONEYHUB_DATA_DIR": str(data)}, clear=False):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = cli.main(["intake", str(path)])
+                code = cli.main(["intake", str(path), "--account", "checking"])
         self.assertEqual(code, 0, err.getvalue())
         text = out.getvalue()
         self.assertIn("loaded=1", text)

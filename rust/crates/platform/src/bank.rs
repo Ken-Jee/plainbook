@@ -1,6 +1,6 @@
 use crate::{Result, sources};
 use hub_store::hubdb;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -48,6 +48,7 @@ impl Store {
         db.execute_batch(include_str!("../../hub-store/src/bank-schema.sql"))
             .map_err(err)?;
         for (table, column) in [
+            ("balances", "observed_at"),
             ("accounts", "mask"),
             ("transactions", "logo_url"),
             ("transactions", "website"),
@@ -71,7 +72,11 @@ impl Store {
         for account in accounts{
             let mask=account.at("mask").as_str().filter(|s|(1..=4).contains(&s.chars().count())&&s.chars().all(char::is_alphanumeric));
             self.db.execute("INSERT INTO accounts(account_id,item_id,name,official_name,type,subtype,updated_at,mask) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET name=excluded.name,official_name=excluded.official_name,type=excluded.type,subtype=excluded.subtype,updated_at=excluded.updated_at,mask=excluded.mask",params![account.s("account_id"),item,account.at("name").as_str(),account.at("official_name").as_str(),account.at("type").as_str(),account.at("subtype").as_str(),stamp,mask]).map_err(err)?;
-            let b=account.at("balances");for key in ["current","available","limit"]{if !b.at(key).is_null()&&sources::cents(b.at(key)).is_none(){return Err("invalid account balance".into());}}self.db.execute("INSERT OR REPLACE INTO balances VALUES(?,?,?,?,?,?)",params![account.s("account_id"),stamp,sources::cents(b.at("current")).map(|c|c.0),sources::cents(b.at("available")).map(|c|c.0),sources::cents(b.at("limit")).map(|c|c.0),b.at("iso_currency_code").as_str().filter(|s|!s.is_empty()).or_else(||b.at("unofficial_currency_code").as_str())]).map_err(err)?;
+            let b = account.at("balances");
+            if b.get("observed_at").is_some() && b.at("current").is_null() {
+                continue;
+            }
+            for key in ["current","available","limit"]{if !b.at(key).is_null()&&sources::cents(b.at(key)).is_none(){return Err("invalid account balance".into());}}self.db.execute("INSERT OR REPLACE INTO balances(account_id,fetched_at,current_cents,available_cents,limit_cents,currency,observed_at) VALUES(?,?,?,?,?,?,?)",params![account.s("account_id"),stamp,sources::cents(b.at("current")).map(|c|c.0),sources::cents(b.at("available")).map(|c|c.0),sources::cents(b.at("limit")).map(|c|c.0),b.at("iso_currency_code").as_str().filter(|s|!s.is_empty()).or_else(||b.at("unofficial_currency_code").as_str()),b.at("observed_at").as_str()]).map_err(err)?;
         }Ok(())
     })
     }
@@ -103,7 +108,11 @@ impl Store {
     })
     }
     pub fn transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.db.execute_batch("BEGIN").map_err(err)?;
+        // Account and transaction writes can share the enclosing file import.
+        if !self.db.is_autocommit() {
+            return f();
+        }
+        self.db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
         let result = f();
         self.db
             .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
@@ -149,7 +158,7 @@ pub fn load_file(
     currency: &str,
     institution: Option<&str>,
 ) -> Result<(Value, String)> {
-    let mut txns = got
+    let txns = got
         .at("transactions")
         .as_array()
         .cloned()
@@ -171,35 +180,109 @@ pub fn load_file(
     let account = accounts
         .into_iter()
         .next()
-        .ok_or("file: the import file names no account")?;
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("file: give this account a name and use it for every statement from this account")?;
+    if txns.iter().any(|t| t.s("account_id") != account) {
+        return Err("file: import one account per statement".into());
+    }
     let bank = got
         .at("institution")
         .as_str()
         .filter(|s| !s.is_empty())
         .or(institution)
         .unwrap_or("Imported statement");
-    let item = format!("imp_{}", &crate::hash(format!("{bank}\0{account}"))[..16]);
-    let known: BTreeSet<_> = rows(
-        &store.db,
-        "SELECT transaction_id FROM transactions WHERE item_id=?",
-        [&item],
-    )
-    .map_err(err)?
-    .into_iter()
-    .map(|r| r.s("transaction_id").to_string())
-    .collect();
-    let (mut added, mut modified) = (vec![], vec![]);
-    for row in &mut txns {
-        row["item_id"] = json!(item);
-        if known.contains(row.s("transaction_id")) {
-            modified.push(row.clone())
-        } else {
-            added.push(row.clone())
-        }
+    if bank.contains('\0') || account.contains('\0') {
+        return Err("file: invalid bank or account".into());
     }
-    let stamp = crate::now();
+    store.transaction(|| save_statement(store, bank, account, txns, got, currency))
+}
+
+const CONFLICT: &str = "file: account records conflict. Check your original statements before importing again";
+
+fn save_statement(
+    store: &Store,
+    bank: &str,
+    account: &str,
+    txns: Vec<Value>,
+    got: &Value,
+    currency: &str,
+) -> Result<(Value, String)> {
+    let digest = crate::hash(format!("{bank}\0{account}"));
+    let item = format!("imp_{}", &digest[..16]);
+    let scope = format!("file_{digest}");
+    let existing = rows(
+        &store.db,
+        "SELECT env, institution_name, account_id FROM items LEFT JOIN accounts USING(item_id) WHERE item_id=?",
+        [&item],
+    ).map_err(err)?;
+    // Keep old keys in place so classifications, notes and receipt links stay valid.
+    let dest = match existing.as_slice() {
+        [] => scope.as_str(),
+        [old] if old.s("env") == "file" && old.s("institution_name") == bank
+            && (old.s("account_id") == account || old.s("account_id") == scope) => old.s("account_id"),
+        _ => return Err(CONFLICT.into()),
+    };
+    let conflict: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE account_id=?1 AND item_id<>?2)
+         OR EXISTS(SELECT 1 FROM transactions WHERE (account_id=?1 AND item_id<>?2) OR (item_id=?2 AND account_id<>?1))",
+        params![dest, item], |r| r.get(0),
+    ).map_err(err)?;
+    if conflict {
+        return Err(CONFLICT.into());
+    }
+    if txns.iter().any(|t| t.s("currency") != currency)
+        || store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM balances WHERE account_id=?1 AND currency IS NOT ?2
+             UNION ALL SELECT 1 FROM transactions WHERE account_id=?1 AND currency IS NOT ?2)",
+            params![dest, currency], |r| r.get::<_, bool>(0),
+        ).map_err(err)?
+    {
+        return Err("file: the currency does not match this account. Check the statement and account.".into());
+    }
+    let mut owner = store.db.prepare(
+        "SELECT item_id,account_id FROM transactions WHERE transaction_id=?",
+    ).map_err(err)?;
+    let lookup = |stmt: &mut rusqlite::Statement<'_>, key: &str| {
+        stmt.query_row([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .optional().map_err(err)
+    };
+    let (mut added, mut modified, mut seen) = (vec![], vec![], BTreeSet::new());
+    for mut row in txns {
+        let reference = row.s("transaction_id");
+        let occurrence = row.i("occurrence").max(1);
+        let mut key = format!("file_{}", crate::hash(format!("{scope}\0{occurrence}\0{reference}")));
+        if dest == account {
+            let old: String = reference.chars().take(200).collect();
+            if lookup(&mut owner, &old)?.is_some_and(|(id, _)| id == item) {
+                let suffix = reference.strip_prefix(account).and_then(|v| v.strip_prefix(':'))
+                    .and_then(|v| v.rsplit_once(':')).map(|(_, s)| s);
+                if reference.chars().count() >= 200 || suffix.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+                    return Err(CONFLICT.into());
+                }
+                key = old;
+            }
+        }
+        if !seen.insert(key.clone()) {
+            return Err(CONFLICT.into());
+        }
+        let target = match lookup(&mut owner, &key)? {
+            None => &mut added,
+            Some((id, aid)) if id == item && aid == dest => &mut modified,
+            _ => return Err(CONFLICT.into()),
+        };
+        row["transaction_id"] = json!(key);
+        row["item_id"] = json!(item);
+        row["account_id"] = json!(dest);
+        target.push(row);
+    }
+    let stamp = views::dt::Dt::now_utc().isoformat();
     store.upsert_item(&json!({"item_id":item,"env":"file","token_item":"","institution_name":bank,"bank_last_success":stamp}))?;
-    store.upsert_accounts(&item,&[json!({"account_id":account,"name":bank.chars().take(200).collect::<String>(),"balances":{"current":got.at("balance"),"iso_currency_code":currency}})],&stamp)?;
+    let label = if bank == "Imported statement" { account } else { bank };
+    let details = json!({
+        "account_id":dest,"name":label.chars().take(200).collect::<String>(),
+        "balances":{"current":got.at("balance"),"observed_at":got.at("observed_at"),"iso_currency_code":currency}
+    });
+    store.upsert_accounts(&item, &[details], &stamp)?;
     let counts = store.apply_sync(&item, &added, &modified, &[], None, false)?;
     Ok((counts, item))
 }

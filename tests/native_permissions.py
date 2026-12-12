@@ -435,7 +435,7 @@ def register(registry):
     def test_legacy_and_attributed_audit_chain_integrity(self):
         from moneyhub_oss.agents import audit
         with tempfile.TemporaryDirectory(prefix='permissions-chain-') as tmp:
-            app = OwnerInstallation(Path(tmp), binary=BASELINE)
+            app = OwnerInstallation(Path(tmp), binary=identity.baseline_binary(BASELINE))
             def python_verified():
                 with sqlite3.connect(Path(tmp)/'data/hub.sqlite') as db:
                     db.row_factory = sqlite3.Row
@@ -445,11 +445,10 @@ def register(registry):
                 cookie = app.login()
                 token = app.grant(cookie)
                 app.api('POST', '/api/agent/v1/call/list_accounts', {}, bearer=token)
+                identity.prepare_upgrade(app, BASELINE)
                 self.assertTrue(python_verified())
                 legacy = app.sql('SELECT id,row_hash FROM agent_audit')
                 self.assertEqual(len(legacy), 1)
-                app.stop()
-                app.binary = identity.BINARY
                 app.start()
                 cookie = app.login()
                 self.assertEqual(app.sql('SELECT id,row_hash FROM agent_audit'), legacy)

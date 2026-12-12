@@ -202,14 +202,26 @@ def entries(hub, limit: int = 50, before: int | None = None) -> dict:
     return {"items": items, "next_before": items[-1]["id"] if len(rows) > limit else None}
 
 
+class AuditError(Exception):
+    pass
+
+
+def _check_chain(hub) -> None:
+    if not verify_chain(hub):
+        raise AuditError("Activity log check failed. No entries were removed. Keep a copy of the database and review the log against a trusted backup.")
+
+
 def prune(hub, keep_days: int) -> int:
     if not isinstance(keep_days, int) or isinstance(keep_days, bool) or keep_days < 0:
         raise ValueError("keep_days must be a whole number of days")
-    if keep_days == 0:
-        return 0
     with _LOCK:
         began = _begin(hub)
         try:
+            _check_chain(hub)
+            if keep_days == 0:
+                if began:
+                    hub.execute("COMMIT")
+                return 0
             cutoff = _stamp(_clock() - timedelta(days=keep_days))
             rows = hub.execute("SELECT id, at, row_hash FROM agent_audit WHERE at < ? ORDER BY id", (cutoff,)).fetchall()
             if not rows:
@@ -222,6 +234,7 @@ def prune(hub, keep_days: int) -> int:
             remaining = _count(hub)
             newest = hub.execute("SELECT row_hash FROM agent_audit ORDER BY id DESC LIMIT 1").fetchone()
             _set_state(hub, newest["row_hash"] if newest else last["row_hash"], remaining)
+            _check_chain(hub)
             if began:
                 hub.execute("COMMIT")
             return len(rows)

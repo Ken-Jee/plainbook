@@ -289,7 +289,9 @@ fn sync_command(argv: &[String]) -> i32 {
     }
 }
 fn backup_command(argv: &[String]) -> i32 {
+    use platform::backup::RestoredAccess;
     let restore = argv[0] == "restore";
+    let reset = argv.iter().any(|a| a == "--reset-access");
     let no_files = argv.iter().any(|a| a == "--no-files");
     let force = argv.iter().any(|a| a == "--force");
     let dry = argv.iter().any(|a| a == "--dry-run");
@@ -302,7 +304,7 @@ fn backup_command(argv: &[String]) -> i32 {
         .skip(1)
         .filter(|a| {
             !if restore {
-                ["--force", "--dry-run"].contains(&a.as_str())
+                ["--force", "--dry-run", "--reset-access"].contains(&a.as_str())
             } else {
                 a.as_str() == "--no-files"
             }
@@ -325,8 +327,13 @@ fn backup_command(argv: &[String]) -> i32 {
         hub_store::config::check_private_dir(&cfg.data_dir)?;
         if restore {
             let path = &args["path"];
-            let got =
-                platform::backup::restore_paths(std::path::Path::new(path), &platform::backup::Paths::configured(&cfg), force, dry)?;
+            if reset && cfg.no_auth {
+                return Err("Turn off MONEYHUB_NO_AUTH before resetting access.".into());
+            }
+            let access = if reset { RestoredAccess::Reset } else { RestoredAccess::Preserve };
+            let got = platform::backup::restore_paths(
+                std::path::Path::new(path), &platform::backup::Paths::configured(&cfg), force, dry, access,
+            )?;
             println!(
                 "restore {path}: {} files, schema v{}, checkpoint={}{}{}",
                 got.i("files"),
@@ -338,6 +345,15 @@ fn backup_command(argv: &[String]) -> i32 {
                     .map(|p| format!(", old files in {p}"))
                     .unwrap_or_default()
             );
+            if !dry {
+                if reset {
+                    println!("Access reset. Sessions, passkeys, assistant keys, receipt upload keys and push subscriptions ended. The in-app password was removed.");
+                    println!("Keep the app private. Check the server password or PIN before restart. If neither is set, use the new setup code at startup.");
+                } else {
+                    println!("Keep the app private. This backup can bring back an old password, sessions, passkeys, assistant keys, receipt upload keys and push subscriptions.");
+                    println!("Review them before allowing access. If in doubt, restore again with --force --reset-access before restarting.");
+                }
+            }
         } else {
             let got = platform::backup::create_paths(
                 &platform::backup::Paths::configured(&cfg),

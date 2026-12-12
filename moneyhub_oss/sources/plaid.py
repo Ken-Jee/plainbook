@@ -1,10 +1,14 @@
 
 import re
+import time
+from datetime import date
 
-from . import net
+from . import net, store
 
 MUTATION_DURING_PAGINATION = "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
 SYNC_PAGE = 500
+MAX_SYNC_PAGES = 1000
+MAX_SYNC_SECONDS = 300
 DAYS_REQUESTED = 730
 
 
@@ -47,7 +51,7 @@ class Plaid:
 
     def accounts(self, access_token: str) -> list[dict]:
         return net.plaid_post(self.env, "/accounts/get", {"access_token": access_token},
-                              **self._auth)["accounts"]
+                              **self._auth).get("accounts")
 
     def sync_page(self, access_token: str, cursor: str | None) -> dict:
         body = {"access_token": access_token, "count": SYNC_PAGE}
@@ -56,10 +60,46 @@ class Plaid:
         return net.plaid_post(self.env, "/transactions/sync", body, **self._auth)
 
 
-def parse_item(resp: dict) -> dict:
+def _required(row, key):
+    value = row.get(key) if isinstance(row, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise net.Incomplete()
+    return value
+
+
+def _amount(value):
+    try:
+        cents = store.cents(value)
+    except (TypeError, ValueError, OverflowError):
+        cents = None
+    if isinstance(value, bool) or cents is None or not -(2**63) < cents < 2**63:
+        raise net.Incomplete()
+    return cents
+
+
+def checked_accounts(accounts):
+    if not isinstance(accounts, list):
+        raise net.Incomplete()
+    for account in accounts:
+        _required(account, "account_id")
+        balances = account.get("balances")
+        if not isinstance(balances, dict) or "current" not in balances:
+            raise net.Incomplete()
+        for key in ("current", "available", "limit"):
+            if balances.get(key) is not None:
+                _amount(balances[key])
+    return accounts
+
+
+def parse_item(resp: dict, expected_id: str) -> dict:
     item = resp.get("item") or {}
+    if _required(item, "item_id") != expected_id:
+        raise net.Incomplete()
     err = item.get("error") or {}
-    tstatus = ((resp.get("status") or {}).get("transactions") or {})
+    status = resp.get("status") or {}
+    if not isinstance(status, dict) or not isinstance(status.get("transactions") or {}, dict):
+        raise net.Incomplete()
+    tstatus = status.get("transactions") or {}
     return {
         "item_id": item.get("item_id"),
         "institution_id": item.get("institution_id"),
@@ -88,7 +128,17 @@ def _merchant_party(t: dict) -> dict:
 
 
 def parse_txn(t: dict, item_id: str) -> dict:
+    _required(t, "transaction_id")
+    _required(t, "account_id")
+    try:
+        day = _required(t, "date")
+        if date.fromisoformat(day).isoformat() != day:
+            raise net.Incomplete()
+    except ValueError:
+        raise net.Incomplete() from None
     pfc = t.get("personal_finance_category") or {}
+    if not isinstance(pfc, dict) or not isinstance(t.get("counterparties") or [], list):
+        raise net.Incomplete()
     party = _merchant_party(t)
     amount = t.get("amount")
     return {
@@ -97,7 +147,7 @@ def parse_txn(t: dict, item_id: str) -> dict:
         "item_id": item_id,
         "date": t["date"],
         "authorized_date": t.get("authorized_date"),
-        "amount_cents": int(round(float(amount) * 100)),
+        "amount_cents": _amount(amount),
         "currency": t.get("iso_currency_code") or t.get("unofficial_currency_code"),
         "name": t.get("name"),
         "merchant_name": t.get("merchant_name"),
@@ -113,17 +163,30 @@ def parse_txn(t: dict, item_id: str) -> dict:
 
 def fetch_changes(client: Plaid, access_token: str, cursor: str | None, item_id: str,
                   max_restarts: int = 3) -> dict:
-    restarts = 0
+    restarts = pages = 0
+    deadline = time.monotonic() + MAX_SYNC_SECONDS
     while True:
         added, modified, removed, cur = [], [], [], cursor
+        seen = {cursor}
         try:
             while True:
+                if pages >= MAX_SYNC_PAGES or time.monotonic() >= deadline:
+                    raise net.Incomplete()
+                pages += 1
                 page = client.sync_page(access_token, cur)
-                added += [parse_txn(t, item_id) for t in page.get("added", [])]
-                modified += [parse_txn(t, item_id) for t in page.get("modified", [])]
-                removed += [r["transaction_id"] for r in page.get("removed", [])]
-                cur = page.get("next_cursor") or cur
-                if not page.get("has_more"):
+                if time.monotonic() >= deadline or not isinstance(page.get("has_more"), bool):
+                    raise net.Incomplete()
+                if any(not isinstance(page.get(k), list) for k in ("added", "modified", "removed")):
+                    raise net.Incomplete()
+                nxt = _required(page, "next_cursor")
+                if nxt in seen and (page["has_more"] or nxt != cur or page["added"] or page["modified"] or page["removed"]):
+                    raise net.Incomplete()
+                seen.add(nxt)
+                added.extend(parse_txn(t, item_id) for t in page["added"])
+                modified.extend(parse_txn(t, item_id) for t in page["modified"])
+                removed.extend(_required(r, "transaction_id") for r in page["removed"])
+                cur = nxt
+                if not page["has_more"]:
                     break
         except net.PlaidError as exc:
             if exc.code == MUTATION_DURING_PAGINATION and restarts < max_restarts:

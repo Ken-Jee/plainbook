@@ -10,7 +10,7 @@ from ..sources import file_source, store as bankstore
 from . import catalog, ocr, parsers
 from .orders import load as orderload
 
-DEFAULT_ACCOUNT = "imported"
+DEFAULT_ACCOUNT = ""
 DEFAULT_INSTITUTION = "Imported statement"
 DEFAULT_CURRENCY = "USD"
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
@@ -22,13 +22,13 @@ def _load(cfg, result: parsers.ParseResult) -> dict:
     txns = list(result.rows)
     accounts = {result.account} if result.account else {t.get("account_id") for t in txns if t.get("account_id")}
     got = {"transactions": txns, "accounts": accounts, "institution": result.institution,
-           "balance": result.balance}
+           "balance": result.balance, "observed_at": result.observed_at}
     path = Path(cfg.bank_db)
     st = bankstore.Store(path.parent, name=path.name)
     try:
         counts, _ = file_source.load(st, got, result.currency or DEFAULT_CURRENCY,
                                      result.institution or DEFAULT_INSTITUTION)
-        return counts
+        return {**counts, "accounts": len(accounts)}
     finally:
         st.close()
 
@@ -39,7 +39,7 @@ def _out(sha: str, status: str, *, name: str | None = None, parser: str | None =
          loaded: int = 0, synthetic: bool = False, preset: str | None = None) -> dict:
     counts = counts or {}
     return {"sha": sha, "status": status, "name": name, "parser": parser, "parser_version": parser_version,
-            "preset": preset,
+            "preset": preset, **({"accounts": counts["accounts"]} if "accounts" in counts else {}),
             "added": counts.get("added", 0), "modified": counts.get("modified", 0),
             "removed": counts.get("removed", 0), "transactions": transactions, "documents": documents,
             "rows": rows, "duplicate": duplicate, "error": error, "loaded": loaded, "synthetic": synthetic}
@@ -48,7 +48,7 @@ def _out(sha: str, status: str, *, name: str | None = None, parser: str | None =
 def _registry(hub, account: str | None, institution: str | None, currency: str | None,
               backend: ocr.OcrBackend | None = None, preset: str | None = None) -> parsers.ParserRegistry:
     return parsers.registry_for(hub.plugins, ocr=backend, account=account or DEFAULT_ACCOUNT,
-                                institution=institution, currency=currency or DEFAULT_CURRENCY,
+                                institution=institution, currency=currency,
                                 preset=preset, receipt_grammar=getattr(hub.cfg, "receipt_grammar", None))
 
 

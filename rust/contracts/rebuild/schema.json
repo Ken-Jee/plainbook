@@ -1694,6 +1694,16 @@
      ],
      "optional": true
     },
+    "account_ids": {
+     "kinds": ["list"],
+     "items": {"kinds": ["str"], "optional": false},
+     "optional": true
+    },
+    "excluded_account_ids": {
+     "kinds": ["list"],
+     "items": {"kinds": ["str"], "optional": false},
+     "optional": true
+    },
     "known_safe_cents": {
      "kinds": [
       "int"
@@ -3509,6 +3519,11 @@
        "kinds": [
         "int"
        ],
+       "optional": true
+      },
+      "account_ids": {
+       "kinds": ["list"],
+       "items": {"kinds": ["str"], "optional": false},
        "optional": true
       },
       "excluded_account_ids": {

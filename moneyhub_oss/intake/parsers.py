@@ -10,6 +10,8 @@ from ..sources import file_source, presets
 
 NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 LAYOUTS = (
+    ("date", "description", "amount", "reference", "currency"),
+    ("date", "description", "amount", "currency"),
     ("date", "description", "amount", "reference"),
     ("date", "description", "amount"),
 )
@@ -29,6 +31,7 @@ class ParseResult:
     currency: str | None = None
     balance: str | None = None
     preset: str | None = None
+    observed_at: str | None = None
 
 
 @runtime_checkable
@@ -79,7 +82,7 @@ class CsvBankParser:
     name = "csv_bank"
     version = "1"
 
-    def __init__(self, account: str = "imported", institution: str | None = None, currency: str = "USD",
+    def __init__(self, account: str = "", institution: str | None = None, currency: str | None = None,
                  preset: str | None = None):
         self.account = account
         self.institution = institution
@@ -135,7 +138,7 @@ class CsvBankParser:
         got = file_source.parse_csv(text, mapping, self.account, self.currency, self.institution)
         account = sorted(got["accounts"])[0] if got["accounts"] else self.account
         return ParseResult(rows=got["transactions"], schema_version=1, kind="transactions",
-                           account=account, institution=got["institution"], currency=self.currency,
+                           account=account, institution=got["institution"], currency=got["currency"],
                            balance=got.get("balance"), preset=used)
 
 
@@ -143,7 +146,7 @@ class OfxParser:
     name = "ofx"
     version = "1"
 
-    def __init__(self, account: str = "imported", institution: str | None = None, currency: str = "USD"):
+    def __init__(self, account: str = "", institution: str | None = None, currency: str | None = None):
         self.account = account
         self.institution = institution
         self.currency = currency
@@ -161,8 +164,8 @@ class OfxParser:
         got = file_source.parse_ofx(text, self.account, self.currency, self.institution)
         account = sorted(got["accounts"])[0] if got["accounts"] else self.account
         return ParseResult(rows=got["transactions"], schema_version=1, kind="transactions",
-                           account=account, institution=got["institution"], currency=self.currency,
-                           balance=got.get("balance"))
+                           account=account, institution=got["institution"], currency=got["currency"],
+                           balance=got.get("balance"), observed_at=got.get("observed_at"))
 
 
 class QfxParser(OfxParser):

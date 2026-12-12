@@ -81,12 +81,8 @@ fn run_job(cfg: &Config, name: &str) -> Result<Value, String> {
         }
         "audit" => {
             let hub = crate::hub::Hub::open(cfg.clone())?;
-            let pruned = if cfg.agent_audit_days != 0 {
-                platform::agents::prune(&hub.hub, cfg.agent_audit_days)?
-            } else {
-                0
-            };
-            Ok(json!({"pruned":pruned,"chain":platform::agents::verify_chain(&hub.hub)?}))
+            let pruned = platform::agents::prune(&hub.hub, cfg.agent_audit_days)?;
+            Ok(json!({"pruned":pruned,"chain":true}))
         }
         "uploads" => platform::intake::uploads::run(cfg),
         "receipts" => {

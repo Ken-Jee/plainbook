@@ -44,10 +44,18 @@ fn put_budget(hub: &mut Hub, tax: &Taxonomy, body: &Body, default_month: impl Fn
     Ok(json!({"category": cat, "month_from": month_from, "amount_cents": amount, "rollover": rollover != 0}))
 }
 
-pub fn delete_budget(hub: &mut Hub, cat: &str) -> R<Value> {
-    let n = hub.hub.execute("DELETE FROM budgets WHERE category=?", [cat])?;
-    hub.bump();
-    Ok(json!({"deleted": n}))
+pub fn delete_budget(hub: &mut Hub, cat: &str, month: Option<&str>) -> R<Value> {
+    let month = super::month(month, &super::today()?.month())?;
+    if !iso_ok(&format!("{month}-01")) {
+        return api(400, "bad month");
+    }
+    let n = hub.hub.execute(
+        "INSERT INTO budget_stops(category, month_from) SELECT ?, ? WHERE \
+         (SELECT removed FROM budget_versions WHERE category=? AND month_from<=? ORDER BY month_from DESC LIMIT 1)=0",
+        params![cat, month, cat, month],
+    )?;
+    if n > 0 { hub.bump(); }
+    Ok(json!({"deleted": n, "month_from": month}))
 }
 
 fn add(a: Cents, b: i64) -> R<Cents> {

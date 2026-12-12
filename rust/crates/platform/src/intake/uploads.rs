@@ -61,10 +61,13 @@ pub fn head_ok(ext: &str, head: &[u8]) -> bool {
 }
 
 /// Hands a fully received `<id>.part` to the jobs worker.
-pub fn queue(data_dir: &Path, id: &str, name: &str, preset: Option<&str>) -> Result<(), String> {
+pub fn queue(data_dir: &Path, id: &str, name: &str, preset: Option<&str>, account: Option<&str>) -> Result<(), String> {
+    // A checkpoint must see both the payload and its request, or neither.
+    let _publish = hub_store::heavylock::shared_file(&data_dir.join("uploads.lock"), true)
+        .map_err(|e| e.to_string())?;
     let dir = inbox(data_dir);
     fs::rename(dir.join(format!("{id}.part")), dir.join(format!("{id}.upload"))).map_err(|e| e.to_string())?;
-    write_json(&dir.join(format!("{id}.request.json")), &json!({"name": clean_name(name), "preset": preset}))
+    write_json(&dir.join(format!("{id}.request.json")), &json!({"name": clean_name(name), "preset": preset, "account": account}))
 }
 
 fn is_id(id: &str) -> bool {
@@ -122,7 +125,7 @@ fn detail(message: Option<&str>) -> String {
 
 /// What the app shows for one upload, from the intake result (`None` when nothing was imported).
 pub fn result(id: &str, name: &str, preset: Option<&str>, got: Option<&Value>, error: &str, presets: &[String]) -> Value {
-    let mut out = json!({"id": id, "name": name, "state": "done", "status": "failed", "added": 0, "skipped": 0,
+    let mut out = json!({"id": id, "name": name, "state": "done", "status": "failed", "added": 0, "modified": 0, "skipped": 0,
         "accounts": 0, "transactions": 0, "error": null, "presets": [], "finished_at": crate::now()});
     let Some(got) = got else {
         out["error"] = json!(error);
@@ -134,12 +137,13 @@ pub fn result(id: &str, name: &str, preset: Option<&str>, got: Option<&Value>, e
             out["status"] = json!("duplicate");
             return out;
         }
-        let (added, skipped) = (got.i("added"), got.i("modified"));
+        let (added, modified) = (got.i("added"), got.i("modified"));
         out["status"] = json!("loaded");
         out["added"] = json!(added);
-        out["skipped"] = json!(skipped);
+        out["modified"] = json!(modified);
+        out["skipped"] = json!(got.i("transactions") - added - modified);
         out["transactions"] = json!(got.i("transactions"));
-        out["accounts"] = json!(i64::from(added != 0 || skipped != 0));
+        out["accounts"] = json!(got.i("accounts"));
         return out;
     }
     let csv = kind(name) == Some("csv");
@@ -228,6 +232,7 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
             let name = ask.s("name").to_string();
             let preset = ask.at("preset").as_str().filter(|s| !s.is_empty()).map(str::to_string);
             let options = Options {
+                account: ask.at("account").as_str().map(str::to_string),
                 preset: preset.clone(),
                 grammar: std::env::var("MONEYHUB_RECEIPT_GRAMMAR").ok(),
                 ..Options::default()
@@ -244,6 +249,8 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
             let _ = fs::remove_file(&request);
         }
     }
+    let _cleanup = hub_store::heavylock::shared_file(&cfg.data_dir.join("uploads.lock"), true)
+        .map_err(|e| e.to_string())?;
     prune(&cfg.data_dir, SystemTime::now());
     Ok(json!({"files": ids.len()}))
 }

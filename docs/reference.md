@@ -178,7 +178,7 @@ plainbook import-file statement.csv --account checking --map \
 |---|---|
 | `migrate [--status\|--baseline\|--target N]` | Upgrade the database, check status, stamp an old DB, or stop at version `N` |
 | `backup [--out PATH] [--no-files]` | Create a backup archive |
-| `restore FILE [--force] [--dry-run]` | Check and restore a backup |
+| `restore FILE [--force] [--reset-access] [--dry-run]` | Check and restore a backup |
 | `schedule [--once\|--dry-run] [--jobs LIST] [--interval N]` | Run background jobs on a schedule |
 | `passwd-hash` | Hash a password read from stdin |
 | `setup-code` | Print a new one-time setup code (only before any password exists) |
@@ -196,19 +196,19 @@ plainbook import-file statement.csv --account checking --map \
 
 ### Upload a bank file over HTTP
 
-**Upload a bank file** sends raw file bytes to `POST /api/files/upload?name=FILE` (requires sign-in, same-origin check, and request token). `name` must end in `.csv`, `.ofx`, or `.qfx` (OFX/QFX files must contain `OFX` near the start). Add `&preset=NAME` to specify a [CSV layout](bank-and-files.md#bank-statements). Returns `201` with `id`; background jobs import it within seconds.
+**Upload a bank file** sends raw file bytes to `POST /api/files/upload?name=FILE` (requires sign-in, same-origin check, and request token). `name` must end in `.csv`, `.ofx`, or `.qfx` (OFX/QFX files must contain `OFX` near the start). For CSV, add `&account=NICKNAME` with a unique name for this account (up to 80 characters). Reuse it for later statements from that account. OFX and QFX use the nickname only when the file has no account ID. Add `&preset=NAME` to specify a [CSV layout](bank-and-files.md#bank-statements). Returns `201` with `id`; background jobs import it within seconds.
 
 Poll `GET /api/files/upload?id=ID` until `"state": "done"` (results are kept for 24 hours):
 
 | Field | Meaning |
 |---|---|
 | `status` | `loaded`, `duplicate` (already imported), or `failed` |
-| `added` / `skipped` | New vs already-present transactions |
-| `accounts` | Accounts updated |
+| `added` / `modified` / `skipped` | New, updated and unchanged transactions |
+| `accounts` | Accounts in a loaded statement, even if only the balance changed |
 | `error` | Plain-English reason on failure |
 | `presets` | Suggested CSV layouts if column auto-detection failed |
 
-Error codes: `401` (not signed in), `403` (cross-site or missing request token), `415` (wrong file type), `413` (over `MONEYHUB_INTAKE_MAX_MB`), `400` (empty file or unknown preset).
+Error codes: `401` (not signed in), `403` (cross-site or missing request token), `415` (wrong file type), `413` (over `MONEYHUB_INTAKE_MAX_MB`), `400` (empty file, invalid account nickname or unknown preset).
 
 ### Send bank keys over HTTP
 

@@ -20,9 +20,26 @@ const FILES: &[&str] = &[
     "sync-request",
     "schedule.json",
 ];
-const DIRS: &[&str] = &["receipts", "receipts-inbox", "intake", "logos"];
-/// A manifest lists names, sizes and hashes; 16 MB is room for well over 100,000 files.
+const DIRS: &[&str] = &["receipts", "receipts-inbox", "intake", "logos", crate::intake::uploads::INBOX];
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
+
+fn manifest_bytes(manifest: &Value, limit: u64) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("the backup manifest is too large".into());
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn manifest_limit_counts_the_serialized_bytes() {
+    let manifest = json!({"files": [{"name":"intake/files/é"}]});
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let size = bytes.len() as u64;
+    assert_eq!(manifest_bytes(&manifest, size).unwrap(), bytes);
+    assert!(manifest_bytes(&manifest, size - 1).is_err());
+}
+
 fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -30,6 +47,48 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     (unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0)
         .then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
 }
+// Extraction has already consumed its space. Add all remaining copies on each
+// filesystem, including external bank files whose rollback copies go under data.
+#[derive(Default)]
+struct CopySpace(BTreeMap<u64, u64>);
+
+impl CopySpace {
+    fn add(&mut self, source: &Path, folder: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        no_links(source)?;
+        if !source.try_exists().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        let disk = folder.ancestors().find(|p| p.is_dir()).ok_or("missing destination directory")?;
+        let device = disk.metadata().map_err(|e| e.to_string())?.dev();
+        let files = if source.is_dir() { walk(source)? } else { vec![source.to_path_buf()] };
+        let need = self.0.entry(device).or_default();
+        for file in files {
+            *need = need.saturating_add(file.metadata().map_err(|e| e.to_string())?.len());
+        }
+        let free = free_bytes(disk).ok_or("cannot check free space for restore")?;
+        if *need > free {
+            return Err(format!("restore needs {need} more bytes for new and previous files on {}. Only {free} bytes are free", disk.display()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn rollback_and_destination_copies_share_one_budget_per_disk() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = Temp::new(&std::env::temp_dir(), "space-test").unwrap();
+    let file = temp.0.join("copy");
+    fs::write(&file, [0; 10]).unwrap();
+    let mut budget = CopySpace::default();
+    budget.add(&file, &temp.0.join("not-yet-created")).unwrap();
+    budget.add(&file, &temp.0).unwrap();
+    let device = temp.0.metadata().unwrap().dev();
+    assert_eq!(budget.0[&device], 20);
+    budget.0.insert(device, u64::MAX);
+    assert!(budget.add(&file, &temp.0).is_err());
+}
+
 pub struct Paths {
     pub data: PathBuf,
     pub bank: PathBuf,
@@ -244,7 +303,8 @@ pub fn create_paths(
     let identity_lock = hub_store::heavylock::hold_file(&data.join("identity.lock"), true)
         .map_err(|e| e.to_string())?;
     hub_store::heavylock::refuse_unfinished_restore(data).map_err(|error| error.to_string())?;
-    let temp = Temp::new(&output, "backup")?;
+    let staging = Temp::new(&output, "backup")?;
+    let temp = Temp::new(&staging.0, "snapshot")?;
     let mut writers = vec![];
     for name in STORES {
         let source = paths.role(name);
@@ -290,6 +350,11 @@ pub fn create_paths(
     if with_files {
         for name in DIRS {
             for source in walk(&data.join(name))? {
+                if *name == crate::intake::uploads::INBOX
+                    && source.extension().is_some_and(|ext| ext == "part")
+                {
+                    continue; // The sender has not finished this file.
+                }
                 let relative = source.strip_prefix(data).map_err(|e| e.to_string())?;
                 let dest = temp.0.join(relative);
                 hub_store::hubdb::private_dir(dest.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -301,16 +366,14 @@ pub fn create_paths(
     let identity_complete = validate_identity(&temp.0, true)?;
     drop(writers);
     drop(identity_lock);
+    drop(_uploads);
+    drop(_heavy);
     let mut entries = vec![];
     for file in walk(&temp.0)? {
         entries.push(json!({"name":file.strip_prefix(&temp.0).unwrap().to_string_lossy(),"bytes":file.metadata().map_err(|e|e.to_string())?.len(),"sha256":hash(&file)?}));
     }
     let manifest = json!({"format":1,"session_key_present":temp.0.join("session.key").is_file(),"checkpoint":if identity_complete && with_files && temp.0.join("bank.sqlite").is_file() {"complete"} else if !with_files {"database-only"} else {"legacy-incomplete"},"created_at":crate::now(),"schema":schema(&temp.0.join("hub.sqlite"))?,"files":entries});
-    validate_stores(&temp.0, &manifest)?;
-    fs::write(
-        temp.0.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
+    fs::write(temp.0.join("manifest.json"), manifest_bytes(&manifest, MAX_MANIFEST)?)
     .map_err(|e| e.to_string())?;
     private(&temp.0.join("manifest.json"))?;
     let stamp = stamp.map(str::to_string).unwrap_or_else(timestamp);
@@ -318,7 +381,7 @@ pub fn create_paths(
         return Err("invalid backup timestamp".into());
     }
     let archive = output.join(format!("moneyhub-{stamp}.tar.gz"));
-    let partial = temp.0.join("archive.part");
+    let partial = staging.0.join("archive.part");
     if archive.exists() {
         return Err("backup already exists".into());
     }
@@ -346,6 +409,9 @@ pub fn create_paths(
         .finish()
         .and_then(|file| file.sync_all())
         .map_err(|e| e.to_string())?;
+    // Free the snapshot before reading the archive back through the restore checks.
+    drop(temp);
+    read_checked(&partial, &staging.0)?;
     fs::hard_link(&partial, &archive).map_err(|e| e.to_string())?;
     fs::remove_file(&partial).map_err(|e| e.to_string())?;
     Ok(
@@ -511,18 +577,10 @@ fn safe(name: &str) -> bool {
     }
     DIRS.contains(&root.as_ref()) && rest.iter().all(|p| matches!(p, Component::Normal(_)))
 }
-pub fn restore(path: &Path, data: &Path, force: bool, dry: bool) -> Result<Value> {
-    restore_paths(path, &Paths::local(data), force, dry)
-}
-pub fn restore_paths(path: &Path, paths: &Paths, force: bool, dry: bool) -> Result<Value> {
-    paths.validate()?;
-    let data = &paths.data;
+fn read_checked(path: &Path, parent: &Path) -> Result<(Temp, Value)> {
     let manifest = inspect(path)?;
-    let files = manifest
-        .at("files")
-        .as_array()
-        .ok_or("manifest files must be an array")?;
-    let temp = Temp::new(&std::env::temp_dir(), "moneyhub-restore")?;
+    let files = manifest.at("files").as_array().ok_or("manifest files must be an array")?;
+    let temp = Temp::new(parent, "moneyhub-restore")?;
     let mut wanted = BTreeMap::new();
     for entry in files {
         let name = entry.s("name");
@@ -539,7 +597,7 @@ pub fn restore_paths(path: &Path, paths: &Paths, force: bool, dry: bool) -> Resu
         .values()
         .map(|e| e.at("bytes").as_u64().ok_or("invalid manifest size"))
         .try_fold(0u64, |sum, n| n.map(|n| sum.saturating_add(n)))?;
-    if free_bytes(&temp.0).is_some_and(|free| declared > free) {
+    if declared > free_bytes(&temp.0).ok_or("cannot check free temporary space")? {
         return Err(format!(
             "the backup needs {declared} bytes of temporary space; not enough is free"
         ));
@@ -577,7 +635,7 @@ pub fn restore_paths(path: &Path, paths: &Paths, force: bool, dry: bool) -> Resu
             .mode(0o600)
             .open(&dest)
             .map_err(|e| e.to_string())?;
-        let copied = std::io::copy(&mut entry.by_ref().take(size + 1), &mut out)
+        let copied = std::io::copy(&mut entry.by_ref().take(size.saturating_add(1)), &mut out)
             .map_err(|e| e.to_string())?;
         if copied > size {
             return Err(format!("{name} does not match the manifest (the archive is damaged)"));
@@ -598,7 +656,120 @@ pub fn restore_paths(path: &Path, paths: &Paths, force: bool, dry: bool) -> Resu
         }
     }
     validate_stores(&temp.0, &manifest)?;
+    Ok((temp, manifest))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum RestoredAccess {
+    Preserve,
+    Reset,
+}
+
+// Work only on verified, private snapshots. No original store is moved until
+// both databases are ready, so the journal cannot install a live credential first.
+fn reset_access(root: &Path) -> Result<()> {
+    let stamp = crate::now();
+    for name in ["hub.sqlite", "passkeys.sqlite"] {
+        let path = root.join(name);
+        if name == "passkeys.sqlite" && !path.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| e.to_string())?;
+        // The installer copies the main database. Keep no changes in a separate WAL.
+        db.pragma_update(None, "journal_mode", "DELETE").map_err(|e| e.to_string())?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        if name == "passkeys.sqlite" {
+            tx.execute("UPDATE passkeys SET revoked_at=? WHERE revoked_at IS NULL", [&stamp])
+                .map_err(|e| e.to_string())?;
+        } else {
+            // Archives from before these features have only some of the tables.
+            let now: &[&dyn rusqlite::ToSql] = &[&stamp];
+            let none: &[&dyn rusqlite::ToSql] = &[];
+            for (table, sql, args) in [
+                ("settings", "DELETE FROM settings WHERE key IN ('auth.app_password','auth.credential','auth.device_epoch')", none),
+                ("access_sessions", "UPDATE access_sessions SET revoked_at=unixepoch() WHERE revoked_at IS NULL", none),
+                ("agent_tokens", "UPDATE agent_tokens SET revoked_at=? WHERE coalesce(revoked_at,'')=''", now),
+                ("device_tokens", "UPDATE device_tokens SET revoked_at=? WHERE coalesce(revoked_at,'')=''", now),
+                ("push_subscriptions", "DELETE FROM push_subscriptions", none),
+            ] {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+                    [table], |r| r.get(0),
+                ).map_err(|e| e.to_string())?;
+                if exists {
+                    tx.execute(sql, args).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    let key = root.join("session.key");
+    if key.try_exists().map_err(|e| e.to_string())? {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).map_err(|_| "random source unavailable")?;
+        fs::write(key, bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn restore(path: &Path, data: &Path, force: bool, dry: bool) -> Result<Value> {
+    restore_paths(path, &Paths::local(data), force, dry, RestoredAccess::Preserve)
+}
+pub fn restore_paths(
+    path: &Path, paths: &Paths, force: bool, dry: bool, access: RestoredAccess,
+) -> Result<Value> {
+    paths.validate()?;
+    let data = &paths.data;
+    let parent = std::env::temp_dir().canonicalize().map_err(|e| e.to_string())?;
+    if DIRS.iter().any(|name| parent.starts_with(paths.role(name))) {
+        return Err("the temporary directory overlaps files that restore replaces".into());
+    }
+    let (temp, manifest) = read_checked(path, &parent)?;
+    if access == RestoredAccess::Reset {
+        reset_access(&temp.0)?;
+        validate_stores(&temp.0, &manifest)?;
+    }
+    let files = manifest
+        .at("files")
+        .as_array()
+        .ok_or("manifest files must be an array")?;
+    let mut roles = vec![];
+    for name in STORES {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            roles.push(format!("{name}{suffix}"));
+        }
+    }
+    roles.extend(STORES.iter().chain(FILES).chain(DIRS).map(|name| name.to_string()));
+    if access == RestoredAccess::Reset {
+        // Never import a setup code. Retire the destination's code with its old stores.
+        if [paths.bank.as_path(), paths.statements.as_path()].contains(&data.join("setup-code.json").as_path()) {
+            return Err("a configured file overlaps the setup code".into());
+        }
+        roles.push("setup-code.json".into());
+    }
+    let destination = |role: &str| -> PathBuf {
+        for name in STORES {
+            if let Some(suffix) = role.strip_prefix(name) {
+                if ["-wal", "-shm", "-journal"].contains(&suffix) {
+                    return PathBuf::from(format!("{}{suffix}", paths.role(name).display()));
+                }
+            }
+        }
+        paths.role(role)
+    };
+    let check_space = || -> Result<()> {
+        let mut copies = CopySpace::default();
+        for role in &roles {
+            let dest = destination(role);
+            no_links(&dest)?;
+            copies.add(&temp.0.join(role), dest.parent().ok_or("destination has no parent")?)?;
+            copies.add(&dest, data)?;
+        }
+        Ok(())
+    };
     if dry {
+        check_space()?;
         return Ok(
             json!({"ok":true,"files":files.len(),"schema":manifest.at("schema"),"checkpoint":manifest.at("checkpoint"),"dry_run":true}),
         );
@@ -621,23 +792,6 @@ pub fn restore_paths(path: &Path, paths: &Paths, force: bool, dry: bool) -> Resu
             "unfinished restore: recover using restore-journal.json before continuing".into(),
         );
     }
-    let mut roles = vec![];
-    for name in STORES {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            roles.push(format!("{name}{suffix}"));
-        }
-    }
-    roles.extend(STORES.iter().chain(FILES).chain(DIRS).map(|name| name.to_string()));
-    let destination = |role: &str| -> PathBuf {
-        for name in STORES {
-            if let Some(suffix) = role.strip_prefix(name) {
-                if ["-wal", "-shm", "-journal"].contains(&suffix) {
-                    return PathBuf::from(format!("{}{suffix}", paths.role(name).display()));
-                }
-            }
-        }
-        paths.role(role)
-    };
     let mut present = vec![];
     for role in &roles {
         let dest = destination(role);
@@ -653,6 +807,7 @@ pub fn restore_paths(path: &Path, paths: &Paths, force: bool, dry: bool) -> Resu
         ));
     }
     let token = crate::random_token("")?;
+    check_space()?;
     let mut staged = Staged(vec![]);
     let aside = data.join(format!("pre-restore-{}-{token}", timestamp()));
     hub_store::hubdb::private_dir(&aside).map_err(|e| e.to_string())?;

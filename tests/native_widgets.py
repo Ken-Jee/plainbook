@@ -107,6 +107,19 @@ class Widgets(unittest.TestCase):
         self.snapshot(grant['token'], 401)
         OBSERVATIONS.append({'case': 'revoked/expired/foreign/restart', 'denied': True})
 
+    def test_a_legacy_mislabeled_balance_cannot_enable_dollar_forecasts(self):
+        token = self.grant()['token']
+        with sqlite3.connect(self.root/'bank.sqlite') as bank:
+            bank.execute("UPDATE transactions SET currency='EUR' WHERE account_id='acc_chk_synthetic'")
+        snapshot = self.snapshot(token)
+        self.assertEqual(snapshot['safe_to_spend']['reason'], 'unsupported_household_currency')
+        self.assertEqual(snapshot['upcoming']['reason'], 'unsupported_household_currency')
+        accounts = self.app.api('GET', '/api/accounts', cookie=self.cookie)
+        account = next(a for a in accounts['accounts'] if a['account_id'] == 'acc_chk_synthetic')
+        self.assertTrue(account['currency_excluded'])
+        self.assertIsNone(account['current_cents'])
+        self.assertIn('acc_chk_synthetic', accounts['net_worth']['excluded_account_ids'])
+
     def test_missing_empty_or_mixed_currency_withholds_household_amount(self):
         token = self.grant()['token']
         for currency in (None, '', 'EUR'):

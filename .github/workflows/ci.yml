@@ -1,6 +1,6 @@
 # Quick checks on pushes to main and on pull requests: the Rust build and tests, the JS tests, the packaging
-# tests and the shell scripts. The full suite (tools/test-all.sh) and the installer's end-to-end tests run
-# locally and in the release workflow.
+# tests and the shell scripts. Every release also requires tools/test-all.sh on its own commit
+# and separate installer tests for Linux and macOS.
 name: CI
 
 on:
@@ -45,4 +45,4 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --quiet pyyaml cryptography
-          .venv/bin/python -m unittest tests.test_packaging
+          .venv/bin/python -m unittest tests.test_packaging tests.test_release

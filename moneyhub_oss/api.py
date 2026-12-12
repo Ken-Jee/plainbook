@@ -261,7 +261,9 @@ class Hub:
             merchants = {r["merchant_key"]: r for r in hubdb.rows(self.hub, "SELECT * FROM merchants")}
             overrides = {r["transaction_id"]: r for r in hubdb.rows(self.hub, "SELECT * FROM txn_overrides")}
             rules = hubdb.rows(self.hub, "SELECT * FROM rules ORDER BY id")
-            raw = self.money.transactions()
+            accounts = self.money.accounts()
+            excluded = {a["account_id"] for a in accounts if a.get("currency_excluded")}
+            raw = [t for t in self.money.transactions() if t["currency"] == "USD" and t["account_id"] not in excluded]
             bank_amounts = {t["transaction_id"]: t["amount_cents"] for t in raw}
             entry_rows = hubdb.rows(self.hub, "SELECT * FROM entries ORDER BY id")
             entry_match = entriesmod.match_bank(entry_rows, raw)
@@ -276,7 +278,6 @@ class Hub:
                             and engine.receipt_counts(rside["receipts"].get(ln["receipt_id"]) or {})}
             txns = engine.apply_splits(engine.apply_overlays(raw, merchants, overrides, rules, tax, receipt_cats), splits, tax)
             del raw
-            accounts = self.money.accounts()
             as_of = _today()
             marks = {r["series_key"]: r for r in hubdb.rows(self.hub, "SELECT * FROM recurring_marks")}
             bill_rows = hubdb.rows(self.hub, "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id")
@@ -306,7 +307,7 @@ class Hub:
                 + [r[0] for r in self.hub.execute("SELECT category FROM item_rules UNION ALL SELECT category FROM receipt_items WHERE category IS NOT NULL "
                                                   "UNION ALL SELECT category FROM receipt_links WHERE category IS NOT NULL")] \
                 + foldersmod.live_category_refs(fdata)
-            history = {a["account_id"]: self.money.balance_history(a["account_id"]) for a in accounts}
+            history = {a["account_id"]: self.money.balance_history(a["account_id"]) for a in accounts if not a.get("currency_excluded")}
             recon = engine.reconcile(txns, accounts, tax, as_of, ts=ts, safe=safe, referenced_categories=refs,
                                      history=history, recurring=recurring, bank_amounts=bank_amounts,
                                      receipts={**rside, "splits": [p for ps in splits.values() for p in ps]},
@@ -365,6 +366,7 @@ class Hub:
         return {"as_of": stamp, "age_hours": round(stale_h, 1) if stale_h is not None else None,
                 "stale": stale_h is None or stale_h > self.cfg.stale_hours, "sync_ok": s.get("last_sync_ok"),
                 "error": s.get("error_code"), "institution": s.get("institution"), "transactions": s.get("transactions"),
+                "currency_excluded_count": len(self.money.currency_exclusions()),
                 "today": _today().isoformat(),
                 "categories": tax.as_list(), "roles": [{"id": r, "label": ROLE_LABEL[r]} for r in ROLES],
                 "sync": syncer.state(self.hub), "checks_ok": last.get("ok"), "checks_at": last.get("at"),
@@ -379,8 +381,10 @@ class Hub:
         nw = engine.net_worth(accounts)
         cash_hist = self._cash_history(accounts, txns, as_of, 90)
         month = as_of.isoformat()[:7]
-        budgets = hubdb.rows(self.hub, "SELECT * FROM budgets")
+        budgets = hubdb.rows(self.hub, "SELECT * FROM budget_versions")
         plan = engine.plan_month(txns, budgets, month, tax) if budgets else None
+        if plan and not plan["rows"]:
+            plan = None
         upcoming = _upcoming(rec)
         ins = engine.insights(txns, rec, accounts, as_of, tax, d["ts"], sts)
         checks = self.checks()
@@ -399,7 +403,7 @@ class Hub:
             "month": {"month": month, "day": as_of.day, "days": tot["days"],
                       "spent_cents": tot["this_month_cents"], "typical_cents": tot["typical_cents"], "projection_cents": tot["projection_cents"],
                       "planned_cents": plan["planned_cents"] if plan else None,
-                      "left_cents": plan["left_cents"] if plan else None, "has_plan": bool(budgets), "basis": d["ts"]["basis"]},
+                      "left_cents": plan["left_cents"] if plan else None, "has_plan": bool(plan), "basis": d["ts"]["basis"]},
             "upcoming": [{"series_key": r["series_key"], "merchant": r["merchant"], "merchant_key": r["merchant_key"], "date": r["next_expected"],
                           "amount_cents": _next_cents(r), "kind": r["kind"], "variable": r["variable"], "late": r.get("late"), "status": r.get("status"),
                           **_proj_fields(r)} for r in upcoming[:4]],
@@ -446,7 +450,7 @@ class Hub:
             return {"kind": "checks", "text": f"{n} thing{'s' if n > 1 else ''} to confirm", "link": "#/checks"}
         as_of = d["as_of"]
         soon = [b for b in safe["bills"] if 0 <= (date.fromisoformat(b["date"]) - as_of).days <= 2]
-        if soon:
+        if soon and safe.get("complete", True):
             b = soon[0]
             when = {0: "today", 1: "tomorrow", 2: "in 2 days"}[(date.fromisoformat(b["date"]) - as_of).days]
             after = engine.cash_after(safe, b["date"])
@@ -1104,9 +1108,9 @@ class Hub:
     def plan(self, month: str | None) -> dict:
         d = self.data()
         month = _month(month, d["as_of"].isoformat()[:7])
-        budgets = hubdb.rows(self.hub, "SELECT * FROM budgets")
+        budgets = hubdb.rows(self.hub, "SELECT * FROM budget_versions")
         p = engine.plan_month(d["txns"], budgets, month, d["tax"])
-        p["has_plan"] = bool(budgets)
+        p["has_plan"] = bool(p["rows"])
         p["suggested"] = engine.suggest_budgets(d["txns"], d["as_of"], d["tax"]) if not budgets else []
         p["day"] = d["as_of"].day if month == d["as_of"].isoformat()[:7] else None
         p["days"] = engine.days_in_month(month)
@@ -1129,10 +1133,19 @@ class Hub:
         self._bump()
         return {"category": cat, "month_from": month_from, "amount_cents": amount, "rollover": bool(rollover)}
 
-    def delete_budget(self, cat: str) -> dict:
-        n = self.hub.execute("DELETE FROM budgets WHERE category=?", (cat,)).rowcount
-        self._bump()
-        return {"deleted": n}
+    def delete_budget(self, cat: str, month: str | None = None) -> dict:
+        month = _month(month, _today().isoformat()[:7])
+        try:
+            date.fromisoformat(month + "-01")
+        except ValueError:
+            raise ApiError(400, "bad month")
+        n = self.hub.execute(
+            "INSERT INTO budget_stops(category, month_from) SELECT ?, ? WHERE "
+            "(SELECT removed FROM budget_versions WHERE category=? AND month_from<=? ORDER BY month_from DESC LIMIT 1)=0",
+            (cat, month, cat, month)).rowcount
+        if n:
+            self._bump()
+        return {"deleted": n, "month_from": month}
 
     def adopt_suggestions(self) -> dict:
         d = self.data()
@@ -2955,7 +2968,7 @@ class Hub:
             self._bump()
         d1 = self.data()
         checks = self.checks()
-        return {"id": fid, "undone": True, "summary": f"Undone: {row['summary']}", "safe_delta_cents": d1["safe"]["safe_cents"] - d0["safe"]["safe_cents"],
+        return {"id": fid, "undone": True, "summary": f"Undone: {row['summary']}", "safe_delta_cents": _safe_delta(d0, d1),
                 "remaining_checks": checks["count"], "progress": checks["progress"]}
 
     def feedback_list(self, q: dict) -> dict:
@@ -3038,7 +3051,7 @@ class Hub:
         out = []
         for a in d["accounts"]:
             own = [t for t in txns if t["account_id"] == a["account_id"]]
-            hist = engine.daily_balances(a.get("current_cents") or 0, own, as_of, 90, credit=a["type"] == "credit")
+            hist = [] if a.get("currency_excluded") else engine.daily_balances(a.get("current_cents") or 0, own, as_of, 90, credit=a["type"] == "credit")
             out.append({**a, "history": [{"date": h[0], "cents": h[1]} for h in hist], "txn_count": len(own)})
         return {"accounts": out, "utilization": engine.utilization(d["accounts"]),
                 "net_worth": engine.net_worth(d["accounts"]), "manual_assets": [], "manual_debts": [],
@@ -3050,7 +3063,7 @@ class Hub:
         if not a:
             raise ApiError(404, "no such account")
         own = [t for t in d["txns"] if t["account_id"] == aid]
-        hist = engine.daily_balances(a.get("current_cents") or 0, own, d["as_of"], 365, credit=a["type"] == "credit")
+        hist = [] if a.get("currency_excluded") else engine.daily_balances(a.get("current_cents") or 0, own, d["as_of"], 365, credit=a["type"] == "credit")
         names = {x["account_id"]: x["name"] for x in d["accounts"]}
         months = engine.month_range(own, d["as_of"])[-24:]
         return {**a, "history": [{"date": h[0], "cents": h[1]} for h in hist],
@@ -3535,7 +3548,7 @@ class Hub:
                 return 200, self.adopt_suggestions()
             r = re.fullmatch(r"/api/plan/([a-z0-9_.]+)", path)
             if r and m == "DELETE":
-                return 200, self.delete_budget(r.group(1))
+                return 200, self.delete_budget(r.group(1), query.get("month"))
             if path == "/api/subscriptions" and m == "GET":
                 return 200, self.subscriptions()
             if path == "/api/subscriptions/confirm" and m == "POST":
@@ -3788,6 +3801,11 @@ def _spend_all(d: dict) -> int:
     return sum(v for m in bm for n, v in bm[m].items() if tax.depth(n) == 0 and tax.role(n) in OUTFLOW_ROLES)
 
 
+def _safe_delta(d0: dict, d1: dict) -> int | None:
+    before, after = d0["safe"]["safe_cents"], d1["safe"]["safe_cents"]
+    return None if before is None or after is None else after - before
+
+
 def _impact(d0: dict, d1: dict, series_key: str | None = None) -> dict:
     s0, s1 = _txn_sig(d0), _txn_sig(d1)
     changed = {k for k in s0.keys() | s1.keys() if s0.get(k) != s1.get(k)}
@@ -3803,7 +3821,7 @@ def _impact(d0: dict, d1: dict, series_key: str | None = None) -> dict:
     amounts = d1["bank_amounts"]
     return {"transactions": len(changed), "cents": sum(abs(amounts.get(k, 0)) for k in changed),
             "months": sorted({dates[k][:7] for k in changed if k in dates}),
-            "safe_delta_cents": d1["safe"]["safe_cents"] - d0["safe"]["safe_cents"], "spend_delta_cents": _spend_all(d1) - _spend_all(d0)}
+            "safe_delta_cents": _safe_delta(d0, d1), "spend_delta_cents": _spend_all(d1) - _spend_all(d0)}
 
 
 def _summary(target: str, action: str, scope: str, imp: dict, cat_label: str | None, n_parts: int) -> str:

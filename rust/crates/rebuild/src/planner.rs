@@ -426,7 +426,7 @@ fn forecast(proj: &Projection, days: &[Value], safe: &Value, n: usize, carry: bo
     let estimate = any_unsure(&cur_rows);
     let current = json!({"until": days.first().map_or(safe.at("until").clone(), |d| d.at("date").clone()), "now_cents": safe.at("available_cents"),
         "bills_cents": safe.at("bills_cents"), "safe_cents": safe.at("safe_cents"), "known_safe_cents": safe_c, "bills": cur_rows, "state": if safe.at("complete") == &json!(false) { "incomplete" } else { state(avail, safe_c) },
-        "estimate": estimate, "complete": safe.at("complete"), "excluded_account_ids": safe.at("excluded_account_ids"), "unknown_bills_count": safe.at("unknown_bills_count")});
+        "estimate": estimate, "complete": safe.at("complete"), "account_ids": safe.at("account_ids"), "excluded_account_ids": safe.at("excluded_account_ids"), "unknown_bills_count": safe.at("unknown_bills_count")});
     let mut cols = Vec::new();
     let mut prev_left = safe_c;
     let mut carry_known = safe.at("complete") != &json!(false);

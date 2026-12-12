@@ -35,7 +35,7 @@ It builds the release binaries, runs every test group in order, logs each step, 
 | `js` | `node --test 'tests/js/*.test.mjs'` |
 | `contracts` | HTTP, owner/assistant, and MCP contract checks against the Rust server |
 | `native-browser` | Browser tests for recurring, figures, Home, and Paychecks against the Rust server |
-| `native-scripts` | End-to-end `tests/native_*.py` scripts against the Rust server |
+| `native-scripts` | End-to-end `tests/native_*.py` scripts, including identity and permissions upgrades from the checked pre-identity database in `tests/data/pre-identity.sql` |
 | `native-checks` | `tools.native_checks` parity checks against the Rust binaries |
 
 **Notes when running tests by hand:**
