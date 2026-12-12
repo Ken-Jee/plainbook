@@ -1617,13 +1617,21 @@ pub fn daily_balances(current: Cents, txns: &[&Tx], as_of: Day, days: usize, cre
     Ok(out)
 }
 
+pub fn dollar_account(a: &Value) -> bool {
+    !a.t("currency_excluded") && a.get("currency").is_none_or(|c| c == "USD")
+}
+
+pub fn has_dollar_balance(a: &Value) -> bool {
+    dollar_account(a) && !a.at("current_cents").is_null()
+}
+
 fn spendable(a: &Value) -> Cents {
+    if !dollar_account(a) { return Cents::ZERO; }
     if a.at("available_cents").is_null() { a.c("current_cents") } else { a.c("available_cents") }
 }
 
 pub fn checking_accounts(accounts: &[Value]) -> Vec<&Value> {
-    let c: Vec<&Value> = accounts.iter().filter(|a| a.s("type") == "depository" && a.s("subtype") == "checking").collect();
-    if c.is_empty() { accounts.iter().filter(|a| a.s("type") == "depository").collect() } else { c }
+    accounts.iter().filter(|a| a.s("type") == "depository" && a.s("subtype") == "checking").collect()
 }
 
 fn moved_in(v: &Value, within: impl Fn(Day) -> bool) -> bool {
@@ -1638,8 +1646,9 @@ pub fn safe_to_spend(accounts: &[Value], recurring: &[Value], as_of: Day, projec
                      next_payday: Option<Day>, payday_source: Option<&str>) -> Result<Value, Error> {
     let columns = next_payday.is_some();
     let checking = checking_accounts(accounts);
-    let excluded: Vec<_> = checking.iter().filter(|a| a.at("current_cents").is_null()).map(|a| a.at("account_id").clone()).collect();
-    let available = py::sum(checking.iter().filter(|a| !a.at("current_cents").is_null()).map(|a| spendable(a)))?;
+    let excluded: Vec<_> = checking.iter().filter(|a| !has_dollar_balance(a)).map(|a| a.at("account_id").clone()).collect();
+    let account_ids: Vec<_> = checking.iter().filter(|a| has_dollar_balance(a)).map(|a| a.at("account_id")).collect();
+    let available = py::sum(checking.iter().filter(|a| has_dollar_balance(a)).map(|a| spendable(a)))?;
     let mut incomes: Vec<&Value> =
         recurring.iter().filter(|r| r.s("kind") == "income" && r.t("active") && r.t("next_expected")).collect();
     incomes.sort_by_key(|r| -r.c("typical_cents"));
@@ -1662,7 +1671,7 @@ pub fn safe_to_spend(accounts: &[Value], recurring: &[Value], as_of: Day, projec
     }
     let mut left: HashMap<&str, Cents> = HashMap::new();
     for (aid, a) in &by_id {
-        if a.s("type") == "depository" && !checking_ids.contains(aid) {
+        if a.s("type") == "depository" && !checking_ids.contains(aid) && dollar_account(a) {
             left.insert(aid, spendable(a).max(Cents::ZERO));
         }
     }
@@ -1720,12 +1729,44 @@ pub fn safe_to_spend(accounts: &[Value], recurring: &[Value], as_of: Day, projec
     let bills = py::sum(items.iter().map(|x| x.c("amount_cents")))?;
     let unknown = items.iter().filter(|x| x.at("amount_cents").is_null()).count();
     let known_safe = py::sub(available, bills)?;
+    let complete = !account_ids.is_empty() && excluded.is_empty() && unknown == 0;
+    let basis = if checking.is_empty() {
+        "no checking account".to_string()
+    } else {
+        format!("available balance on checking, minus every bill expected before the next payday{}",
+                if estimates > 0 { " (incl. estimates from your list)" } else { "" })
+    };
     Ok(json!({
-        "complete":excluded.is_empty() && unknown == 0, "unknown_bills_count":unknown, "excluded_account_ids":excluded,
-        "known_safe_cents": known_safe, "safe_cents": if unknown == 0 { json!(known_safe) } else { Value::Null }, "available_cents": available, "bills_cents": bills, "bills_count": items.len(),
-        "estimates": estimates, "until": horizon.iso(), "payday_known": payday.is_some(),
-        "payday_source": source, "bills": items,
-        "basis": format!("available balance on checking, minus every bill expected before the next payday{}",
-                         if estimates > 0 { " (incl. estimates from your list)" } else { "" }),
+        "complete":complete, "unknown_bills_count":unknown, "account_ids":account_ids, "excluded_account_ids":excluded,
+        "known_safe_cents":known_safe, "safe_cents":complete.then_some(known_safe), "available_cents":available,
+        "bills_cents":bills, "bills_count":items.len(), "estimates":estimates, "until":horizon.iso(),
+        "payday_known":payday.is_some(), "payday_source":source, "bills":items, "basis":basis,
     }))
+}
+
+#[test]
+fn safe_to_spend_requires_checking_and_identifies_contributors() {
+    let savings = json!({"account_id":"s","type":"depository","subtype":"savings","current_cents":200000});
+    let checking = json!({"account_id":"c","type":"depository","subtype":"checking","current_cents":3000});
+    let safe = |a: &[Value]| safe_to_spend(a, &[], Day::parse_iso("2030-06-15").unwrap(),
+        &Projection::default(), None, None, None).unwrap();
+    for accounts in [vec![savings.clone()], vec![]] {
+        let s = safe(&accounts);
+        assert_eq!(s["safe_cents"], Value::Null);
+        assert_eq!(s["complete"], false);
+        assert_eq!(s["account_ids"], json!([]));
+        assert!(s.s("basis").contains("checking"));
+    }
+    let missing = json!({"account_id":"m","type":"depository","subtype":"checking","current_cents":null,"currency":"USD"});
+    let euro = json!({"account_id":"e","type":"depository","subtype":"checking","current_cents":2000,"currency":"EUR"});
+    let partial = safe(&[checking.clone(), missing, euro]);
+    assert_eq!(partial["account_ids"], json!(["c"]));
+    assert_eq!(partial["excluded_account_ids"], json!(["m", "e"]));
+    assert_eq!(partial["known_safe_cents"], 3000);
+    assert_eq!(partial["safe_cents"], Value::Null);
+    assert_eq!(partial["complete"], false);
+    let s = safe(&[savings, checking]);
+    assert_eq!(s["safe_cents"], 3000);
+    assert_eq!(s["account_ids"], json!(["c"]));
+    assert_eq!(s["complete"], true);
 }

@@ -104,7 +104,16 @@ pub fn sync(path: &Path) -> Result<Value> {
             return Err(e.to_string());
         }
     };
-    let got = sources::simplefin(&payload, &item, &end.iso())?;
+    let result = if truthy(payload.at("errlist")) || truthy(payload.at("errors")) {
+        Err("bridge error".to_string())
+    } else {
+        sources::simplefin(&payload, &item, &end.iso())
+    };
+    let Ok(got) = result else {
+        store.db.execute("INSERT INTO items(item_id,env,token_item,bank_last_failure) VALUES(?,'simplefin',?,?) ON CONFLICT(item_id) DO UPDATE SET bank_last_failure=excluded.bank_last_failure",params![item,cipher.encrypt(&access)?,crate::now()]).map_err(|e|e.to_string())?;
+        store.record_run(&item, &started, false, None, Some("SIMPLEFIN_ERROR"))?;
+        return Err("SimpleFIN sent an error or an incomplete response. Try syncing again.".into());
+    };
     let transactions = got
         .at("transactions")
         .as_array()
@@ -129,23 +138,18 @@ pub fn sync(path: &Path) -> Result<Value> {
         }
     }
     let ids: BTreeSet<_> = transactions.iter().map(|r| r.s("transaction_id")).collect();
-    let account_ids: BTreeSet<_> = accounts.iter().map(|r| r.s("account_id")).collect();
+    let account_ids: BTreeSet<_> = got.at("listed_accounts").as_array().into_iter()
+        .flatten().filter_map(Value::as_str).collect();
     let mut removed = vec![];
     if !account_ids.is_empty() {
         for row in views::db::rows(&store.db,"SELECT transaction_id,account_id FROM transactions WHERE item_id=? AND pending=1 AND date>=?",params![item,start.iso()]).map_err(|e|e.to_string())?{if account_ids.contains(row.s("account_id"))&&!ids.contains(row.s("transaction_id")){removed.push(row.s("transaction_id").to_string());}}
     }
     let stamp = crate::now();
-    if truthy(payload.at("errlist")) {
-        store.db.execute("INSERT INTO items(item_id,env,token_item,bank_last_failure) VALUES(?,'simplefin',?,?) ON CONFLICT(item_id) DO UPDATE SET bank_last_failure=excluded.bank_last_failure",params![item,cipher.encrypt(&access)?,stamp]).map_err(|e|e.to_string())?;
-        store.record_run(&item, &started, false, None, Some("SIMPLEFIN_ERROR"))?;
-        return Err(format!(
-            "simplefin: the bridge reported {} error(s)",
-            payload.at("errlist").as_array().map_or(0, Vec::len)
-        ));
-    }
     store.upsert_item(&json!({"item_id":item,"env":"simplefin","token_item":cipher.encrypt(&access)?,"institution_name":got.at("institution"),"bank_last_success":stamp}))?;
     store.upsert_accounts(&item, &accounts, &stamp)?;
-    let counts = store.apply_sync(&item, &added, &modified, &removed, Some(&end.iso()), false)?;
+    // Keep the shared history window open after a balance-only read.
+    let next = if account_ids.len() == accounts.len() { Some(end.iso()) } else { cursor };
+    let counts = store.apply_sync(&item, &added, &modified, &removed, next.as_deref(), false)?;
     store.record_run(&item, &started, true, Some(&counts), None)?;
     Ok(counts)
 }

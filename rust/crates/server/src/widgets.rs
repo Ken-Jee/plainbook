@@ -55,7 +55,9 @@ pub fn snapshot(hub: &mut Hub, request: &Req, grant: &Value) -> Out {
             Err(_) => return Out::crash("OperationalError"),
         };
         let accounts = data.d.at("accounts").as_array().map(Vec::as_slice).unwrap_or(&[]);
-        if accounts.is_empty() || accounts.iter().any(|row| row.at("currency").as_str() != Some("USD")) {
+        // An upload without a balance has no balance currency. The exclusion
+        // flag checks actual balance and transaction rows, including missing codes.
+        if accounts.is_empty() || accounts.iter().any(|row| row.at("currency_excluded") == true) {
             upcoming = json!({"status":"unavailable","reason":"unsupported_household_currency","items":[],"total":null,"truncated":false});
             safe = json!({"status":"unavailable","reason":"unsupported_household_currency","amount_cents":null,"currency":null,"until":null});
         } else {

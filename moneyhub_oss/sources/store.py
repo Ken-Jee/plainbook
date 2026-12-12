@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -66,6 +67,14 @@ def secure_dir(path: Path) -> Path:
 
 def ensure_schema(db: sqlite3.Connection) -> None:
     db.executescript(SCHEMA)
+    if "observed_at" not in {r[1] for r in db.execute("PRAGMA table_info(balances)")}:
+        # Only imports from before statement dates were saved get a fallback.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE balances ADD COLUMN observed_at TEXT")
+            db.execute("""UPDATE balances SET observed_at=date(fetched_at)
+                          WHERE current_cents IS NOT NULL AND account_id IN
+                            (SELECT account_id FROM accounts JOIN items USING(item_id) WHERE env='file')""")
     cols = [r[1] for r in db.execute("PRAGMA table_info(accounts)")]
     if "mask" not in cols:
         db.execute("ALTER TABLE accounts ADD COLUMN mask TEXT")
@@ -90,6 +99,16 @@ class Store:
     def close(self) -> None:
         self.db.close()
 
+    @contextmanager
+    def transaction(self):
+        # File imports group the item, account, balance and all rows in one transaction.
+        if self.db.in_transaction:
+            yield
+            return
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
+
     def upsert_item(self, item_id: str, env: str, token_item: str, institution_id: str | None,
                     institution_name: str | None, item_error: str | None,
                     bank_success: str | None, bank_failure: str | None) -> None:
@@ -107,8 +126,7 @@ class Store:
              bank_success, bank_failure))
 
     def upsert_accounts(self, item_id: str, accounts: list[dict], fetched_at: str) -> None:
-        with self.db:
-            self.db.execute("BEGIN")
+        with self.transaction():
             for a in accounts:
                 self.db.execute(
                     """INSERT INTO accounts(account_id, item_id, name, official_name, type, subtype, updated_at, mask)
@@ -119,10 +137,15 @@ class Store:
                     (a["account_id"], item_id, a.get("name"), a.get("official_name"),
                      a.get("type"), a.get("subtype"), fetched_at, _mask(a.get("mask"))))
                 b = a.get("balances") or {}
+                # A file with no ledger balance adds no observation.
+                if "observed_at" in b and b.get("current") is None:
+                    continue
                 self.db.execute(
-                    """INSERT OR REPLACE INTO balances VALUES(?,?,?,?,?,?)""",
+                    """INSERT OR REPLACE INTO balances(account_id,fetched_at,current_cents,available_cents,
+                       limit_cents,currency,observed_at) VALUES(?,?,?,?,?,?,?)""",
                     (a["account_id"], fetched_at, cents(b.get("current")), cents(b.get("available")),
-                     cents(b.get("limit")), b.get("iso_currency_code") or b.get("unofficial_currency_code")))
+                     cents(b.get("limit")), b.get("iso_currency_code") or b.get("unofficial_currency_code"),
+                     b.get("observed_at")))
 
     def cursor(self, item_id: str) -> str | None:
         row = self.db.execute("SELECT cursor FROM items WHERE item_id=?", (item_id,)).fetchone()
@@ -138,8 +161,7 @@ class Store:
         placeholders = ",".join("?" * (len(TXN_COLS) + 1))
         updates = ", ".join(f"{c}=excluded.{c}" for c in TXN_COLS[1:]) + ", updated_at=excluded.updated_at"
         changed = " OR ".join(f"transactions.{c} IS NOT excluded.{c}" for c in TXN_COLS[1:])
-        with self.db:
-            self.db.execute("BEGIN")
+        with self.transaction():
             for kind, rows in (("added", added), ("modified", modified)):
                 for t in rows:
                     cur = self.db.execute(

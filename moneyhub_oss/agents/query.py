@@ -171,7 +171,8 @@ class Query:
         sql = (f"SELECT a.account_id, a.item_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask_col}, "
                "b.current_cents, b.available_cents, b.limit_cents, b.currency, b.fetched_at "
                "FROM accounts a LEFT JOIN balances b ON b.account_id = a.account_id "
-               "AND b.fetched_at = (SELECT MAX(fetched_at) FROM balances WHERE account_id = a.account_id) WHERE 1=1")
+               "AND b.fetched_at = (SELECT fetched_at FROM balances WHERE account_id = a.account_id "
+               f"ORDER BY {self.hub.money.balance_order()} LIMIT 1) WHERE 1=1")
         args: list = []
         if account:
             sql += " AND a.account_id=?"
@@ -194,8 +195,11 @@ class Query:
         args.extend(params)
         sql += " ORDER BY a.type, a.subtype, a.name"
         out = []
+        excluded = self.hub.money.currency_exclusions()
         for row in self.hub.money.conn.execute(sql, tuple(args)):
             item = dict(row)
+            if item["account_id"] in excluded:
+                item.update(current_cents=None, available_cents=None, limit_cents=None)
             try:
                 redaction = self._redaction(scopes, item["account_id"], (item.get("fetched_at") or "")[:10] or None)
             except AgentDenied:
@@ -313,6 +317,9 @@ class Query:
         where, params = self._transaction_where(scopes, account, start, end, None, category)
         if not where:
             return {"count": 0, "value": 0, "groups": []}
+        if self.hub.money.conn.execute(
+                "SELECT 1 FROM transactions WHERE (" + where + ") AND currency IS NOT 'USD' LIMIT 1", tuple(params)).fetchone():
+            raise AgentInputError("Totals need transactions in USD. Choose a USD account.")
         count, total = self.hub.money.conn.execute(
             "SELECT count(*), COALESCE(SUM(-amount_cents),0) FROM transactions WHERE " + where,
             tuple(params)).fetchone()
@@ -336,6 +343,8 @@ class Query:
         if not sql:
             return []
         raw = [dict(r) for r in self.hub.money.conn.execute(sql, tuple(params))]
+        if any(r.get("currency") != "USD" for r in raw):
+            raise AgentInputError("Totals need transactions in USD. Choose a USD account.")
         if not raw:
             return []
         ids = [r["transaction_id"] for r in raw]

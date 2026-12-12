@@ -216,7 +216,7 @@ fn process_file(
             .into_iter()
             .collect()
     };
-    let got = json!({"transactions":rows,"accounts":accounts,"institution":parsed.at("institution"),"balance":parsed.at("balance")});
+    let got = json!({"transactions":rows,"accounts":accounts,"institution":parsed.at("institution"),"balance":parsed.at("balance"),"observed_at":parsed.at("observed_at"),"nickname":parsed.at("nickname")});
     let currency = parsed
         .at("currency")
         .as_str()
@@ -235,6 +235,10 @@ fn process_file(
         Ok((counts, _)) => {
             cat.record(sha, Some(&name), Some(&version), Some("loaded"), None, None)?;
             value["status"] = json!("loaded");
+            value["accounts"] = json!(accounts.len());
+            if let Some(name) = counts.get("new_account") {
+                value["new_account"] = name.clone();
+            }
             for key in ["added", "modified", "removed"] {
                 value[key] = counts.at(key).clone();
             }

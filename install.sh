@@ -219,7 +219,6 @@ NoNewPrivileges=yes
 WantedBy=default.target
 EOF
   done
-  systemctl --user daemon-reload
 }
 
 write_launchd() {
@@ -263,8 +262,8 @@ proc_start() {  # when PID started, to tell it from a later process that got the
 pid_alive() {  # pid_alive FILE: the process in FILE is still the Plainbook program that was started
   [ -f "$1" ] || return 1
   pid=$(sed -n 1p "$1" 2>/dev/null) || return 1
-  case $pid in ''|*[!0-9]*) return 1 ;; esac
-  kill -0 "$pid" 2>/dev/null || return 1
+  case $pid in ''|0*|*[!0-9]*) return 1 ;; esac
+  running "$pid" || return 1
   started_at=$(sed -n 2p "$1" 2>/dev/null)
   [ -z "$started_at" ] || [ "$(proc_start "$pid")" = "$started_at" ] || return 1
   if [ -r "/proc/$pid/cmdline" ]; then tr '\0' ' ' < "/proc/$pid/cmdline"
@@ -310,24 +309,55 @@ start_services() {  # start_services MODE
   esac
 }
 
+wait_stopped() {
+  n=0
+  while running "$1" && [ $n -lt 20 ]; do sleep 1; n=$((n + 1)); done
+  ! running "$1"
+}
+
 stop_services() {  # stop_services MODE [SERVICES]: all three, or those named
   list=${2-$services}
   case $1 in
     systemd)
-      systemd_ok || return 0
-      for s in $list; do systemctl --user stop "$(unit_name "$s").service" 2>/dev/null || true; done ;;
+      systemd_ok || { say "Cannot reach the systemd user manager."; return 1; }
+      for s in $list; do
+        unit="$(unit_name "$s").service"
+        pid=$(systemctl --user show --all -p MainPID --value "$unit") || return 1
+        systemctl --user stop "$unit" || return 1
+        # An unloaded unit can lose its MainPID property. Check the PID we saw
+        # before stopping, and reject a restart or an unreachable manager.
+        status=$(systemctl --user is-active "$unit") || :
+        case $status in
+          inactive|failed) ;;
+          *) say "Cannot confirm $unit stopped (state: ${status:-unknown})."; return 1 ;;
+        esac
+        case $pid in
+          0|'') ;;
+          *[!0-9]*) say "Could not read the process ID for $unit."; return 1 ;;
+          *) wait_stopped "$pid" || { say "$unit is still running (PID $pid)."; return 1; } ;;
+        esac
+      done ;;
     launchd)
-      for s in $list; do launchctl bootout "gui/$(id -u)/$(label "$s")" 2>/dev/null || true; done ;;
+      launchd_ok || return 1
+      for s in $list; do
+        job="gui/$(id -u)/$(label "$s")"
+        if details=$(launchctl print "$job" 2>/dev/null); then
+          pid=$(printf '%s\n' "$details" | awk '$1=="pid" && $2=="=" { print $3; exit }')
+          launchctl bootout "$job" || return 1
+          [ -z "$pid" ] || wait_stopped "$pid" || return 1
+          if launchctl print "$job" >/dev/null 2>&1; then return 1; fi
+        fi
+      done ;;
     background)
       for s in $list; do
         pidfile="$prog/run/$s.pid"
         if pid_alive "$pidfile"; then
-          kill "$pid" 2>/dev/null || true
-          n=0
-          while running "$pid" && [ $n -lt 20 ]; do sleep 1; n=$((n + 1)); done
+          kill "$pid" 2>/dev/null || ! running "$pid" || return 1
+          wait_stopped "$pid" || return 1
         fi
-        rm -f "$pidfile"
+        rm -f "$pidfile" || return 1
       done ;;
+    *) return 1 ;;
   esac
 }
 
@@ -369,10 +399,33 @@ show_status() {
   say "http://127.0.0.1:$p/api/health: $(http_status "http://127.0.0.1:$p/api/health")"
 }
 
-wait_healthy() {  # wait_healthy PORT
-  n=0
+service_pids() {
+  for s in $services; do
+    case $mode in
+      systemd)
+        unit="$(unit_name "$s").service"
+        systemctl --user is-active --quiet "$unit" || return 1
+        pid=$(systemctl --user show -p MainPID --value "$unit") || return 1 ;;
+      launchd)
+        pid=$(launchctl print "gui/$(id -u)/$(label "$s")" 2>/dev/null | awk '$1=="pid" && $2=="=" { print $3; exit }') ;;
+      background) pid_alive "$prog/run/$s.pid" || return 1 ;;
+    esac
+    case $pid in ''|0|*[!0-9]*) return 1 ;; esac
+    running "$pid" || return 1
+    echo "$pid"
+  done
+}
+
+wait_healthy() {  # two consecutive healthy samples with the same app, sync and jobs processes
+  n=0 previous=''
   while [ $n -lt 60 ]; do
-    [ "$(http_status "http://127.0.0.1:$1/api/health")" = 200 ] && return 0
+    if [ "$(http_status "http://127.0.0.1:$1/api/health")" = 200 ] && current=$(service_pids); then
+      [ "$current" != "$previous" ] || return 0
+      previous=$current
+    else
+      previous=''
+      if [ "$mode" = background ] && [ $n -ge 2 ] && ! service_pids >/dev/null; then return 1; fi
+    fi
     sleep 1
     n=$((n + 1))
   done
@@ -518,11 +571,94 @@ cmd_hint() {
 # The version in a `moneyhub --version` line ("moneyhub 0.1.0"; "plainbook 0.1.0" also counts).
 version_of() { sed -n -e 's/^moneyhub //p' -e 's/^plainbook //p'; }
 
-# Replace FILE in place with a new copy, the way an update must: running scripts keep reading the old one.
-put() {  # put SOURCE DEST MODE
-  cp "$1" "$2.new"
-  chmod "$3" "$2.new"
-  mv -f "$2.new" "$2"
+# Keep a complete private copy of both sets of files. Live databases, bank keys and
+# sync.env are never part of the switch.
+install_files() {  # install_files ACTION
+  for f in bin/moneyhub bin/plainbook install.sh LICENSE NOTICES services; do "$1" "$f" "$prog/$f"; done
+  "$1" command "$cmd"
+  "$1" plainbook.env "$settings"
+  if [ "$mode" != background ]; then
+    for s in $services; do "$1" "$(basename "$(service_file "$s")")" "$(service_file "$s")"; done
+  fi
+}
+
+save_file() {
+  if [ -f "$2" ] || [ -L "$2" ]; then cp -pP "$2" "$prior/$1"; fi
+}
+
+switch_file() {
+  rm -f "$2.new"
+  if [ -f "$source_dir/$1" ] || [ -L "$source_dir/$1" ]; then
+    cp -pP "$source_dir/$1" "$2.new"
+    mv -f "$2.new" "$2"
+  else
+    rm -f "$2"  # absent in the previous installation
+  fi
+}
+
+prepare_install() {
+  case $new_version in ''|*[!A-Za-z0-9.-]*) die "unexpected program version" ;; esac
+  stage=$(mktemp -d "$prog/.update-$new_version.XXXXXX")
+  next="$stage/new" prior="$stage/previous"
+  mkdir -p "$next/bin" "$prior/bin" "$prog/bin" "$bindir"
+  install_files save_file
+  save_file VERSION "$prog/VERSION"
+  cp "$new/moneyhub" "$next/bin/moneyhub"
+  chmod 755 "$next/bin/moneyhub"
+  ln -s moneyhub "$next/bin/plainbook"
+  for f in install.sh LICENSE NOTICES; do cp "$new/$f" "$next/$f"; chmod 644 "$next/$f"; done
+  echo "$mode" > "$next/services"
+  echo "$new_version" > "$next/VERSION"
+  if [ -f "$settings" ]; then cp "$settings" "$next/plainbook.env"; fi
+  (settings="$next/plainbook.env"; write_settings "$port")
+  (cmd="$next/command"; write_command)
+  case $mode in
+    systemd) mkdir -p "$units"; (units=$next; write_systemd) ;;
+    launchd) mkdir -p "$agents"; (agents=$next; write_launchd) ;;
+  esac
+  [ "$("$next/bin/moneyhub" --version | version_of)" = "$new_version" ] || die "staged program did not run"
+  sh -n "$next/command"
+  sh -n "$next/install.sh"
+}
+
+recover_install() {
+  if [ "$phase" = starting ]; then
+    stop_services "$mode" || die "could not stop all new services. Keep $stage and stop them before retrying."
+    # A different binary may already have migrated the databases.
+    if [ ! -f "$prior/bin/moneyhub" ] || [ "$(sha256 "$prior/bin/moneyhub")" != "$binary_hash" ]; then
+      die "The new services are stopped. The data may have been upgraded. Keep $stage and check $(where_logs "$mode"). Retry version $new_version. Restore a pre-update backup before going back to an older program."
+    fi
+    phase=switching
+  fi
+  if [ "$phase" = switching ]; then
+    source_dir=$prior
+    install_files switch_file
+    switch_file VERSION "$prog/VERSION"
+    if [ "$mode" = systemd ]; then systemctl --user daemon-reload; fi
+  fi
+  if [ -n "$old_mode" ]; then
+    start_services "$old_mode"
+    if [ "$phase" != stopping ]; then
+      wait_healthy "$old_port" || die "check the previous services with $(cmd_hint) status and keep $stage"
+      say "The previous version and settings are back in use."
+    fi
+  fi
+}
+
+finish_install() {
+  trap - EXIT HUP INT TERM
+  rm -r "$tmp" ${tmp2:+"$tmp2"} 2>/dev/null || true
+  if [ -n "$phase" ]; then
+    say "The update did not finish. If recovery fails, the saved files are in $stage."
+    set +e
+    (set -e; recover_install)
+    recovered=$?
+    set -e
+    if [ "$recovered" != 0 ]; then stage=''; fi
+  fi
+  if [ -n "$locked" ]; then rmdir "$prog/.updating"; fi
+  if [ -n "$stage" ]; then rm -r "$stage"; fi
+  exit "$1"
 }
 
 # --- Actions -----------------------------------------------------------------------------------------
@@ -540,8 +676,9 @@ install() {
   fi
 
   tmp=$(mktemp -d 2>/dev/null || mktemp -d -t plainbook)
-  tmp2=''
-  trap 'rm -r "$tmp" ${tmp2:+"$tmp2"} 2>/dev/null || true' EXIT
+  tmp2='' stage='' phase='' locked=''
+  trap 'finish_install "$?"' EXIT
+  trap 'exit 1' HUP INT TERM
   say "Downloading Plainbook${version:+ $version} for $tgt..."
   fetch "$base/$asset" "$tmp/$asset" || die "could not download $base/$asset"
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download $base/SHA256SUMS"
@@ -559,41 +696,48 @@ install() {
     [ -n "$new_version" ] || die "the downloaded program does not run on this computer; nothing was changed"
   fi
 
-  old_version=$(cat "$prog/VERSION" 2>/dev/null || true)
-  old_mode=$(recorded_mode)
-  [ -n "$port" ] || port=$(current_port)
-  pick_mode
-
-  [ -z "$old_mode" ] || stop_services "$old_mode"
-  if port_in_use "$port"; then
-    if [ -n "$old_mode" ]; then start_services "$old_mode"; fi
-    die "something else is using port $port. Run the installer again with another port: ... | sh -s -- --port $((port + 1))"
-  fi
-  if [ -n "$old_mode" ] && [ "$old_mode" != "$mode" ]; then remove_services "$old_mode"; fi
-
   umask 077
   make_dir "$prog"
+  if ! mkdir "$prog/.updating" 2>/dev/null; then
+    [ -d "$prog/.updating" ] || die "could not create the update lock in $prog. Check the folder permissions."
+    die "another update may be running. Wait for it to finish. If it was interrupted and no update is running, run this command and then retry:
+  rmdir $(shq "$prog/.updating")"
+  fi
+  locked=1
+  old_version=$(cat "$prog/VERSION" 2>/dev/null || true)
+  old_mode=$(recorded_mode)
+  old_port=$(current_port)
+  [ -n "$port" ] || port=$old_port
+  # Use the manager that owns the running services.
+  case $old_mode in
+    '') pick_mode ;;
+    systemd|launchd|background) mode=$old_mode ;;
+    *) die "unknown service manager in $prog/services" ;;
+  esac
   mkdir -p "$data"
   [ "$os" = mac ] || make_dir "$logs"
-  mkdir -p "$prog/bin"
   chmod 700 "$prog" "$data"
-  put "$new/moneyhub" "$prog/bin/moneyhub" 755
-  ln -sf moneyhub "$prog/bin/plainbook"   # the same program under its new name; the plainbook command runs it
-  # This script may be the installed install.sh itself (plainbook update), still being read: put
-  # replaces it with a new file instead of writing over it.
-  for f in install.sh LICENSE NOTICES; do put "$new/$f" "$prog/$f" 644; done
-  echo "$new_version" > "$prog/VERSION"
-  write_settings "$port"
-  write_command
-  case $mode in
-    systemd) write_systemd ;;
-    launchd) write_launchd ;;
-  esac
-  echo "$mode" > "$prog/services"
+  prepare_install
+  binary_hash=$(sha256 "$next/bin/moneyhub")
+  [ -n "$binary_hash" ] || die "could not check the staged program"
+  if [ -n "$old_mode" ]; then
+    phase=stopping
+    stop_services "$old_mode" || die "could not stop all previous services. Check $(cmd_hint) status before retrying."
+  fi
+  phase=stopped
+  if port_in_use "$port"; then
+    die "something else is using port $port. Run the installer again with another port: ... | sh -s -- --port $((port + 1))"
+  fi
+  phase=switching
+  source_dir=$next
+  install_files switch_file
+  if [ "$mode" = systemd ]; then systemctl --user daemon-reload; fi
+  phase=starting
   start_services "$mode"
-
   url="http://127.0.0.1:$port"
-  wait_healthy "$port" || die "Plainbook did not answer on $url within a minute. See $(where_logs "$mode")"
+  wait_healthy "$port" || die "the app or a worker did not start. See $(where_logs "$mode")"
+  switch_file VERSION "$prog/VERSION"
+  phase=''
 
   code_line=$("$cmd" setup-code 2>&1 || true)
   code=$(printf '%s\n' "$code_line" | sed -n 's/^setup code \([A-Z0-9-]*\).*/\1/p')
@@ -630,8 +774,10 @@ install() {
   open_browser "$url"
 }
 
-confirm() {  # confirm QUESTION: yes, unless a person at a terminal answers no
-  (exec </dev/tty) 2>/dev/null || return 0
+confirm() {
+  # Unattended deletion needs a second, explicit confirmation tied to this folder.
+  [ "${PLAINBOOK_CONFIRM_DELETE:-}" != "$prog" ] || return 0
+  (exec </dev/tty) 2>/dev/null || return 1
   printf '%s [y/N] ' "$1" > /dev/tty
   read -r answer < /dev/tty || return 1
   case $answer in [Yy]*) return 0 ;; *) return 1 ;; esac
@@ -646,7 +792,8 @@ uninstall() {
     done
     [ -z "$keep" ] || die "--delete-data deletes only folders this installer made, and these it did not:$keep
 Nothing was removed. Delete them yourself if you mean to, or run --uninstall without --delete-data."
-    confirm "Delete Plainbook with all your data, settings and your bank key?" \
+    say "This deletes $prog (including your data) and $conf (settings and bank key)."
+    confirm "Delete Plainbook and both folders?" \
       || die "nothing was removed"
   fi
   mode=$(recorded_mode)

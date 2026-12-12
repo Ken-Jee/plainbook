@@ -170,6 +170,72 @@ case ${EXPECT_MODE:-} in
     ok "all three background processes run" ;;
 esac
 
+# Fail real commands once, in a throwaway background install only. The retry must
+# keep the original credentials, port and installer, with all three processes alive.
+if [ "$(cat "$prog/services")" = background ]; then
+  faults="$HOME/faults"
+  mkdir "$faults"
+  cp "$prog/install.sh" "$faults/original"
+  for tool in cp mv curl nohup sleep; do
+    {
+      echo '#!/bin/sh'
+      echo "real=$(command -v "$tool")"
+      cat <<'EOF'
+case "$fault:${0##*/}:$*" in
+  copy:cp:*/NOTICES*|switch:mv:*"/install.sh"|worker:nohup:*" schedule "*)
+    if mkdir "$HOME/faults/hit" 2>/dev/null; then exit 1; fi ;;
+  health:curl:*":$fault_port/api/health") echo 000; exit 0 ;;
+  health:sleep:1|stop:sleep:1) exec "$real" 0.1 ;;
+esac
+exec "$real" "$@"
+EOF
+    } > "$faults/$tool"
+    chmod +x "$faults/$tool"
+  done
+  for fault in stop copy switch worker health; do
+    echo "== failed $fault during update"
+    if [ "$fault" = stop ]; then
+      stalled=$(head -n 1 "$prog/run/sync.pid")
+      kill -STOP "$stalled"
+    fi
+    result=0
+    out=$(curl -fsSL "$base/install.sh" | PATH="$faults:$PATH" fault="$fault" fault_port="$((port+1))" PLAINBOOK_DOWNLOAD_BASE=$base/longer sh -s -- --port "$((port+1))" 2>&1) || result=$?
+    if [ "$fault" = stop ]; then
+      kill -CONT "$stalled" || fail "lost the stalled worker"
+      [ "$(head -n 1 "$prog/run/sync.pid")" = "$stalled" ] || fail "lost the surviving PID"
+      sleep 1
+      "$cmd" start
+    fi
+    [ "$result" != 0 ] || fail "ignored $fault failure"
+    [ "$(cksum < "$prog/install.sh")" = "$(cksum < "$faults/original")" ] || fail "$fault changed the installer"
+    case $fault in copy|switch|worker) [ -d "$faults/hit" ] || fail "did not inject $fault" ;; esac
+    [ ! -d "$faults/hit" ] || rmdir "$faults/hit"
+    [ "$(login "$pw")" = 200 ] || { echo "$out"; fail "lost sign-in after $fault"; }
+    [ "$("$cmd" status | grep -c ': running')" = 3 ] || fail "missing process after $fault"
+    ok "recovered from $fault failure"
+  done
+  if [ "$(uname -s)" = Linux ]; then
+    echo "== keep the old program after a different binary fails health checks"
+    if out=$(curl -fsSL "$base/install.sh" | PATH="$faults:$PATH" fault=health fault_port="$port" PLAINBOOK_DOWNLOAD_BASE=$base/changed sh 2>&1); then
+      fail "ignored failed health check on a changed program"
+    fi
+    echo "$out" | grep -q "pre-update backup" || { echo "$out"; fail "missing recovery instructions"; }
+    [ "$(status "$url/api/health")" != 200 ] || fail "automatically downgraded after possible migration"
+    set -- "$prog"/.update-*/previous
+    [ -x "$1/bin/moneyhub" ] && [ -f "$1/plainbook.env" ] || fail "missing recovery files"
+    PLAINBOOK_DOWNLOAD_BASE=$base/changed "$cmd" update
+    [ "$(login "$pw")" = 200 ] || fail "could not retry the new program"
+    ok "kept the previous files and retried without a downgrade"
+  fi
+fi
+
+echo "== an interrupted update gives safe recovery steps"
+mkdir "$prog/.updating"
+refused 'rmdir .*\.updating'
+[ -d "$prog/.updating" ] || fail "the installer removed a lock it did not own"
+rmdir "$prog/.updating"
+ok "the installer explains how to clear an abandoned lock"
+
 echo "== update in place keeps the data"
 out=$(installer 2>&1) || { echo "$out"; fail "update exited non-zero"; }
 echo "$out"
@@ -296,7 +362,9 @@ rm "$prog/$mark.saved"
 ok "--delete-data stops, changing nothing, at a folder without the installer's mark"
 
 echo "== uninstall --delete-data"
-installer --uninstall --delete-data
+refused "nothing was removed" --uninstall --delete-data
+[ -f "$prog/data/hub.sqlite" ] && [ -f "$cmd" ] || fail "unattended deletion changed something"
+PLAINBOOK_CONFIRM_DELETE="$prog" installer --uninstall --delete-data
 [ ! -e "$prog" ] || fail "$prog is still there"
 [ ! -e "$HOME/.config/plainbook" ] || fail "settings are still there"
 [ "$(status "$url/api/health")" != 200 ] || fail "still answering"

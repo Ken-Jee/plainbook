@@ -26,6 +26,8 @@ services:
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
       MONEYHUB_HELPER_DIR: /helper
+      # Restore expands the backup in a private folder on disk. Keep /tmp small.
+      TMPDIR: /data
     ports:
       - "127.0.0.1:${MONEYHUB_PORT:-8151}:8151"
     volumes:

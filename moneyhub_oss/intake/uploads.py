@@ -9,6 +9,7 @@ import secrets
 import time
 from pathlib import Path
 
+from .. import heavylock
 from ..hubdb import now
 
 INBOX = "file-uploads"
@@ -61,7 +62,7 @@ def _write_json(path: Path, payload: dict) -> None:
     os.replace(part, path)
 
 
-def receive(rfile, length: int, name: str, preset: str | None, data_dir: Path) -> str:
+def receive(rfile, length: int, name: str, preset: str | None, data_dir: Path, *, account: str | None = None) -> str:
     ext = kind(name)
     d = inbox(data_dir)
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -82,11 +83,12 @@ def receive(rfile, length: int, name: str, preset: str | None, data_dir: Path) -
                         raise UploadError(415, "the file is not the type it says")
                 got += len(chunk)
                 fh.write(chunk)
-        os.replace(tmp, d / f"{rid}.upload")
+        with heavylock.hold(data_dir):
+            os.replace(tmp, d / f"{rid}.upload")
+            _write_json(d / f"{rid}.request.json", {"name": clean_name(name), "preset": preset, "account": account})
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    _write_json(d / f"{rid}.request.json", {"name": clean_name(name), "preset": preset})
     return rid
 
 
@@ -128,7 +130,7 @@ def _detail(message: str | None) -> str:
 
 
 def result(rid: str, name: str, preset: str | None, got: dict | None, error: str | None, presets: list[str]) -> dict:
-    out = {"id": rid, "name": name, "state": "done", "status": "failed", "added": 0, "skipped": 0, "accounts": 0,
+    out = {"id": rid, "name": name, "state": "done", "status": "failed", "added": 0, "modified": 0, "skipped": 0, "accounts": 0,
            "transactions": 0, "error": None, "presets": [], "finished_at": now()}
     if got is None:
         out["error"] = error
@@ -137,8 +139,9 @@ def result(rid: str, name: str, preset: str | None, got: dict | None, error: str
         if got["duplicate"]:
             out["status"] = "duplicate"
             return out
-        out.update(status="loaded", added=got["added"], skipped=got["modified"], transactions=got["transactions"],
-                   accounts=1 if got["added"] or got["modified"] else 0)
+        out.update(status="loaded", added=got["added"], modified=got["modified"],
+                   skipped=got["transactions"] - got["added"] - got["modified"],
+                   transactions=got["transactions"], accounts=got["accounts"], new_account=got.get("new_account"))
         return out
     csv = kind(name) == "csv"
     if csv and (got["status"] == "unsupported" or got["status"] == "failed" and not got["transactions"]):
@@ -189,7 +192,7 @@ def run(cfg) -> dict:
     """The jobs worker's `uploads` job: import every waiting upload, then forget old results."""
     from contextlib import nullcontext
     from types import SimpleNamespace
-    from .. import heavylock, hubdb, plugins as pluginmod
+    from .. import hubdb, plugins as pluginmod
     from ..sources import presets
     from . import catalog, pipeline
     ids = pending(cfg.data_dir)
@@ -211,15 +214,16 @@ def run(cfg) -> dict:
                     except (OSError, ValueError):
                         ask = {}
                     name = str(ask.get("name") or "")
+                    account = ask.get("account") or None
                     preset = ask.get("preset") or None
                     data = _read(d / f"{rid}.upload", limit) if kind(name) else None
                     got, error = None, LOST
                     if data is not None:
                         cat = catalog.Catalog(cfg.data_dir, conn, catalog.Limits.from_config(cfg))
                         try:
-                            got = pipeline.ingest(hub, data, name=name, preset=preset)
+                            got = pipeline.ingest(hub, data, name=name, preset=preset, account=account)
                             if got["duplicate"] and got["status"] != "loaded":
-                                got = pipeline.retry(hub, got["sha"], preset=preset)
+                                got = pipeline.retry(hub, got["sha"], preset=preset, account=account)
                             error = (cat.entry(got["sha"]) or {}).get("error")
                         except Exception as e:
                             got, error = None, _detail(str(e) if isinstance(e, catalog.IntakeError) else None)
@@ -228,5 +232,6 @@ def run(cfg) -> dict:
                     request.unlink(missing_ok=True)
         finally:
             conn.close()
-    prune(cfg.data_dir)
+    with heavylock.hold(cfg.data_dir):
+        prune(cfg.data_dir)
     return {"files": len(ids)}

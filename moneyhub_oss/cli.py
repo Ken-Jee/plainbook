@@ -385,8 +385,8 @@ def _audit_job(cfg) -> dict:
     from .api import Hub
     hub = Hub(cfg)
     try:
-        pruned = audit.prune(hub.hub, cfg.agent_audit_days) if cfg.agent_audit_days else 0
-        return {"pruned": pruned, "chain": audit.verify_chain(hub.hub)}
+        pruned = audit.prune(hub.hub, cfg.agent_audit_days)
+        return {"pruned": pruned, "chain": True}
     finally:
         hub.close()
 
@@ -736,6 +736,8 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("restore", help="restore a backup archive into DATA_DIR; stop Plainbook first")
     rs.add_argument("file")
     rs.add_argument("--force", action="store_true", help="replace the current files; they move to pre-restore-<time>/, never deleted")
+    rs.add_argument("--reset-access", action="store_true",
+                    help="end restored sign-ins, passkeys, assistant and upload keys and push subscriptions, and remove the in-app password")
     rs.add_argument("--dry-run", action="store_true", help="check the archive and print counts; write nothing")
     sc = sub.add_parser("schedule", help="run background jobs (sync, push, receipts, backup, audit, uploads) on a timer")
     sc.add_argument("--once", action="store_true", help="run what is due, then exit")
@@ -840,12 +842,21 @@ def main(argv: list[str] | None = None) -> int:
         from .config import check_private_dir
         check_private_dir(cfg.data_dir)
         try:
-            r = backup.restore(Path(a.file), cfg.data_dir, force=a.force, dry_run=a.dry_run)
+            if a.reset_access and cfg.no_auth:
+                raise backup.BackupError("Turn off MONEYHUB_NO_AUTH before resetting access.")
+            r = backup.restore(Path(a.file), cfg.data_dir, force=a.force, dry_run=a.dry_run, reset_access=a.reset_access)
         except (backup.BackupError, FileNotFoundError) as e:
             print(f"STOP: {e}")
             return 1
         tail = f", old files in {r['moved_aside']}" if r.get("moved_aside") else ""
         print(f"restore {a.file}: {r['files']} files, schema v{r['schema']}{' (dry run)' if r.get('dry_run') else ''}{tail}")
+        if not a.dry_run:
+            if a.reset_access:
+                print("Access reset. Sessions, passkeys, assistant keys, receipt upload keys and push subscriptions ended. The in-app password was removed.")
+                print("Keep the app private. Check the server password or PIN before restart. If neither is set, use the new setup code at startup.")
+            else:
+                print("Keep the app private. This backup can bring back an old password, sessions, passkeys, assistant keys, receipt upload keys and push subscriptions.")
+                print("Review them before allowing access. If in doubt, restore again with --force --reset-access before restarting.")
         return 0
     if a.cmd == "schedule":
         return _schedule_cmd(cfg, a)

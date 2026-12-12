@@ -170,7 +170,10 @@ class App:
         warn_origins(cfg.origins)
         self.hub = Hub(cfg)
         if cfg.agent_audit_days:
-            agent_audit.prune(self.hub.hub, cfg.agent_audit_days)
+            try:
+                agent_audit.prune(self.hub.hub, cfg.agent_audit_days)
+            except agent_audit.AuditError as exc:
+                print(exc, file=sys.stderr)
         self.version = asset_version()
         self.pin_hash = auth.pin_digest(cfg.pin) if cfg.pin else None
         self.password = auth.verifier(cfg)
@@ -511,6 +514,9 @@ class Handler(BaseHTTPRequestHandler):
         name = query.get("name") or ""
         if not fuploads.kind(name):
             return self._json(415, {"error": "send a CSV, OFX or QFX file"})
+        account = (query.get("account") or "").strip() or None
+        if account and (len(account) > 80 or not account.isprintable()):
+            return self._json(400, {"error": "invalid account nickname"})
         preset = query.get("preset") or None
         if preset is not None and preset not in presets.BY_NAME:
             return self._json(400, {"error": "unknown preset"})
@@ -526,7 +532,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(413, {"error": f"a bank file can be at most {cfg.intake_max_mb} MB"})
         try:
             self.connection.settimeout(120)
-            rid = fuploads.receive(self.rfile, length, name, preset, cfg.data_dir)
+            rid = fuploads.receive(self.rfile, length, name, preset, cfg.data_dir, account=account)
         except fuploads.UploadError as e:
             return self._json(e.status, {"error": e.message})
         except TimeoutError:

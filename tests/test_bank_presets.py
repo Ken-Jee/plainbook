@@ -363,7 +363,7 @@ class PresetImports(BankCase):
         path = self.root / "plain.csv"
         path.write_text("Date,Description,Amount\n2030-06-02,Bean Cafe,-4.25\n")
         src = file_source.FileSource(path=path, mapping={"date": "Date", "amount": "Amount",
-                                                         "description": "Description"})
+                                                         "description": "Description"}, account="checking")
         self.assertEqual(src.sync(self.cfg), {"added": 1, "modified": 0, "removed": 0})
         self.assertEqual(self.rows("SELECT amount_cents FROM transactions")[0][0], 425)
 
@@ -468,7 +468,7 @@ class CommandLine(BankCase):
     def test_import_file_with_a_preset_names_the_unverified_layout(self):
         self.fresh()
         code, out = self.run_cli(["import-file", str(BANKS / "bank-no-header" / MAIN["bank-no-header"]),
-                                  "--preset", "positional-no-header"])
+                                  "--preset", "positional-no-header", "--account", "checking"])
         self.assertEqual(code, 0, out)
         self.assertIn("preset=positional-no-header", out)
         self.assertIn(presets.UNVERIFIED_NOTE, out)

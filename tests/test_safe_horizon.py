@@ -42,6 +42,17 @@ class SafeHorizon(unittest.TestCase):
             with self.subTest(move=move):
                 self.assertEqual(self.compute({'paycheck': move})['safe_cents'], 9000)
 
+    def test_missing_checking_makes_carry_unavailable(self):
+        projection = {"occurrences": []}
+        safe = engine.safe_to_spend([], [], self.day, projection=projection)
+        days = [{"date": "2030-06-20", "pay_cents": 8000, "pay_known": True, "approx": False, "series": [], "rules": []}]
+        plan = planner.forecast(projection, days, safe, 1, True)
+        self.assertIsNone(plan["current"]["safe_cents"])
+        self.assertEqual(plan["current"]["state"], "incomplete")
+        self.assertIsNone(plan["columns"][0]["left_cents"])
+        self.assertFalse(plan["columns"][0]["carry_complete"])
+        self.assertEqual(planner.forecast(projection, days, safe, 1, False)["columns"][0]["left_cents"], 8000)
+
     def test_current_planner_rows_match_safe_bills_without_a_future_payday(self):
         occurrences = [self.occurrence(1, 1000), self.occurrence(30, 2000)]
         for row in occurrences:

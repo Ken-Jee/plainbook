@@ -141,11 +141,78 @@ class CreateAndRestore(Fixture):
         self.assertIn("logos", str(e.exception))
         self.assertIn("--force", str(e.exception))
 
+    def test_pending_uploads_belong_to_the_restored_ledger(self):
+        from moneyhub_oss.config import Config
+        from moneyhub_oss.intake import uploads
+        from tests.test_file_upload import OFX
+        (self.data / "bank.sqlite").unlink()
+        first = uploads.receive(io.BytesIO(OFX), len(OFX), "early.ofx", None, self.data)
+        (uploads.inbox(self.data) / "incomplete.part").write_bytes(b"unfinished")
+        archive = Path(backup.create(self.data)["file"])
+        later = uploads.receive(io.BytesIO(OFX), len(OFX), "late.ofx", None, self.data)
+        for target in (self.fresh(), self.data):
+            with self.subTest(target=target.name):
+                result = backup.restore(archive, target, force=target == self.data)
+                self.assertEqual(uploads.pending(target), [first])
+                self.assertFalse((uploads.inbox(target) / "incomplete.part").exists())
+                if target == self.data:
+                    self.assertIn(later, uploads.pending(Path(result["moved_aside"])))
+                cfg = Config(data_dir=target, bank_db=target / "bank.sqlite", no_auth=True, pin=None)
+                self.assertEqual(uploads.run(cfg), {"files": 1})
+                self.assertEqual(uploads.status(target, first)["status"], "loaded")
+                self.assertIsNone(uploads.status(target, later))
+                self.assertEqual(uploads.run(cfg), {"files": 0})
+
+    def test_restore_of_a_backup_without_a_queue_isolates_later_work(self):
+        from moneyhub_oss.intake import uploads
+        archive = Path(backup.create(self.data)["file"])
+        later = uploads.receive(io.BytesIO(b"foo"), 3, "late.csv", None, self.data)
+        result = backup.restore(archive, self.data, force=True)
+        self.assertEqual(uploads.pending(self.data), [])
+        self.assertEqual(uploads.pending(Path(result["moved_aside"])), [later])
+
     def test_no_files_leaves_the_photos_out(self):
         archive = Path(backup.create(self.data, with_files=False)["file"])
         names = {e["name"] for e in backup.inspect(archive)["files"]}
         self.assertEqual(names, {"hub.sqlite", "bank.sqlite"})
         self.assertEqual(backup.restore(archive, self.fresh())["files"], 2)
+
+    def test_limit_applies_before_publication_and_retention(self):
+        from moneyhub_oss.config import Config
+        archive = Path(backup.create(self.data, self.root / "verified")["file"])
+        with tarfile.open(archive) as tar:
+            size = tar.getmember("manifest.json").size
+        out = self.data / "backups"
+        out.mkdir()
+        for day in range(1, 31):
+            os.link(archive, out / f"moneyhub-202001{day:02d}T000000Z.tar.gz")
+        previous = set(out.iterdir())
+        cfg = Config(data_dir=self.data, no_auth=True, pin=None)
+        with mock.patch.object(backup, "MAX_MANIFEST", size - 1):
+            with self.assertRaisesRegex(backup.BackupError, "manifest is too large"):
+                cli._backup_job(cfg)
+            self.assertEqual(set(out.iterdir()), previous)
+            with self.assertRaisesRegex(backup.BackupError, "manifest is too large"):
+                backup.inspect(archive)
+        with mock.patch.object(backup, "MAX_MANIFEST", size):
+            accepted = Path(backup.create(self.data)["file"])
+            self.assertTrue(backup.restore(accepted, self.fresh(), dry_run=True)["ok"])
+
+    def test_restore_checks_space_before_replacing_files(self):
+        archive = Path(backup.create(self.data)["file"])
+        before = self.settings(self.data)
+        with mock.patch.object(backup.shutil, "disk_usage", return_value=mock.Mock(free=1)):
+            for dry in (True, False):
+                with self.assertRaisesRegex(backup.BackupError, r"needs [0-9]+ bytes of temporary space.*1 byte free"):
+                    backup.restore(archive, self.data, force=True, dry_run=dry)
+        self.assertEqual(self.settings(self.data), before)
+        self.assertFalse(list(self.data.glob("pre-restore-*")))
+
+    def test_writer_checks_the_staged_archive_before_publication(self):
+        with mock.patch.object(backup, "_sha", return_value="0" * 64):
+            with self.assertRaisesRegex(backup.BackupError, "damaged"):
+                backup.create(self.data)
+        self.assertFalse(list((self.data / "backups").iterdir()))
 
     def test_snapshotting_a_live_wal_store_keeps_committed_rows(self):
         conn = hubdb.open_hub(self.data / "hub.sqlite")
@@ -242,6 +309,44 @@ class Commands(Fixture):
                 code = cli.main(["restore", str(archive)])
         self.assertEqual(code, 0, out.getvalue())
         self.assertEqual(self.settings(target), json.dumps({"cadence": "biweekly", "anchor": "2030-06-01"}))
+
+    def test_reset_access_revokes_keys_and_returns_to_owner_setup(self):
+        from moneyhub_oss import auth
+        from moneyhub_oss.agents import tokens
+        conn = hubdb.open_hub(self.data / "hub.sqlite")
+        try:
+            hubdb.set_setting(conn, auth.APP_PASSWORD_SETTING, "synthetic-verifier")
+            key = tokens.issue(conn, "synthetic")
+            conn.execute("INSERT INTO device_tokens(label,token_hash,created_at) VALUES('test','synthetic','now')")
+            conn.execute("INSERT INTO push_subscriptions(endpoint,p256dh,auth,vapid_pub,created_at) VALUES('test','x','y','z','now')")
+        finally:
+            conn.close()
+        (self.data / "session.key").write_bytes(b"x" * 32)
+        archive = Path(backup.create(self.data)["file"])
+        conn = hubdb.open_hub(self.data / "hub.sqlite")
+        try:
+            tokens.revoke(conn, key["id"])
+            conn.execute("UPDATE device_tokens SET revoked_at='later'")
+            conn.execute("DELETE FROM settings WHERE key=?", (auth.APP_PASSWORD_SETTING,))
+            conn.execute("DELETE FROM push_subscriptions")
+        finally:
+            conn.close()
+        old_code = auth.make_setup_code(self.data)
+        argv = ["restore", str(archive), "--force", "--reset-access"]
+        with mock.patch.dict(os.environ, {"MONEYHUB_DATA_DIR": str(self.data)}, clear=True), mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(cli.main(argv), 0, out.getvalue())
+            self.assertIn("setup code", out.getvalue())
+            self.assertFalse(auth.check_setup_code(self.data, old_code))
+            self.assertEqual(cli.main(["setup-code"]), 0, out.getvalue())
+        self.assertFalse((self.data / "session.key").exists())
+        conn = hubdb.open_hub(self.data / "hub.sqlite")
+        try:
+            self.assertIsNone(tokens.verify(conn, key["token"]))
+            self.assertFalse(conn.execute("SELECT 1 FROM device_tokens WHERE revoked_at IS NULL").fetchall())
+            self.assertFalse(conn.execute("SELECT 1 FROM push_subscriptions").fetchall())
+            self.assertIsNone(hubdb.get_setting(conn, auth.APP_PASSWORD_SETTING))
+        finally:
+            conn.close()
 
     def test_a_missing_archive_stops_the_restore(self):
         code, text = self.cli_run(["restore", str(self.root / "nope.tar.gz")])

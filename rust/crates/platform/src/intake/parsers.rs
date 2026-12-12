@@ -26,13 +26,10 @@ impl Options {
         self.account
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or("imported")
+            .unwrap_or_default()
     }
     pub fn currency(&self) -> &str {
-        self.currency
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("USD")
+        self.currency.as_deref().unwrap_or_default()
     }
 }
 pub const ORDERS: [(&str, &str, [&str; 11]); 4] = [
@@ -120,19 +117,14 @@ fn headers(bytes: &[u8]) -> Option<Vec<String>> {
         .map(|r| r.iter().map(str::to_string).collect())
 }
 fn canonical(headers: &[String]) -> bool {
-    let found = headers
+    let mut found = headers
         .iter()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().to_lowercase())
         .collect::<BTreeSet<_>>();
+    found.remove("currency");
+    found.remove("reference");
     found == BTreeSet::from(["date".into(), "description".into(), "amount".into()])
-        || found
-            == BTreeSet::from([
-                "date".into(),
-                "description".into(),
-                "amount".into(),
-                "reference".into(),
-            ])
 }
 fn detected_preset(headers: &[String]) -> Option<String> {
     let presets: Value = serde_json::from_str(include_str!("../presets.json")).unwrap();
@@ -670,7 +662,7 @@ pub fn parse(
             .and_then(|a| a.iter().filter_map(Value::as_str).min())
             .unwrap_or(options.account());
         return Ok(
-            json!({"rows":got.at("transactions"),"schema_version":1,"kind":"transactions","account":account,"institution":got.at("institution"),"currency":options.currency(),"balance":got.at("balance"),"preset":used}),
+            json!({"rows":got.at("transactions"),"schema_version":1,"kind":"transactions","account":account,"institution":got.at("institution"),"currency":got.at("currency"),"balance":got.at("balance"),"observed_at":got.at("observed_at"),"nickname":got.at("nickname"),"preset":used}),
         );
     }
     if name == "receipt_text" {

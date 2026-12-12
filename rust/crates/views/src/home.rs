@@ -84,15 +84,34 @@ mod manual_debt_tests {
     }
 }
 
+#[test]
+fn checking_balance_never_uses_savings() {
+    let savings = json!({"account_id":"s","type":"depository","subtype":"savings","current_cents":200000});
+    let checking = json!({"account_id":"c","type":"depository","subtype":"checking","current_cents":3000});
+    for accounts in [vec![], vec![savings.clone()]] {
+        let b = checking_balance(&accounts, &[]);
+        assert_eq!(b["accounts"], json!([]));
+        assert_eq!(b["complete"], false);
+    }
+    let euro = json!({"account_id":"e","type":"depository","subtype":"checking","current_cents":2000,"currency":"EUR"});
+    let partial = checking_balance(&[checking.clone(), euro], &[]);
+    assert_eq!(partial["available_cents"], 3000);
+    assert_eq!(partial["complete"], false);
+    assert_eq!(partial["excluded_account_ids"], json!(["e"]));
+    let b = checking_balance(&[savings, checking], &[]);
+    assert_eq!(b["available_cents"], 3000);
+    assert_eq!(b["accounts"][0]["account_id"], "c");
+}
+
 fn checking_balance(accounts: &[Value], txns: &[Value]) -> Value {
-    let mut checking: Vec<&Value> = accounts.iter().filter(|a| a.s("type") == "depository" && a.text("subtype") == "checking").collect();
-    if checking.is_empty() { checking = accounts.iter().filter(|a| a.s("type") == "depository").collect(); }
-    let excluded: Vec<_> = checking.iter().filter(|a| a.at("current_cents").is_null()).map(|a| a.at("account_id").clone()).collect();
-    checking.retain(|a| !a.at("current_cents").is_null());
+    use rebuild::engine::{checking_accounts, has_dollar_balance};
+    let mut checking = checking_accounts(accounts);
+    let excluded: Vec<_> = checking.iter().filter(|a| !has_dollar_balance(a)).map(|a| a.at("account_id").clone()).collect();
+    checking.retain(|a| has_dollar_balance(a));
     let ids: HashSet<&str> = checking.iter().map(|a| a.s("account_id")).collect();
     let mut pend: HashMap<&str, Vec<i64>> = HashMap::new();
     for t in txns {
-        if t.is("pending") && ids.contains(t.s("account_id")) {
+        if t.is("pending") && ids.contains(t.s("account_id")) && t.get("currency").is_none_or(|c| c == "USD") {
             pend.entry(t.s("account_id")).or_default().push(t.i("amount_cents"));
         }
     }
@@ -107,7 +126,7 @@ fn checking_balance(accounts: &[Value], txns: &[Value]) -> Value {
         })
         .collect();
     let sum = |k: &str| rows.iter().map(|r| r.i(k)).sum::<i64>();
-    json!({"complete":excluded.is_empty(),"excluded_account_ids":excluded,"available_cents": sum("available_cents"), "posted_cents": sum("posted_cents"), "pending_cents": sum("pending_cents"),
+    json!({"complete":!rows.is_empty() && excluded.is_empty(),"excluded_account_ids":excluded,"available_cents": sum("available_cents"), "posted_cents": sum("posted_cents"), "pending_cents": sum("pending_cents"),
         "pending_count": sum("pending_count"), "accounts": rows,
         "basis": "checking accounts: available is the bank's figure (what safe to spend starts from); posted is the current balance; \
 pending is the charges (−) and deposits (+) the bank still lists as pending"})
@@ -323,8 +342,8 @@ pub fn home(ctx: &Ctx, q: &Q) -> Res {
     let nw = crate::valuation::current(ctx)?["net_worth"].clone();
     let cash_hist = v.memo("home.cash_history", || Ok::<_, Fail>(Value::Array(cash_history(accounts, txns, as_of, 90))))?;
     let month = as_of.month();
-    let budgets = rows(ctx.hub, "SELECT * FROM budgets", [])?;
-    let plan = if budgets.is_empty() { None } else { Some(crate::pages::plan_month(txns, &budgets, &month, &v.tax)) };
+    let budgets = rows(ctx.hub, "SELECT * FROM budget_versions", [])?;
+    let plan = if budgets.is_empty() { None } else { Some(crate::pages::plan_month(txns, &budgets, &month, &v.tax)).filter(|p| p.is("rows")) };
     let ins = v.memo("insights", || Ok::<_, Fail>(Value::Array(crate::insights::insights(&v))))?;
     let ins = ins.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let checks = crate::checks::checks_value(ctx, &v)?;
@@ -359,7 +378,7 @@ pub fn home(ctx: &Ctx, q: &Q) -> Res {
         "daily": v.memo("home.daily", || Ok::<_, Fail>(crate::periods::daily_cumulative(&v)))?,
         "month": {"month": month, "day": as_of.ymd().2, "days": tot.at("days"), "spent_cents": tot.at("this_month_cents"),
                   "typical_cents": tot.at("typical_cents"), "projection_cents": tot.at("projection_cents"),
-                  "planned_cents": pf("planned_cents"), "left_cents": pf("left_cents"), "has_plan": !budgets.is_empty(), "basis": d["ts"]["basis"]},
+                  "planned_cents": pf("planned_cents"), "left_cents": pf("left_cents"), "has_plan": plan.is_some(), "basis": d["ts"]["basis"]},
         "upcoming": up,
         "payday": d["paydays"],
         "tomorrow": tomorrow,

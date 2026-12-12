@@ -5,10 +5,15 @@ import io
 import json
 import os
 import signal
+import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from unittest import mock
 from pathlib import Path
 
 from moneyhub_oss import scheduler
@@ -107,7 +112,47 @@ class Jobs(unittest.TestCase):
         self.assertEqual(logged, ["scheduler: ping ok"])
 
 
+def check_audit_retention(case, root, command):
+    from moneyhub_oss import hubdb
+    from moneyhub_oss.agents import audit
+    for fault in ("none", "expired", "recent", "after-delete", "keep-all"):
+        with case.subTest(fault=fault):
+            data = root / fault
+            data.mkdir(mode=0o700)
+            with closing(hubdb.open_hub(data / "hub.sqlite")) as conn:
+                with mock.patch.object(audit, "_clock", return_value=datetime.now(timezone.utc) - timedelta(days=400)):
+                    audit.record(conn, 1, "expired", "transactions", "read", True, 1)
+                audit.record(conn, 1, "recent", "transactions", "read", True, 1)
+                case.assertTrue(audit.verify_chain(conn))
+                if fault == "after-delete":
+                    conn.execute("CREATE TRIGGER damage AFTER DELETE ON agent_audit BEGIN UPDATE agent_audit SET rows=2; END")
+                elif fault != "none":
+                    conn.execute("UPDATE agent_audit SET rows=2 WHERE tool=?", ("recent" if fault == "keep-all" else fault,))
+                conn.commit()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MONEYHUB_")}
+            env.update(MONEYHUB_DATA_DIR=str(data), MONEYHUB_BANK_DB=str(data / "bank.sqlite"),
+                       MONEYHUB_AGENT_AUDIT_DAYS="0" if fault == "keep-all" else "365")
+            proc = subprocess.run([*command, "schedule", "--once", "--jobs", "audit"], env=env,
+                                  capture_output=True, text=True, timeout=30)
+            case.assertEqual(proc.returncode, int(fault != "none"), proc.stdout + proc.stderr)
+            row = json.loads((data / scheduler.STATE).read_text())["jobs"]["audit"]
+            case.assertEqual(row["state"], "ok" if fault == "none" else "failed")
+            case.assertIn(row["state"], proc.stdout)
+            if fault != "none":
+                case.assertIn("Activity log", row["error"])
+                case.assertIn("Activity log", proc.stdout)
+            with closing(sqlite3.connect(data / "hub.sqlite")) as conn:
+                conn.row_factory = sqlite3.Row
+                tools = [r[0] for r in conn.execute("SELECT tool FROM agent_audit ORDER BY id")]
+                case.assertEqual(tools, ["recent"] if fault == "none" else ["expired", "recent"])
+                case.assertEqual(audit.verify_chain(conn), fault in ("none", "after-delete"))
+
+
 class Wiring(unittest.TestCase):
+    def test_audit_checks_both_sides_of_retention(self):
+        with tempfile.TemporaryDirectory() as root:
+            check_audit_retention(self, Path(root), [sys.executable, "-m", "moneyhub_oss"])
+
     def test_only_the_jobs_that_can_run_are_scheduled(self):
         from moneyhub_oss.cli import _sched_jobs
         from moneyhub_oss.config import Config

@@ -7,7 +7,7 @@ use crate::{err, month_arg, periods, unicode, Ctx, Fail, Res, View, Q};
 use indexmap::IndexMap;
 use money_core::Day;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) fn arr(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or(&[])
@@ -870,51 +870,74 @@ fn rollover_on(b: &Row) -> bool {
 }
 
 pub fn plan_month(txns: &[Value], budgets: &[Row], month: &str, tax: &Taxonomy) -> Value {
-    let mut cats: Vec<String> = budgets.iter().map(|b| fstr(b.at("category"))).collect::<HashSet<_>>().into_iter().collect();
-    cats.sort();
-    let mut chain = vec![month.to_string()];
-    for _ in 0..12 {
-        let p = prev_month_py(chain.last().unwrap());
-        chain.push(p);
+    #[derive(Default)]
+    struct Month<'a> {
+        changes: Vec<&'a Row>,
+        spending: IndexMap<&'a str, i64>,
     }
-    chain.reverse();
-    let budget_for = |c: &str, m: &str| -> Option<&Row> {
-        let mut best: Option<&Row> = None;
-        for b in budgets {
-            let mf = b.s("month_from");
-            if fstr(b.at("category")) == c && mf <= m && best.is_none_or(|x| mf > x.s("month_from")) {
-                best = Some(b);
+    let first = budgets.iter().map(|b| b.s("month_from")).min().unwrap_or(month).min(month);
+    let mut months: BTreeMap<&str, Month> = BTreeMap::new();
+    months.entry(month).or_default();
+    for b in budgets {
+        let m = b.s("month_from");
+        if m <= month {
+            months.entry(m).or_default().changes.push(b);
+        }
+    }
+    for t in txns {
+        let m = engine::month_of(t.s("date"));
+        if first <= m && m <= month && is_spend(t) {
+            *months.entry(m).or_default().spending.entry(t.s("category")).or_default() -= t.i("amount_cents");
+        }
+    }
+
+    let mut active: BTreeMap<&str, &Row> = BTreeMap::new();
+    let mut carry: HashMap<&str, i64> = HashMap::new();
+    let mut rows = Vec::new();
+    let mut overlaps = Vec::new();
+    let mut unplanned_leaf: IndexMap<String, i64> = IndexMap::new();
+    let spent_all: i64 = months[month].spending.values().sum();
+    let mut previous = None;
+    for (m, data) in months {
+        // A single empty month fills each rolling budget to its cap.
+        if previous.is_some_and(|p: &str| p != prev_month_py(m)) {
+            carry = active.iter().filter(|(_, b)| rollover_on(b)).map(|(&c, b)| (c, b.i("amount_cents"))).collect();
+        }
+        previous = Some(m);
+        for b in data.changes {
+            let c = b.s("category");
+            if b.is("removed") {
+                active.remove(c);
+                carry.remove(c);
+            } else {
+                active.insert(c, b);
             }
         }
-        best
-    };
-    let mut carry: HashMap<String, i64> = HashMap::new();
-    let mut rows: Vec<Value> = Vec::new();
-    for m in &chain {
-        let spent = rollup(&spent_by_category(txns, m), tax);
-        rows = Vec::new();
-        let mut new_carry: HashMap<String, i64> = HashMap::new();
-        for c in &cats {
-            let Some(b) = budget_for(c, m) else { continue };
+        let mut spent: HashMap<String, i64> = HashMap::new();
+        for (c, value) in data.spending {
+            let mut path = tax.ancestors(c);
+            if path.is_empty() { path.push(c.to_string()); }
+            if let Some(target) = path.iter().rev().find(|a| active.contains_key(a.as_str())) {
+                *spent.entry(target.clone()).or_default() += value;
+            } else if m == month {
+                let k = path.get(1).map_or(c, String::as_str);
+                *unplanned_leaf.entry(k.to_string()).or_default() += value;
+            }
+        }
+        for (&c, b) in &active {
             let planned = b.i("amount_cents");
             let ro = rollover_on(b);
             let carried = if ro { carry.get(c).copied().unwrap_or(0) } else { 0 };
             let s = spent.get(c).copied().unwrap_or(0);
             let left = planned + carried - s;
-            rows.push(json!({"category": c, "label": tax.label(c), "path": tax.path(c), "role": plan_role(tax, c),
-                "planned_cents": planned, "carried_cents": carried, "spent_cents": s, "left_cents": left, "rollover": ro}));
-            new_carry.insert(c.clone(), if ro { left.max(0).min(planned) } else { 0 });
-        }
-        carry = new_carry;
-    }
-    let leaf_all = spent_by_category(txns, month);
-    let budgeted: HashSet<&str> = rows.iter().map(|r| r.s("category")).collect();
-    let mut unplanned_leaf: IndexMap<String, i64> = IndexMap::new();
-    for (c, val) in &leaf_all {
-        let anc = tax.ancestors(c);
-        if !anc.iter().any(|a| budgeted.contains(a.as_str())) {
-            let k = if anc.len() > 1 { anc[1].clone() } else { c.clone() };
-            *unplanned_leaf.entry(k).or_default() += val;
+            carry.insert(c, if ro { left.max(0).min(planned) } else { 0 });
+            if m == month {
+                if let Some(parent) = tax.ancestors(c).into_iter().rev().find(|a| a != c && active.contains_key(a.as_str())) {
+                    overlaps.push(json!({"parent": parent, "child": c}));
+                }
+                rows.push(json!({"category": c, "label": tax.label(c), "path": tax.path(c), "role": plan_role(tax, c),
+                    "planned_cents": planned, "carried_cents": carried, "spent_cents": s, "left_cents": left, "rollover": ro}));
+            }
         }
     }
     let mut up: Vec<(&String, &i64)> = unplanned_leaf.iter().collect();
@@ -924,13 +947,33 @@ pub fn plan_month(txns: &[Value], budgets: &[Row], month: &str, tax: &Taxonomy) 
     let carried: i64 = rows.iter().map(|r| r.i("carried_cents")).sum();
     let spent: i64 = rows.iter().map(|r| r.i("spent_cents")).sum();
     json!({"month": month, "rows": rows, "unplanned": unplanned, "planned_cents": planned, "carried_cents": carried,
-        "spent_cents": spent, "left_cents": planned + carried - spent, "spent_all_cents": leaf_all.values().sum::<i64>()})
+        "spent_cents": spent, "left_cents": planned + carried - spent, "spent_all_cents": spent_all, "overlaps": overlaps})
 }
 
 #[cfg(test)]
 mod money_properties {
     use super::*;
     use crate::tax::Node;
+
+    #[test]
+    fn rollover_tracks_the_previous_close_for_two_years_and_corrections() {
+        let tax = Taxonomy::new(vec![Node { id: "dining".into(), parent_id: None, label: "Dining".into(),
+            role: Some("essential".into()), sort: 0, archived: false, merged_into: None }]);
+        let budget = |month: &str, rollover: bool| json!({"category":"dining","month_from":month,
+            "amount_cents":10000,"rollover":rollover}).as_object().unwrap().clone();
+        let mut budgets = vec![budget("2030-01", true)];
+        let mut txns: Vec<_> = (0..25).map(|i| json!({"date":format!("{}-{:02}-02",2030+i/12,1+i%12),
+            "category":"dining","role":"essential","amount_cents":-9900})).collect();
+        for (i, t) in txns.iter().enumerate() {
+            let plan = plan_month(&txns, &budgets, &t.s("date")[..7], &tax);
+            assert_eq!(plan.i("carried_cents"), 100 * i as i64);
+            assert_eq!(plan.i("left_cents"), 100 * (i as i64 + 1));
+        }
+        txns[0]["amount_cents"] = json!(-9950);
+        assert_eq!(plan_month(&txns, &budgets, "2032-01", &tax).i("carried_cents"), 2350);
+        budgets.extend([budget("2031-10", false), budget("2031-11", true)]);
+        assert_eq!(plan_month(&txns, &budgets, "2032-01", &tax).i("carried_cents"), 200);
+    }
 
     #[test]
     fn generated_budget_rollups_reconcile_to_underlying_cents() {
@@ -953,6 +996,19 @@ mod money_properties {
             assert_eq!(plan["spent_cents"],a+b-refund);
             assert_eq!(plan["spent_all_cents"],a+b-refund);
             assert_eq!(plan["left_cents"],p1+p2-a-b+refund);
+            // Moving a separately planned category under another budget must not double its split or refund.
+            let mut nested = budgets.clone();
+            nested.push(json!({"category":"dining.coffee","month_from":"2030-06","amount_cents":10000}).as_object().unwrap().clone());
+            let mut split = rows.clone();
+            split[2]["category"] = json!("dining.coffee");
+            split[3]["amount_cents"] = json!(-a-b);
+            let moved = plan_month(&split, &nested, "2030-06", &tax);
+            assert_eq!(moved["spent_cents"], a+b-refund);
+            assert_eq!(moved["spent_cents"], moved["spent_all_cents"]);
+            assert_eq!(moved["left_cents"], p1+p2+10000-a-b+refund);
+            assert_eq!(moved["rows"][0]["spent_cents"], 0);
+            assert_eq!(moved["rows"][1]["spent_cents"], b-refund);
+            assert_eq!(moved["overlaps"], json!([{"parent":"dining","child":"dining.coffee"}]));
             assert_eq!(plan["rows"].as_array().unwrap().iter().map(|r|r["spent_cents"].as_i64().unwrap()).sum::<i64>(),a+b-refund);
         }
     }
@@ -1005,12 +1061,12 @@ pub fn plan(ctx: &Ctx, month: Option<&str>) -> Res {
     let v = ctx.view()?;
     let cur = v.as_of.month();
     let month = month_arg(month, &cur)?;
-    let budgets = db::rows(ctx.hub, "SELECT * FROM budgets", [])?;
+    let budgets = db::rows(ctx.hub, "SELECT * FROM budget_versions", [])?;
     let txns = arr(&v.d["txns"]);
     let mut p = plan_month(txns, &budgets, &month, &v.tax);
     let days = days_in_month_py(&month);
     let o = p.as_object_mut().unwrap();
-    o.insert("has_plan".into(), Value::from(!budgets.is_empty()));
+    o.insert("has_plan".into(), Value::from(o.is("rows")));
     o.insert("suggested".into(), if budgets.is_empty() { suggest_budgets(txns, v.as_of, &v.tax) } else { json!([]) });
     o.insert("day".into(), if month == cur { Value::from(v.as_of.ymd().2) } else { Value::Null });
     o.insert("days".into(), Value::from(days?));

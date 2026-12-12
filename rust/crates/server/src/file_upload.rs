@@ -1,4 +1,4 @@
-//! `POST /api/files/upload?name=FILE[&preset=NAME]`: a bank file (CSV, OFX or QFX) sent as the raw
+//! `POST /api/files/upload?name=FILE[&account=NICKNAME][&preset=NAME]`: a bank file (CSV, OFX or QFX) sent as the raw
 //! request body. The server drops it in the uploads inbox; the jobs worker imports it, or the server
 //! does when no worker is running.
 use crate::http::{App, Out};
@@ -45,6 +45,10 @@ pub async fn route(app: &Arc<App>, parts: &Parts, query: &[(String, String)], bo
     let Some(ext) = uploads::kind(&name) else {
         return Out::error(415, "send a CSV, OFX or QFX file");
     };
+    let account = param(query, "account").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if account.as_ref().is_some_and(|s| s.chars().count() > 80 || s.chars().any(char::is_control)) {
+        return Out::error(400, "invalid account nickname");
+    }
     let preset = param(query, "preset");
     if preset.as_ref().is_some_and(|p| !uploads::preset_names().contains(p)) {
         return Out::error(400, "unknown preset");
@@ -85,7 +89,7 @@ pub async fn route(app: &Arc<App>, parts: &Parts, query: &[(String, String)], bo
         let _ = std::fs::remove_file(&tmp);
         return out;
     }
-    match uploads::queue(&cfg.data_dir, &id, &name, preset.as_deref()) {
+    match uploads::queue(&cfg.data_dir, &id, &name, preset.as_deref(), account.as_deref()) {
         Ok(()) => {
             let worker = uploads::worker_running(&cfg.data_dir);
             if !worker {

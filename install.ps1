@@ -9,7 +9,8 @@
 # Options, set before the line above, for example  $env:PLAINBOOK_PORT = 8200
 #   PLAINBOOK_PORT         serve on 127.0.0.1:PORT (default 8151)
 #   PLAINBOOK_VERSION      install that release, like v0.1.0 (default: the latest)
-#   PLAINBOOK_USE          docker, to use Docker Desktop instead of WSL
+#   PLAINBOOK_USE          docker or wsl (required to choose between two installs)
+#   PLAINBOOK_DISTRO       original WSL distribution for an older install
 #   PLAINBOOK_UNINSTALL    1 to remove Plainbook; your data stays
 #   PLAINBOOK_DELETE_DATA  1, with PLAINBOOK_UNINSTALL, to delete your data too
 #   PLAINBOOK_FORCE        1 to pass --force to install.sh in WSL (when it says so)
@@ -48,14 +49,23 @@
     $DeleteData = $env:PLAINBOOK_DELETE_DATA -eq '1'
     $Force = $env:PLAINBOOK_FORCE -eq '1'
     $Home_ = Join-Path $env:LOCALAPPDATA 'Plainbook'
-    $Startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Plainbook (WSL).lnk'
+    $DockerRecord = Join-Path $Home_ 'docker.json'
+    $WslRecord = Join-Path $Home_ 'wsl.json'
+    $compose = Join-Path $Home_ 'compose.yaml'
+    $Project = 'plainbook'
     $Url = "http://127.0.0.1:$Port"
 
 
-    function Test-Docker {
-        if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { return $false }
-        & docker info --format '{{.ServerVersion}}' *> $null
-        return $LASTEXITCODE -eq 0
+    function Save-Target($Record, $Path) {
+        New-Item -ItemType Directory -Force -Path $Home_ | Out-Null
+        $Record | ConvertTo-Json | Set-Content -LiteralPath "$Path.new" -Encoding UTF8
+        Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
+    }
+
+    function Confirm-Deletion([string]$Target) {
+        if (-not $DeleteData) { return }
+        Say "This will permanently delete $Target."
+        if ((Read-Host 'Type DELETE to continue') -cne 'DELETE') { Exit-WithMessage 'nothing was removed.' }
     }
 
     # The default WSL distribution's name, or $null when WSL or a distribution is missing.
@@ -93,17 +103,18 @@
     # ---- Docker Desktop --------------------------------------------------------------------------------
     function Install-WithDocker {
         New-Item -ItemType Directory -Force -Path $Home_ | Out-Null
-        $compose = Join-Path $Home_ 'compose.yaml'
         Say 'Getting Plainbook for Docker...'
-        Invoke-WebRequest -Uri "$Base/compose.yaml" -OutFile $compose -UseBasicParsing
+        Invoke-WebRequest -Uri "$Base/compose.yaml" -OutFile "$compose.new" -UseBasicParsing
         $env:MONEYHUB_PORT = "$Port"
         if ($Version) { $env:PLAINBOOK_VERSION = $Version.TrimStart('v') } else { Remove-Item Env:PLAINBOOK_VERSION -ErrorAction SilentlyContinue }
-        & docker compose -p plainbook -f $compose pull app
+        & docker compose -p $Project -f "$compose.new" pull app
         if ($LASTEXITCODE -ne 0) { Exit-WithMessage 'could not download the Plainbook image.' }
-        & docker compose -p plainbook -f $compose up -d
+        Save-Target @{backend='docker'; project=$Project; engine=$engine} $DockerRecord
+        Move-Item -LiteralPath "$compose.new" -Destination $compose -Force
+        & docker compose -p $Project -f $compose up -d
         if ($LASTEXITCODE -ne 0) { Exit-WithMessage 'Docker could not start Plainbook.' }
         if (-not (Wait-Healthy)) { Exit-WithMessage "Plainbook did not answer on $Url. See: docker compose -p plainbook logs app" }
-        $code = (& docker compose -p plainbook -f $compose exec -T app moneyhub setup-code 2>&1) -join "`n"
+        $code = (& docker compose -p $Project -f $compose exec -T app moneyhub setup-code 2>&1) -join "`n"
         Say ''
         Say 'Plainbook is running in Docker Desktop.'
         Say ''
@@ -120,13 +131,14 @@
     }
 
     function Uninstall-Docker {
-        $compose = Join-Path $Home_ 'compose.yaml'
-        if (-not (Test-Path $compose)) { return $false }
-        $downArgs = @('compose', '-p', 'plainbook', '-f', $compose, 'down')
+        if (-not (Test-Path $compose)) { Exit-WithMessage 'Cannot find compose.yaml for this Docker installation.' }
+        Confirm-Deletion "Docker project $Project on $engine, including its data, bank-key and helper volumes"
+        $downArgs = @('compose', '-p', $Project, '-f', $compose, 'down')
         if ($DeleteData) { $downArgs += '--volumes' }
         & docker @downArgs
-        Remove-Item $compose
-        return $true
+        if ($LASTEXITCODE -ne 0) { Exit-WithMessage 'Docker could not remove Plainbook. Your files were kept. Try again.' }
+        if (Test-Path $DockerRecord) { Remove-Item -LiteralPath $DockerRecord }
+        Remove-Item -LiteralPath $compose
     }
 
     # ---- WSL -------------------------------------------------------------------------------------------
@@ -179,6 +191,7 @@
             Exit-WithMessage ("the installer in $Distro stopped; see the messages above. Where they suggest --force, " +
                 "set `$env:PLAINBOOK_FORCE = 1 and run this line again.")
         }
+        Save-Target @{backend='wsl'; distro=$Distro} $WslRecord
         Add-StartupShortcut $Distro
         Close-KeepAlive $Distro
         Start-Process -FilePath $Startup   # now, as at each sign-in
@@ -193,48 +206,66 @@
         Invoke-Wsl -Distro $Distro -Script $script | Out-Null
     }
 
-    # Removes a WSL install, through its own `plainbook uninstall`. Returns $false when WSL has none.
     function Uninstall-Wsl([string]$Distro) {
-        $found = $false
-        # No double quotes in these (see Enable-Systemd); a ~ path is never split at spaces.
-        if ((Invoke-Wsl -Distro $Distro -Script 'test -f ~/.local/bin/plainbook') -eq 0) {
-            $flags = 'uninstall'
-            if ($DeleteData) { $flags += ' --delete-data' }
-            if ((Invoke-Wsl -Distro $Distro -Script "~/.local/bin/plainbook $flags") -ne 0) {
-                Exit-WithMessage "the uninstall in $Distro stopped; see the messages above."
-            }
-            $found = $true
+        if ((Invoke-Wsl -Distro $Distro -Script 'test -f ~/.local/bin/plainbook') -ne 0) {
+            Exit-WithMessage "Could not find Plainbook in $Distro. Check that distribution and try again."
         }
-        if (Test-Path $Startup) { Remove-Item $Startup; $found = $true }
+        $flags = 'uninstall'
+        if ($DeleteData) {
+            Confirm-Deletion "Plainbook data, settings and bank key for the Linux user in WSL distribution $Distro"
+            $flags += ' --delete-data'
+        }
+        if ((Invoke-Wsl -Distro $Distro -Script "~/.local/bin/plainbook $flags") -ne 0) {
+            Exit-WithMessage "the uninstall in $Distro stopped; see the messages above."
+        }
+        if (Test-Path $Startup) { Remove-Item -LiteralPath $Startup }
         Close-KeepAlive $Distro
-        return $found
+        if (Test-Path $WslRecord) { Remove-Item -LiteralPath $WslRecord }
     }
 
-    # ---- Pick a way ------------------------------------------------------------------------------------
-    $docker = Test-Docker
-    $distro = Get-WslDistro
-    if ($distro -match '^docker-desktop') {
-        Exit-WithMessage "WSL's default is Docker's own distribution. Set your Linux as the default (for example: wsl --set-default Ubuntu) and run this line again."
-    }
+    # Select one installation before asking either backend to do anything.
     $use = "$env:PLAINBOOK_USE"
-    if (-not $use) {
-        # WSL unless Docker was asked for; an update keeps an earlier Docker install on Docker.
-        $use = if (Test-Path (Join-Path $Home_ 'compose.yaml')) { 'docker' } else { 'wsl' }
-    }
-
-    if ($Uninstall) {
-        $removed = $false
-        if ($docker) { $removed = Uninstall-Docker }
-        if ($distro -and (Uninstall-Wsl $distro)) { $removed = $true }
-        if (-not $removed) { Say 'Plainbook: nothing to remove.' }
-        return
+    if ($use -and $use -notin @('docker','wsl')) { Exit-WithMessage 'Set PLAINBOOK_USE to docker or wsl.' }
+    if ($use -ne 'docker') {
+        $Startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Plainbook (WSL).lnk'
+        if (-not $use) {
+            $hasDocker = (Test-Path $DockerRecord) -or (Test-Path $compose)
+            $hasWsl = (Test-Path $WslRecord) -or (Test-Path $Startup)
+            if ($hasDocker -and $hasWsl) { Exit-WithMessage 'Both installations exist. Set PLAINBOOK_USE to docker or wsl.' }
+            $use = if ($hasDocker) { 'docker' } else { 'wsl' }
+        }
     }
     if ($use -eq 'docker') {
-        if (-not $docker) { Exit-WithMessage 'Docker Desktop is not running. Start it, then run this line again.' }
-        Install-WithDocker
-    } elseif ($distro) {
-        Install-InWsl $distro
-    } else {
-        Install-Wsl
+        if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { Exit-WithMessage 'Install Docker Desktop first.' }
+        $engine = & docker info --format '{{.ID}}'
+        if ($LASTEXITCODE -ne 0 -or -not $engine) { Exit-WithMessage 'Start Docker Desktop and try again.' }
+        if (Test-Path $DockerRecord) {
+            $record = Get-Content -LiteralPath $DockerRecord -Raw | ConvertFrom-Json
+            if ($record.backend -ne 'docker' -or $record.project -cne $Project -or $record.engine -cne $engine) {
+                Exit-WithMessage 'Switch back to the Docker engine that runs this Plainbook installation.'
+            }
+        }
+        if ($Uninstall) { Uninstall-Docker } else { Install-WithDocker }
+        return
     }
+
+    $distro = "$env:PLAINBOOK_DISTRO"
+    if (Test-Path $WslRecord) {
+        $record = Get-Content -LiteralPath $WslRecord -Raw | ConvertFrom-Json
+        if ($record.backend -ne 'wsl' -or -not $record.distro -or ($distro -and $record.distro -ne $distro)) {
+            Exit-WithMessage 'Check the saved WSL distribution before continuing.'
+        }
+        $distro = $record.distro
+    } elseif (-not $distro) {
+        if ($Uninstall -or (Test-Path $Startup)) {
+            Exit-WithMessage 'Set PLAINBOOK_DISTRO to the Linux distribution where you installed Plainbook.'
+        }
+        $distro = Get-WslDistro
+    }
+    if ($distro -and ($distro -match '^docker-desktop' -or $distro -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$')) {
+        Exit-WithMessage 'Choose a Linux distribution with PLAINBOOK_DISTRO.'
+    }
+    if ($Uninstall) { Uninstall-Wsl $distro }
+    elseif ($distro) { Install-InWsl $distro }
+    else { Install-Wsl }
 }

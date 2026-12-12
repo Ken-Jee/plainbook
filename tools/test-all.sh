@@ -2,7 +2,7 @@
 # Run every test group in order and print a summary. Usage: tools/test-all.sh [group ...]
 # Groups: rust python js contracts native-browser native-scripts native-checks
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 root=$PWD
 py=${PYTHON:-$root/.venv/bin/python}
 cargo() { command cargo "$1" --locked --manifest-path rust/Cargo.toml "${@:2}"; }  # flags go after the subcommand
@@ -17,12 +17,44 @@ groups=("$@")
 [ ${#groups[@]} -eq 0 ] && groups=(rust python js contracts native-browser native-scripts native-checks)
 summary=()
 
+failure_details() {
+  # Keep slow or noisy tests from burying later failures. Prefix every line
+  # so test output cannot turn into a workflow command on the runner.
+  LC_ALL=C awk '
+    /^(FAIL|ERROR): / { block=1; used=0 }
+    /^========|^Ran [0-9]+ tests? / { block=0 }
+    block {
+      line = "| " $0 "\n"
+      if (used + length(line) > 8192) {
+        line = substr(line, 1, 8192 - used) "\n| ... truncated (see full log)\n"
+        block=0
+      }
+      if (total + length(line) > 32700) {
+        print "| ... failure details truncated (see full log)"
+        exit
+      }
+      printf "%s", line
+      used += length(line)
+      total += length(line)
+    }
+  ' "$1"
+}
+
 step() {  # step NAME COMMAND... : run one command, log it, record PASS/FAIL and any test counts
   local name=$1 log=$out/$1.log; shift
+  if [ "$group" = native-inventory ]; then printf '%s\n' "$@"; return; fi
   printf '%-34s' "$name"
   if "$@" >"$log" 2>&1; then status=PASS; else status=FAIL; fi
   counts=$(grep -E '^(Ran [0-9]+ tests|OK|FAILED|(#|ℹ) (pass|fail|skipped) [0-9]+|test result:)' "$log" | tr '\n' ' ' | cut -c1-120)
   echo "$status $counts"
+  if [ "$status" = FAIL ]; then
+    echo "Failed step $name (log in $log)"
+    failure_details "$log"
+  fi
+  if [[ $counts =~ skipped=[1-9] || $counts =~ skipped\ [1-9] ]]; then
+    echo "Skipped tests in $name: see $log"
+    if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::warning::Skipped tests in $name ($counts)"; fi
+  fi
   summary+=("$status $name")
 }
 
@@ -48,7 +80,10 @@ for group in "${groups[@]}"; do
       step native-browser-classes env MONEYHUB_TEST_NATIVE_BIN="$bin" "$py" -m unittest tests.test_recurring_ui \
         tests.test_browser_ux.FiguresChromium tests.test_browser_ux.FiguresWebKit tests.test_browser_ux.ConnectionsFakeLink tests.test_browser_ux.FileUploadUI tests.test_browser_ux.SimpleFinSetupUI tests.test_critique_fixes_ui.CritiqueFixesChromium tests.test_critique_fixes_ui.NoWorkerUploadChromium tests.test_spend_tabs_ui.SpendTabsChromium tests.test_bills_total \
         tests.test_dashboard_ui tests.test_planner_ui tests.test_bill_form_ui.BillFormChromium tests.test_install_demo.RealProgram ;;
-    native-scripts)
+    native-scripts|native-inventory)
+      for script in identity permissions; do
+        step "native-$script" "$py" "tests/native_$script.py" "$bin" --baseline tests/data/pre-identity.sql
+      done
       for script in valuations money_paths alerts transactions calendar_goals auth_hardening file_upload setup secrets; do
         step "native-$script" "$py" "tests/native_$script.py" "$bin"
       done

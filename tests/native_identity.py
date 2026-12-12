@@ -1,4 +1,5 @@
 import argparse
+from contextlib import closing
 import base64
 import hashlib
 import hmac
@@ -16,6 +17,39 @@ import unittest
 BINARY = None
 BASELINE = None
 PASSWORD = 'synthetic owner password'
+
+
+def baseline_binary(baseline):
+    # A historical executable is still accepted for direct comparisons.
+    return BINARY if Path(baseline).suffix == ".sql" else baseline
+
+
+def prepare_upgrade(app, baseline):
+    app.stop()
+    app.binary = BINARY
+    if Path(baseline).suffix != ".sql":
+        return
+    snapshot = Path(baseline).read_bytes()
+    if hashlib.sha256(snapshot).hexdigest() != "41959c47ad17222b3ac5e00f7dad2496b88e91bfc50ee0a6e602877da564b27d":
+        raise ValueError("Unexpected migration baseline")
+    # Recreate both old databases. Only the test's fresh grants and virtual authenticator
+    # travel back to the old schema. No real credentials or browser keys live in the fixture.
+    data = app.root / "data"
+    seed = data.rename(app.root / "seed")
+    data.mkdir(mode=0o700)
+    (seed / "session.key").rename(data / "session.key")
+    hub, keys = snapshot.decode().split("-- passkeys.sqlite")
+    for name, schema, tables in [("hub.sqlite", hub, ("agent_tokens", "device_tokens")),
+                                 ("passkeys.sqlite", keys, ("passkeys",))]:
+        with closing(sqlite3.connect(data / name)) as db:
+            db.executescript(schema)
+            db.execute("ATTACH DATABASE ? AS seed", (str(seed / name),))
+            for table in tables:
+                columns = ",".join(row[1] for row in db.execute(f"PRAGMA main.table_info({table})"))
+                db.execute(f"INSERT INTO main.{table} SELECT {columns} FROM seed.{table}")
+            if name == "passkeys.sqlite":
+                db.execute("INSERT INTO main.meta SELECT * FROM seed.meta WHERE key='user_id'")
+            db.commit()
 
 
 def register_virtual(page):
@@ -199,10 +233,9 @@ class IdentityContracts(unittest.TestCase):
         restored.api('GET', '/api/accounts', cookie=restored.login())
 
     def test_preupgrade_backup_restore(self):
-        app = self.app(binary=BASELINE)
+        app = self.app(binary=baseline_binary(BASELINE))
         app.start()
-        app.stop()
-        app.binary = BINARY
+        prepare_upgrade(app, BASELINE)
         app.cli('migrate')
         archive = next((app.root/'data/backups').glob('*.tar.gz'))
         app.start()
@@ -389,7 +422,7 @@ class IdentityContracts(unittest.TestCase):
         if not BASELINE:
             raise RuntimeError('--baseline is required for actual interrupted migration proof')
         for stage in ('hub-first', 'passkey-first'):
-            app=self.app(stage,binary=BASELINE);app.start();app.stop();app.binary=BINARY
+            app=self.app(stage,binary=baseline_binary(BASELINE));app.start();prepare_upgrade(app, BASELINE)
             passkey_lock=sqlite3.connect(app.root/'data/passkeys.sqlite',timeout=2)
             hub_lock=sqlite3.connect(app.root/'data/hub.sqlite',timeout=2)
             try:
@@ -441,7 +474,7 @@ class IdentityContracts(unittest.TestCase):
 
     def test_virtual_passkey_migrates_and_survives_restart(self):
         from playwright.sync_api import sync_playwright
-        app=self.app(binary=BASELINE);app.start()
+        app=self.app(binary=baseline_binary(BASELINE));app.start()
         with sync_playwright() as pw:
             browser=pw.chromium.launch(headless=True)
             context=browser.new_context();page=context.new_page();page.goto(app.base)
@@ -452,7 +485,7 @@ class IdentityContracts(unittest.TestCase):
             old_agent,old_receipt=app.grant(old_cookie),app.receipt(old_cookie)
             uid=app.sql("SELECT value FROM meta WHERE key='user_id'",passkeys=True)
             credentials=app.sql('SELECT credential_id,public_key FROM passkeys',passkeys=True)
-            app.stop();app.binary=BINARY
+            prepare_upgrade(app, BASELINE)
             app.cli('migrate')
             preupgrade = next((app.root/'data/backups').glob('*.tar.gz'))
             app.start()

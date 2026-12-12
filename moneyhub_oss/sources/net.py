@@ -43,6 +43,11 @@ class NetError(Exception):
     pass
 
 
+class Incomplete(NetError):
+    def __init__(self):
+        super().__init__("The bank sent an incomplete response. Try syncing again.")
+
+
 class Refused(NetError):
     pass
 
@@ -128,8 +133,10 @@ def plaid_post(env: str, path: str, body: dict, *, client_id: str, secret: str) 
     }
     status, raw = _send("POST", url, json.dumps(body).encode(), headers)
     try:
-        payload = json.loads(raw or b"{}")
+        payload = json.loads(raw)
     except ValueError:
+        if status == 200:
+            raise NetError(f"Plaid {path}: response is not JSON") from None
         payload = {}
     if status != 200:
         info = {k: payload.get(k) for k in
@@ -185,7 +192,7 @@ def simplefin_get(access_url: str, path: str, params: dict | None = None) -> dic
     if status != 200:
         raise NetError(f"SimpleFIN {path}: the bridge answered {status}")
     try:
-        payload = json.loads(raw or b"{}")
+        payload = json.loads(raw)
     except ValueError:
         raise NetError(f"SimpleFIN {path}: the bridge did not answer JSON") from None
     if not isinstance(payload, dict):

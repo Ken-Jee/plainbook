@@ -57,6 +57,16 @@ pub fn cell(v: ValueRef) -> Value {
     }
 }
 
+/// Before the next sync or file import a read-only bank may still have the old schema.
+pub fn balance_order(conn: &Connection) -> rusqlite::Result<&'static str> {
+    let columns = conn.prepare("SELECT * FROM balances LIMIT 0")?;
+    Ok(if columns.column_names().any(|c| c == "observed_at") {
+        "observed_at DESC, fetched_at DESC"
+    } else {
+        "fetched_at DESC"
+    })
+}
+
 pub fn has_col(conn: &Connection, table: &str, col: &str) -> Result<bool, Error> {
     let st = conn.prepare_cached(&format!("SELECT * FROM {table} LIMIT 0"))?;
     Ok(st.column_names().any(|c| c == col))

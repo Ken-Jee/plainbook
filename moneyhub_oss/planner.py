@@ -268,20 +268,26 @@ def forecast(proj: dict, days: list[dict], safe: dict, n: int, carry: bool) -> d
         counted = {(b.get("series_key") or f"bill:{b.get('bill_id')}", b.get("orig_date")) for b in safe.get("bills", [])}
         current_occurrences = [o for o in current_occurrences if (o["key"], o["orig_date"]) in counted]
     cur_rows = [_row(o) for o in current_occurrences]
+    complete = safe.get("complete", True)
+    prev_left = safe.get("known_safe_cents", safe["safe_cents"])
     current = {"until": days[0]["date"] if days else safe.get("until"), "now_cents": safe["available_cents"], "bills_cents": safe["bills_cents"],
-               "safe_cents": safe["safe_cents"], "bills": cur_rows, "state": _state(safe["available_cents"], safe["safe_cents"]),
+               "safe_cents": safe["safe_cents"], "known_safe_cents": prev_left, "bills": cur_rows, "complete": complete,
+               "account_ids": safe.get("account_ids", []), "excluded_account_ids": safe.get("excluded_account_ids", []),
+               "state": _state(safe["available_cents"], prev_left) if complete else "incomplete",
                "estimate": any(r["estimate"] or r["uncertain"] for r in cur_rows)}
     cols = []
-    prev_left = safe["safe_cents"]
     for k, d in enumerate(days[:n]):
         rows = [_row(o) for o in occ_by_col.get(d["date"], [])]
         bills = sum(r["amount_cents"] for r in rows)
         carry_in = prev_left if carry else 0
         start = (d["pay_cents"] if d["pay_known"] else 0) + carry_in
         left = start - bills
+        carry_complete = not carry or complete
+        complete = carry_complete and d["pay_known"]
         cols.append({"payday": d["date"], "next_payday": days[k + 1]["date"] if len(days) > k + 1 else None, "pay_cents": d["pay_cents"] if d["pay_known"] else None,
-                     "pay_known": d["pay_known"], "carry_in_cents": carry_in, "start_cents": start, "bills_cents": bills, "left_cents": left,
-                     "state": _state(start, left), "short_cents": -left if left < 0 else 0, "bills": rows,
+                     "pay_known": d["pay_known"], "carry_in_cents": carry_in, "start_cents": start, "bills_cents": bills, "known_left_cents": left,
+                     "complete": complete, "carry_complete": carry_complete, "left_cents": left if complete else None,
+                     "state": _state(start, left) if complete else "incomplete", "short_cents": -left if left < 0 else 0, "bills": rows,
                      "estimate": d["approx"] or not d["pay_known"] or any(r["estimate"] or r["uncertain"] for r in rows),
                      "pay_series": d["series"], "pay_rules": d["rules"]})
         prev_left = left
@@ -289,6 +295,8 @@ def forecast(proj: dict, days: list[dict], safe: dict, n: int, carry: bool) -> d
 
 
 def suggestion(cols: list[dict]) -> dict | None:
+    if any(c.get("complete") is False for c in cols):
+        return None
     for a, b in zip(cols, cols[1:]):
         total = a["bills_cents"] + b["bills_cents"]
         if total < LOPSIDED_MIN_CENTS or b["bills_cents"] <= LOPSIDED_SHARE * total:
@@ -419,15 +427,17 @@ def checks(proj: dict, plan: dict, safe: dict, recurring: list[dict]) -> list[di
             "detail": f"{sum(len(s['rules']) for s in proj['series'].values())} rules on projected series, {len(proj['unresolved'])} pointing at none",
             "basis": "every active rule's series is a bill, subscription or paycheck the projection knows"}]
     bad_cols = 0
-    prev = safe["safe_cents"]
+    prev = safe.get("known_safe_cents", safe["safe_cents"])
     for c in plan["columns"]:
         pay = c["pay_cents"] if c["pay_known"] else 0
         if (c["start_cents"] != pay + c["carry_in_cents"] or c["carry_in_cents"] != (prev if plan["carry"] else 0)
-                or c["bills_cents"] != sum(r["amount_cents"] for r in c["bills"]) or c["left_cents"] != c["start_cents"] - c["bills_cents"]):
+                or c["bills_cents"] != sum(r["amount_cents"] for r in c["bills"])
+                or c.get("known_left_cents", c["left_cents"]) != c["start_cents"] - c["bills_cents"]):
             bad_cols += 1
-        prev = c["left_cents"]
+        prev = c.get("known_left_cents", c["left_cents"])
     cur = plan["current"]
-    cur_bad = (cur["now_cents"] - cur["bills_cents"] != cur["safe_cents"] or cur["safe_cents"] != safe["safe_cents"]
+    cur_bad = (cur["now_cents"] - cur["bills_cents"] != cur.get("known_safe_cents", cur["safe_cents"])
+               or cur["safe_cents"] != safe["safe_cents"]
                or sorted((r["key"], r["orig_date"], r["amount_cents"]) for r in cur["bills"])
                != sorted((b.get("series_key") or f"bill:{b.get('bill_id')}", b.get("orig_date"), b["bill_cents"]) for b in safe["bills"]))
     out.append({"id": "planner", "label": "The paycheck planner adds up", "ok": bad_cols == 0 and not cur_bad,

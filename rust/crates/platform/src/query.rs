@@ -372,6 +372,13 @@ impl<'a> Query<'a> {
             &params,
         )
     }
+    fn dollar_rows(&self, kind: &str, args: &Value) -> Result<Vec<Value>> {
+        let rows = self.raw(kind, args)?;
+        if rows.iter().any(|r| r.at("currency") != "USD") {
+            return Err("Totals need transactions in USD. Choose a USD account.".into());
+        }
+        Ok(rows)
+    }
     fn overlays(&self, raw: Vec<Value>) -> Result<Vec<Value>> {
         if raw.is_empty() {
             return Ok(raw);
@@ -586,7 +593,7 @@ impl<'a> Query<'a> {
         if group.is_some_and(|s| !["day", "week", "month", "category"].contains(&s)) {
             return Err("group must be day, week, month or category".into());
         }
-        let rows = self.raw("transactions", args)?;
+        let rows = self.dollar_rows("transactions", args)?;
         let total = sum(&rows, |r| r.i("amount_cents"))?;
         let mut groups = BTreeMap::<String, (Cents, i64)>::new();
         if let Some(group) = group {
@@ -634,7 +641,7 @@ impl<'a> Query<'a> {
             .min()
             .unwrap_or(&today);
         // A grant that starts after today sees no history (the Python twin's _merge_window returns no rows).
-        let raw = if start > end { Vec::new() } else { self.raw("bills", &json!({"from":start,"to":end}))? };
+        let raw = if start > end { Vec::new() } else { self.dollar_rows("bills", &json!({"from":start,"to":end}))? };
         let rows: Vec<Value> = self
             .overlays(raw)?
             .into_iter()
@@ -788,7 +795,7 @@ impl<'a> Query<'a> {
         include_counts: bool,
     ) -> Result<Value> {
         let (key, start, end) = self.period(period)?;
-        let rows = self.overlays(self.raw("transactions", &json!({"from":start,"to":end}))?)?;
+        let rows = self.overlays(self.dollar_rows("transactions", &json!({"from":start,"to":end}))?)?;
         let mut buckets = BTreeMap::<String, Cents>::new();
         let mut category_counts = BTreeMap::<String, i64>::new();
         let (mut total, mut income) = (Cents::ZERO, Cents::ZERO);
@@ -840,7 +847,7 @@ impl<'a> Query<'a> {
             .map(|s| s.date_to.as_deref().unwrap_or(&today))
             .min()
             .unwrap_or(&today);
-        let rows = self.overlays(self.raw("bills", &json!({"from":start,"to":end}))?)?;
+        let rows = self.overlays(self.dollar_rows("bills", &json!({"from":start,"to":end}))?)?;
         let mut items = Vec::new();
         for row in rebuild::engine::detect_recurring(&rows, self.today)? {
             if !views::engine::is_subscription(&row)

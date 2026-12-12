@@ -14,7 +14,7 @@ from pathlib import Path
 from moneyhub_oss import fixture
 from moneyhub_oss.config import Config
 from moneyhub_oss.server import make_server
-from tests.test_browser_ux import AS_OF, NOTICE, UNDONE, _available, _launch
+from tests.test_browser_ux import AS_OF, NOTICE, UNDONE, _available, _check_timing, _launch
 from tests.test_charts import NODE
 
 try:
@@ -362,7 +362,7 @@ class _Picker:
                 out[f"cpu{rate}x"] = {"keystrokes": len(render), "render_median_ms": round(statistics.median(render), 2), "render_p95_ms": round(q95(render), 2),
                                       "frame_median_ms": round(statistics.median(frame), 2), "frame_p95_ms": round(q95(frame), 2), "rows_last": nodes}
                 self.assertGreaterEqual(len(render), sum(len(q) for q in queries))
-                self.assertLess(q95(render), 24 * rate, out)
+                _check_timing(self, render, 24 * rate, out, p95=True)
         TIMINGS[self.engine] = {**out, "taxonomy_nodes": len(self.api("GET", "/api/taxonomy")["nodes"])}
         path = os.environ.get("MONEYHUB_TIMINGS_OUT")
         if path:

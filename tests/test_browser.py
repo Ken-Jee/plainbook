@@ -115,16 +115,29 @@ class MobileSmoke(unittest.TestCase):
             page.click(".tabs a[data-tab=more]"); page.click(".more-menu [data-k=net-worth]"); page.wait_for_selector(".nw-hero")
             page.evaluate("navigator.serviceWorker.ready.then(() => true)")
             saved = page.evaluate("Object.keys(localStorage).filter(k => k.startsWith('mh-last-'))")
-            self.assertTrue(saved, "screens are remembered while signed in")
+            self.assertEqual(saved, [], "financial screens must not persist in local storage")
+            other = ctx.new_page()
+            other.goto(self.base + "/#/dashboard")
+            other.wait_for_selector(".db-hero")
             page.click("#asof"); page.wait_for_selector(".sheet [data-act=logout]")
             page.click(".sheet [data-act=logout]")
             page.wait_for_selector("#pin")
+            other.wait_for_selector("#pin")
+            self.assertNotIn("Safe to spend", other.inner_text("body"))
+            other.close()
             left = page.evaluate("Object.keys(localStorage).filter(k => k.startsWith('mh-last-') || k === 'mh-meta')")
             self.assertEqual(left, [])
+            # Old versions kept pages and an unexpired sign-in flag even after server expiry.
+            page.evaluate("""() => {
+              localStorage.setItem("mh-signed-in", "true");
+              history.replaceState(null, "", "#/dashboard");
+              localStorage.setItem("mh-last-dashboard", JSON.stringify({at: "2030-01-01", html: "Safe to spend $1"}));
+            }""")
             ctx.set_offline(True)
-            page.goto(self.base + "/#/dashboard")
+            page.reload()
             page.wait_for_selector("#pin, .empty", timeout=10000)
             text = page.inner_text("body")
+            self.assertIsNone(page.evaluate("localStorage.getItem('mh-last-dashboard')"))
             self.assertNotIn("$", text)
             self.assertNotIn("Safe to spend", text)
             ctx.set_offline(False)

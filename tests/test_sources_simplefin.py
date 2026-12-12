@@ -154,6 +154,60 @@ class ClaimOnce(SimpleFinCase):
         self.assertEqual(run, (None, 2))
         self.assertNotIn(PASSWORD, json.dumps([tuple(r) for r in self.rows("SELECT * FROM sync_runs")]))
 
+    def test_incomplete_first_read_does_not_shorten_history(self):
+        with mock.patch.object(net, "simplefin_get", return_value={}):
+            with self.assertRaises(simplefin.SourceError):
+                self.sync()
+        self.assertEqual(self.rows("SELECT cursor, bank_last_success, last_sync_ok FROM items"), [(None, None, 0)])
+        self.assertEqual(self.rows("SELECT ok FROM sync_runs"), [(0,)])
+        self.assertEqual(self.sync()["added"], 2)
+        self.assertEqual(self.bridge.claims, 1)
+        with mock.patch.object(net, "simplefin_get", return_value={"connections": []}):
+            self.assertEqual(self.sync()["removed"], 0)
+
+    def test_balances_only_do_not_remove_pending_transactions(self):
+        account = {"id": "a", "name": "Checking", "currency": "USD", "balance-date": DAY, "balance": "10"}
+        pending = {"id": "p", "posted": 0, "pending": True, "amount": "-4.00"}
+        self.bridge.connections = [{"accounts": [dict(account, transactions=[pending])]}]
+        self.assertEqual(self.sync()["added"], 1)
+        self.rows("UPDATE items SET cursor='2026-01-01'")
+        account["balance"] = "20"
+        for payload in [{"accounts": [account], "errors": []},
+                        {"connections": [{"conn_id": "1"}], "accounts": [account]},
+                        {"connections": [{"accounts": [account]}]}]:
+            with self.subTest(payload=payload), mock.patch.object(net, "simplefin_get", return_value=payload):
+                self.assertEqual(self.sync()["removed"], 0)
+                self.assertEqual(self.rows("SELECT amount_cents,pending FROM transactions"), [(400, 1)])
+                self.assertEqual(self.rows("SELECT max(current_cents) FROM balances"), [(2000,)])
+                self.assertEqual(self.rows("SELECT cursor FROM items"), [("2026-01-01",)])
+        with mock.patch.object(net, "simplefin_get", return_value={"accounts": [dict(account, transactions=None)]}):
+            with self.assertRaises(simplefin.SourceError):
+                self.sync()
+        self.assertEqual(self.rows("SELECT count(*) FROM transactions"), [(1,)])
+
+    def test_incomplete_read_keeps_pending_balance_cursor_and_success(self):
+        row = {"id": "p", "posted": 0, "pending": True, "amount": "-4.00",
+               "transacted_at": int(datetime.now(timezone.utc).timestamp())}
+        account = {"id": "a", "balance": "10", "currency": "USD", "transactions": [row]}
+        self.bridge.connections = [{"accounts": [account]}]
+        self.sync()
+        self.rows("UPDATE items SET bank_last_success='before'")
+        before = self.rows("SELECT cursor,bank_last_success FROM items")
+        missing = {"id": "a", "balance": "20", "currency": "USD"}
+        for bad in [{}, {"connections": [{}]}, {"connections": [{"accounts": [missing]}]},
+                    {"connections": [{"accounts": [dict(missing, transactions=[dict(row, amount="")])]}]},
+                    {"connections": [{"accounts": [dict(account, balance="bad")]}]}]:
+            with self.subTest(bad=bad), mock.patch.object(net, "simplefin_get", return_value=bad):
+                with self.assertRaises(simplefin.SourceError):
+                    self.sync()
+                self.assertEqual(self.rows("SELECT cursor,bank_last_success FROM items"), before)
+                self.assertEqual(self.rows("SELECT last_sync_ok FROM items"), [(0,)])
+                self.assertEqual(self.rows("SELECT amount_cents,pending FROM transactions"), [(400, 1)])
+                self.assertEqual(self.rows("SELECT current_cents FROM balances"), [(1000,)])
+        account["transactions"] = []
+        self.assertEqual(self.sync()["removed"], 1)
+        self.assertEqual(self.rows("SELECT last_sync_ok FROM items"), [(1,)])
+
     def test_an_errlist_run_keeps_the_last_success_and_records_the_failure(self):
         self.sync()
         st = bankstore.Store(self.root / "bank", name=bankstore.DB_NAME)

@@ -65,6 +65,7 @@ pub fn meta(ctx: &Ctx) -> Res {
     Ok(json!({"as_of": stamp, "age_hours": stale_h.map(crate::py::round1),
         "stale": stale_h.is_none_or(|h| h > ctx.cfg.stale_hours), "sync_ok": s.at("last_sync_ok"),
         "error": s.at("error_code"), "institution": s.at("institution"), "transactions": s.at("transactions"),
+        "currency_excluded_count": rebuild::currency_exclusions(ctx.money)?.len(),
         "today": ctx.today.iso(),
         "categories": tax.as_list(), "roles": roles(),
         "sync": sync_state(ctx)?, "checks_ok": last.at("ok"), "checks_at": last.at("at"), "receipts": ctx.cfg.receipts}))
@@ -161,15 +162,25 @@ pub fn opaque(prefix: &str, raw: &str) -> String {
 }
 
 fn money_accounts(ctx: &Ctx) -> Result<Vec<Row>, Fail> {
+    let order = rebuild::store::balance_order(ctx.money)?;
     let cols: Vec<String> = ctx.money.prepare("SELECT * FROM accounts LIMIT 0")?.column_names().map(|s| s.to_string()).collect();
     let mask = if cols.iter().any(|c| c == "mask") { "a.mask" } else { "NULL AS mask" };
-    Ok(rows(ctx.money, &format!("SELECT a.account_id, a.item_id, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask},
+    let mut accounts = rows(ctx.money, &format!("SELECT a.account_id, a.item_id, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask},
                         b.current_cents, b.available_cents, b.limit_cents, b.currency, b.fetched_at
                  FROM accounts a
                  LEFT JOIN items i ON i.item_id = a.item_id
                  LEFT JOIN balances b ON b.account_id = a.account_id
-                   AND b.fetched_at = (SELECT MAX(fetched_at) FROM balances WHERE account_id = a.account_id)
-                 ORDER BY a.type, a.subtype, a.name"), [])?)
+                   AND b.fetched_at = (SELECT fetched_at FROM balances WHERE account_id = a.account_id ORDER BY {order} LIMIT 1)
+                 ORDER BY a.type, a.subtype, a.name"), [])?;
+    let excluded = rebuild::currency_exclusions(ctx.money)?;
+    for account in &mut accounts {
+        if excluded.contains(account.s("account_id")) {
+            for key in ["current_cents", "available_cents", "limit_cents"] {
+                account.insert(key.into(), Value::Null);
+            }
+        }
+    }
+    Ok(accounts)
 }
 
 fn age_text(iso: &Value, now: &Dt) -> Result<String, Fail> {

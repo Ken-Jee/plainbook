@@ -78,7 +78,7 @@ class TwoNames(unittest.TestCase):
 
     def test_the_installer_runs_the_program_as_plainbook(self):
         install = (ROOT / "install.sh").read_text()
-        self.assertIn('ln -sf moneyhub "$prog/bin/plainbook"', install)
+        self.assertIn('ln -s moneyhub "$next/bin/plainbook"', install)
         self.assertIn('exec "$pb__prog/bin/plainbook" "$@"', install)
         self.assertIn("for f in bin/plainbook bin/moneyhub ", install, "uninstall removes both")
 

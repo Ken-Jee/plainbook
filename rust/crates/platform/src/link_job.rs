@@ -250,13 +250,8 @@ impl Worker {
         save_credential()?;
         let mut info = json!({});
         let fetched = (|| -> std::result::Result<(Vec<Value>, Value), Failure> {
-            info = client.post("/item/get", &json!({"access_token":access}))?;
-            let accounts = client
-                .post("/accounts/get", &json!({"access_token":access}))?
-                .at("accounts")
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            info = client.item(&access, &item)?;
+            let accounts = client.accounts(&access)?;
             self.state(id, "syncing", json!({"message":"Pulling your accounts"}))?;
             let cursor = store.cursor(&item)?;
             let changes = client.changes(&access, cursor.as_deref(), &item)?;
@@ -288,6 +283,7 @@ impl Worker {
                 let kind = match &error {
                     Failure::Net(crate::net::Error::Plaid { .. }) => "PlaidError",
                     Failure::Net(_) => "NetError",
+                    Failure::Incomplete => "INCOMPLETE_RESPONSE",
                     Failure::Token => "TokenError",
                     Failure::Data(_) => "RuntimeError",
                 };

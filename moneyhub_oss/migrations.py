@@ -191,6 +191,31 @@ CREATE UNIQUE INDEX pay_series_detected ON pay_series(series_key) WHERE series_k
 """),
 ]
 
+# The reference schema stops at 15. Keep this additive upgrade compatible with
+# Rust migration 23 so the shipping server can still open a reference fixture.
+BUDGET_HISTORY = """
+CREATE TABLE IF NOT EXISTS budget_stops(
+  category TEXT NOT NULL, month_from TEXT NOT NULL, PRIMARY KEY(category, month_from));
+CREATE VIEW IF NOT EXISTS budget_versions AS
+  SELECT b.*, s.category IS NOT NULL AS removed
+  FROM budgets b LEFT JOIN budget_stops s USING(category, month_from);
+
+-- Give an inherited limit its own boundary. Keep an existing version intact.
+CREATE TRIGGER IF NOT EXISTS budget_stop AFTER INSERT ON budget_stops BEGIN
+  INSERT INTO budgets(category, month_from, amount_cents, rollover)
+    VALUES(NEW.category, NEW.month_from, 0, 0) ON CONFLICT DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS budget_resume AFTER UPDATE OF amount_cents, rollover ON budgets BEGIN
+  DELETE FROM budget_stops WHERE category=NEW.category AND month_from=NEW.month_from;
+END;
+CREATE TRIGGER IF NOT EXISTS budget_move AFTER UPDATE OF category ON budgets BEGIN
+  UPDATE budget_stops SET category=NEW.category WHERE category=OLD.category AND month_from=OLD.month_from;
+END;
+CREATE TRIGGER IF NOT EXISTS budget_drop AFTER DELETE ON budgets BEGIN
+  DELETE FROM budget_stops WHERE category=OLD.category AND month_from=OLD.month_from;
+END;
+"""
+
 HEAD = max(v for v, _, _ in MIGRATIONS)
 BY_VERSION = {v: (name, sql) for v, name, sql in MIGRATIONS}
 
@@ -290,6 +315,15 @@ def apply(conn: sqlite3.Connection, target: int | None = None,
             conn.execute("ROLLBACK")
             raise
         ran.append(v)
+    if target is None and version(conn) == 15 and not has_table(conn, "budget_stops"):
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in statements(BUDGET_HISTORY):
+                conn.execute(stmt)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
     return ran
 
 

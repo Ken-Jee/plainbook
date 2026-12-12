@@ -114,7 +114,9 @@ class Checkpoints(unittest.TestCase):
         data,env=self.destination()
         self.command('restore',archive,'--dry-run',env=env)
         self.assertFalse(data.exists())
-        self.command('restore',archive,env=env)
+        done = self.command('restore',archive,env=env)
+        for warning in ('--reset-access', 'passkeys', 'assistant keys', 'upload keys', 'password'):
+            self.assertIn(warning, done.stdout)
         self.assertEqual(logical(data/'hub.sqlite'),source_hub)
         self.assertEqual(logical(data/'passkeys.sqlite'),source_passkeys)
         self.assertEqual(logical(Path(env['MONEYHUB_BANK_DB'])),logical(Path(self.app.env['MONEYHUB_BANK_DB'])))
@@ -133,6 +135,72 @@ class Checkpoints(unittest.TestCase):
             self.assertEqual(other.api('GET','/api/accounts',cookie=cookie),self.app.api('GET','/api/accounts',cookie=self.cookie))
         finally:other.stop()
 
+    def test_reset_access_closes_restored_credentials_before_restart(self):
+        from native_identity import PASSWORD, register_virtual
+        from playwright.sync_api import sync_playwright
+
+        app = self.app
+        app.stop()
+        del app.env['MONEYHUB_PASSWORD']
+        app.start()
+        code = app.cli("setup-code").split()[2]
+        app.api('POST', '/api/setup', {'code': code, 'password': PASSWORD})
+        cookie = app.login()
+        owner = app.api('GET', '/api/me', cookie=cookie)
+        agent, receipt = app.grant(cookie), app.receipt(cookie)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(app.base)
+            cdp = page.context.new_cdp_session(page)
+            cdp.send('WebAuthn.enable')
+            cdp.send('WebAuthn.addVirtualAuthenticator', {'options': {
+                'protocol': 'ctap2', 'transport': 'internal', 'hasResidentKey': True,
+                'hasUserVerification': True, 'isUserVerified': True, 'automaticPresenceSimulation': True}})
+            register_virtual(page)
+            browser.close()
+        self.assertTrue(app.api('GET', '/api/passkeys/status')['registered'])
+        app.api('GET', '/api/agent/v1/tools', bearer=agent)
+        self.assertEqual(app.request('POST', '/api/receipts/upload', {}, bearer=receipt)[0], 415)
+        app.stop()
+        app.sql("INSERT INTO push_subscriptions(endpoint,p256dh,auth,vapid_pub,created_at) VALUES('synthetic','x','y','z','now')")
+        archive = self.backup()
+        original_key = (self.data/'session.key').read_bytes()
+        for table in ('agent_tokens', 'device_tokens', 'passkeys'):
+            app.sql(f"UPDATE {table} SET revoked_at='later'", passkeys=table == 'passkeys')
+        app.cli('sessions', 'revoke-all')
+        app.sql("DELETE FROM settings WHERE key='auth.app_password'")
+        app.sql("DELETE FROM push_subscriptions")
+        stale_code = app.cli("setup-code").split()[2]
+        before = logical(self.data/'hub.sqlite')
+        args = ('restore', archive, '--force', '--reset-access')
+        self.command(*args, '--dry-run')
+        self.command(*args, env=dict(app.env, MONEYHUB_NO_AUTH='1'), good=False)
+        self.assertEqual(logical(self.data/'hub.sqlite'), before)
+        done = self.command(*args)
+        self.assertIn('setup code', done.stdout)
+        self.assertFalse((self.data/'setup-code.json').exists())
+        self.assertNotEqual(original_key, (self.data/'session.key').read_bytes())
+        for table in ('access_sessions', 'agent_tokens', 'device_tokens', 'passkeys'):
+            self.assertFalse(app.sql(f'SELECT 1 FROM {table} WHERE revoked_at IS NULL', passkeys=table == 'passkeys'))
+        self.assertFalse(app.sql("SELECT 1 FROM push_subscriptions"))
+        self.assertFalse(app.sql("SELECT 1 FROM settings WHERE key IN ('auth.credential','auth.app_password','auth.device_epoch')"))
+        app.start()
+        new_password = 'a different synthetic owner password'
+        self.assertNotEqual(app.request('POST', '/api/setup', {'code': stale_code, 'password': new_password})[0], 200)
+        code = app.cli("setup-code").split()[2]
+        app.api('POST', '/api/setup', {'code': code, 'password': new_password})
+        status, headers, _ = app.request('POST', '/api/login', {'password': new_password})
+        self.assertEqual(status, 200)
+        fresh = headers['set-cookie'].split(';')[0]
+        self.assertEqual(app.api('GET', '/api/me', cookie=fresh), owner)
+        self.assertNotEqual(app.request('POST', '/api/login', {'password': PASSWORD})[0], 200)
+        app.api('GET', '/api/accounts', cookie=cookie, status=401)
+        app.api('GET', '/api/agent/v1/tools', bearer=agent, status=401)
+        app.api('POST', '/api/receipts/upload', {}, bearer=receipt, status=401)
+        self.assertFalse(app.api('GET', '/api/passkeys/status')['registered'])
+        self.assertEqual(app.request('POST', '/api/passkeys/login/start', {})[0], 404)
+
     def test_running_refusal_no_force_dry_run_and_unrelated_wal(self):
         archive=self.backup()
         self.command('restore',archive,'--force',good=False)
@@ -146,6 +214,10 @@ class Checkpoints(unittest.TestCase):
         self.assertEqual((aside[0]/'session.key').read_bytes(),(self.data/'session.key').read_bytes())
         self.assertTrue((aside[0]/'bank.sqlite').is_file())
         self.assertFalse((self.data/'restore-journal.json').exists())
+
+    def test_audit_checks_both_sides_of_retention(self):
+        from tests.test_scheduler import check_audit_retention
+        check_audit_retention(self, self.root, [BINARY])
 
     def test_headless_schedule_preserves_declared_absence_without_generating_session_key(self):
         data=self.root/'headless'
@@ -174,6 +246,48 @@ class Checkpoints(unittest.TestCase):
         self.assertEqual((target/'schedule.json').read_bytes(),before_schedule)
         self.assertEqual(logical(target/'hub.sqlite'),logical(data/'hub.sqlite'))
         self.assertEqual(logical(target/'passkeys.sqlite'),logical(data/'passkeys.sqlite'))
+
+    def test_pending_uploads_belong_to_the_restored_ledger(self):
+        from moneyhub_oss.intake import uploads
+        from native_file_upload import OFX
+        first = uploads.receive(io.BytesIO(OFX), len(OFX), 'early.ofx', None, self.data)
+        (uploads.inbox(self.data)/'incomplete.part').write_bytes(b'unfinished')
+        archive = self.backup()
+        later = uploads.receive(io.BytesIO(OFX), len(OFX), 'late.ofx', None, self.data)
+        self.app.stop()
+        for target, env in (self.destination(), (self.data, self.app.env)):
+            with self.subTest(target=target.name):
+                self.command('restore', archive, '--force', env=env)
+                self.assertEqual(uploads.pending(target), [first])
+                self.assertFalse((uploads.inbox(target)/'incomplete.part').exists())
+                if target == self.data:
+                    self.assertIn(later, uploads.pending(next(target.glob('pre-restore-*'))))
+                result = self.command('schedule', '--once', '--jobs', 'uploads', env=env)
+                self.assertIn('"files": 1', result.stdout)
+                self.assertEqual(uploads.status(target, first)['status'], 'loaded')
+                self.assertIsNone(uploads.status(target, later))
+                self.assertFalse(uploads.pending(target))
+
+    def test_restore_of_a_backup_without_a_queue_isolates_later_work(self):
+        from moneyhub_oss.intake import uploads
+        archive = self.backup()
+        later = uploads.receive(io.BytesIO(b'foo'), 3, 'late.csv', None, self.data)
+        self.app.stop()
+        self.command('restore', archive, '--force')
+        self.assertFalse(uploads.pending(self.data))
+        self.assertEqual(uploads.pending(next(self.data.glob('pre-restore-*'))), [later])
+
+    def test_reader_rejection_prevents_publication_and_pruning(self):
+        archive = self.backup()
+        backups = self.data/'backups'
+        backups.mkdir(exist_ok=True)
+        for day in range(1, 31):
+            (backups/f'moneyhub-202001{day:02d}T000000Z.tar.gz').hardlink_to(archive)
+        before = set(backups.iterdir())
+        (self.data/'intake'/'unsafe\\name').write_bytes(b'unreadable path')
+        failure = self.command('schedule', '--once', '--jobs', 'backup', good=False)
+        self.assertIn('failed', failure.stdout)
+        self.assertEqual(set(backups.iterdir()), before)
 
     def test_database_only_is_explicit(self):
         archive=self.backup(no_files=True)

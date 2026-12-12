@@ -61,4 +61,18 @@ n=0
 until dc exec -T app test -f /helper/helper.json || [ $n -ge 30 ]; do sleep 1; n=$((n + 1)); done
 dc exec -T app test -f /helper/helper.json || fail "the sync worker never published its key"
 ok "the sync worker published its key to the app"
+dc stop app sync jobs
+dc run --rm -T app sh -ec '
+  mkdir -p /data/receipts
+  photo=$(mktemp /data/receipts/large-test-XXXXXX)
+  truncate -s +65M "$photo"
+  plainbook backup --out /data/restore-test
+  set -- /data/restore-test/*.tar.gz
+  test -f "$1"
+  plainbook restore "$1" --dry-run --reset-access
+  echo changed > "$photo"
+  plainbook restore "$1" --force --reset-access
+  test "$(wc -c < "$photo")" -eq 68157440
+' || fail "restore a backup larger than /tmp"
+ok "checked and restored a backup over 64 MiB on the data volume"
 echo "ALL CHECKS PASSED"

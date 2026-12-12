@@ -34,8 +34,9 @@ class FileUpload(unittest.TestCase):
         cls.app.stop()
         cls.tmp.cleanup()
 
-    def upload(self, body=OFX, name='statement.ofx', preset=None, cookie=True, headers=None):
-        query = urlencode({'name': name, **({'preset': preset} if preset else {})})
+    def upload(self, body=OFX, name='statement.ofx', preset=None, cookie=True, headers=None, account=None):
+        query = urlencode({'name': name, **({'preset': preset} if preset else {}),
+                           **({'account': account} if account else {})})
         code, _, raw = self.app.request('POST', f'{PATH}?{query}', body, cookie=self.cookie if cookie else None,
                                         headers={'Content-Type': 'application/octet-stream', **(headers or {})})
         return code, json.loads(raw) if raw else None
@@ -74,6 +75,44 @@ class FileUpload(unittest.TestCase):
         self.assertEqual(self.app.request('GET', f'{PATH}?id={"0" * 32}', cookie=self.cookie)[0], 404)
         self.assertEqual(self.app.request('GET', f'{PATH}?id={"0" * 32}')[0], 401)
 
+    def test_csvs_require_an_account_and_corrections_are_not_duplicates(self):
+        self.worker_seen()
+        def send(amount, account=None):
+            data = f"Date,Description,Amount,Reference\n2026-01-01,Shop,-{amount},1\n".encode()
+            sent = self.upload(data, "purchases.csv", account=account)[1]
+            return self.worker(sent["id"])[0]
+
+        self.assertIn("account", send(1)["error"])
+        for account, amount in [("Bank One", 1), ("Bank Two", 9)]:
+            self.assertEqual(send(amount, account)["added"], 1)
+            self.assertEqual(send(amount, account)["status"], "duplicate")
+        corrected = send(16, "Bank One")
+        self.assertEqual([corrected[k] for k in ("added", "modified", "skipped", "accounts")], [0, 1, 0, 1])
+
+    def test_nickname_variants_overlap_and_name_the_new_account(self):
+        self.worker_seen()
+        data = b"Date,Description,Amount,Reference\n2026-01-01,Shop,-3,X\n2026-01-02,Cafe,-4,\n"
+        first, = self.worker(self.upload(data, "jan.csv", account="Daily checking")[1]["id"])
+        more = data + b"2026-01-03,Fare,-5,Z\n"
+        second, = self.worker(self.upload(more, "more.csv", account="Daily   CHECKING")[1]["id"])
+        self.assertEqual((second["added"], second["skipped"]), (1, 2))
+        self.assertEqual(first["new_account"], "Daily checking")
+        self.assertIsNone(second.get("new_account"))
+
+    def test_statement_overlap_and_balance_changes(self):
+        from tests.test_statement_import import statement
+
+        self.worker_seen()
+        extra = "<STMTTRN><DTPOSTED>20240102<TRNAMT>-3<FITID>Y</STMTTRN>"
+        for data, counts in [(statement(), (1, 0, 0)), (statement(balance="99"), (0, 0, 1)),
+                             (statement(amount="16"), (0, 1, 0)), (statement(amount="16", extra=extra), (1, 0, 1))]:
+            sent = self.upload(data.encode(), "one.qfx")[1]
+            got, = self.worker(sent["id"])
+            self.assertEqual(got["status"], "loaded", got)
+            self.assertEqual(got["accounts"], 1)
+            self.assertEqual((got["added"], got["modified"], got["skipped"]), counts)
+            self.assertEqual(got["transactions"], sum(counts))
+
     def test_upload_import_duplicate_and_layout_retry(self):
         self.worker_seen()
         code, sent = self.upload()
@@ -93,13 +132,13 @@ class FileUpload(unittest.TestCase):
         for failed in (bad, headerless):
             self.assertEqual((failed['status'], failed['error']), ('failed', LAYOUT))
             self.assertIn('positional-no-header', failed['presets'])
-        fixed, = self.worker(self.upload(NO_HEADER, 'statement.csv', 'positional-no-header')[1]['id'])
+        fixed, = self.worker(self.upload(NO_HEADER, 'statement.csv', 'positional-no-header', account='Daily')[1]['id'])
         self.assertEqual((fixed['status'], fixed['added']), ('loaded', 39))
         self.assertTrue(all(name.endswith('.result.json') for name in self.inbox()), self.inbox())
 
     def test_with_no_jobs_worker_the_app_imports_the_file_itself(self):
         self.worker_seen(ago_s=600)
-        code, sent = self.upload(NO_HEADER, 'statement.csv', 'positional-no-header')
+        code, sent = self.upload(NO_HEADER, 'statement.csv', 'positional-no-header', account='Daily')
         self.assertEqual((code, sent['state'], sent['worker']), (201, 'queued', False))
         deadline = time.time() + 60
         while True:

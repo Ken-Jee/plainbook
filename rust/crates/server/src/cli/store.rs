@@ -45,12 +45,13 @@ fn money_ro(p: &Path) -> Result<Connection, Stop> {
 }
 
 fn accounts_count(money: &Connection) -> Result<usize, Stop> {
+    let order = rebuild::store::balance_order(money)?;
     let mask = if rebuild::store::has_col(money, "accounts", "mask")? { "a.mask" } else { "NULL AS mask" };
     let sql = format!(
         "SELECT a.account_id, a.item_id, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask}, \
          b.current_cents, b.available_cents, b.limit_cents, b.currency, b.fetched_at FROM accounts a \
          LEFT JOIN items i ON i.item_id = a.item_id LEFT JOIN balances b ON b.account_id = a.account_id \
-         AND b.fetched_at = (SELECT MAX(fetched_at) FROM balances WHERE account_id = a.account_id) ORDER BY a.type, a.subtype, a.name"
+         AND b.fetched_at = (SELECT fetched_at FROM balances WHERE account_id = a.account_id ORDER BY {order} LIMIT 1) ORDER BY a.type, a.subtype, a.name"
     );
     Ok(rows(money, &sql, [])?.len())
 }

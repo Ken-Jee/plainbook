@@ -532,7 +532,8 @@ class Migration8(unittest.TestCase):
         live_bytes = live.read_bytes()
         before = self.dump(copy)
         self.assertEqual(hubdb.migrate_only(copy), list(range(1, hubdb.HEAD + 1)))
-        self.assertEqual(self.dump(copy), before)
+        expected = {**before, "budget_stops": []}
+        self.assertEqual(self.dump(copy), expected)
         c = sqlite3.connect(copy)
         self.assertEqual(c.execute("SELECT id, label FROM people").fetchall(), [(1, "Me")])
         self.assertEqual(c.execute("SELECT count(*) FROM folders").fetchone()[0], 0)
@@ -545,7 +546,7 @@ class Migration8(unittest.TestCase):
             self.assertTrue(hub.data()["reconcile"]["ok"])
             self.assertEqual(self.dump(copy, skip=("people", "folders", "folder_members", "schema_migrations", "settings", "entries", "taxonomy", "login_attempts",
                                                    "agent_tokens", "agent_audit", "views", "view_revisions", "intake_files", "series_rules", "pay_series")),
-                             {k: v for k, v in before.items() if k != "taxonomy"})
+                             {k: v for k, v in expected.items() if k != "taxonomy"})
         finally:
             hub.close()
         self.assertEqual(hubdb.migrate_only(copy), list(range(1, hubdb.HEAD + 1)))

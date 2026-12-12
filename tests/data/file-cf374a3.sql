@@ -1,0 +1,8 @@
+-- Synthetic OFX imported by cf374a3 with a fixed UTC clock. Apply after its bank schema.
+ALTER TABLE accounts ADD COLUMN mask TEXT;
+ALTER TABLE transactions ADD COLUMN logo_url TEXT;
+ALTER TABLE transactions ADD COLUMN website TEXT;
+INSERT INTO "accounts" VALUES('A','imp_477fc03b3cdd361c','One',NULL,NULL,NULL,'2026-11-01T18:00:00+00:00',NULL);
+INSERT INTO "balances" VALUES('A','2026-11-01T18:00:00+00:00',5000,NULL,NULL,'USD');
+INSERT INTO "items" VALUES('imp_477fc03b3cdd361c','file','',NULL,'One',NULL,'2026-11-01T18:00:00+00:00',1,NULL,NULL,'2026-11-01T18:00:00+00:00',NULL);
+INSERT INTO "transactions" VALUES('A:X','A','imp_477fc03b3cdd361c','2024-01-01',NULL,100,'USD',NULL,NULL,0,NULL,NULL,NULL,NULL,'2026-11-01T18:00:00+00:00',NULL,NULL);

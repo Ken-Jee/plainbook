@@ -1,7 +1,13 @@
 use crate::{Result, bank::Store, credentials::TokenCipher, net, sources};
 use serde_json::{Value, json};
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::Path};
-use views::py::{Get, truthy};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use views::py::Get;
+
+const MAX_SYNC_PAGES: usize = 1000;
+const MAX_SYNC_TIME: Duration = Duration::from_secs(300);
+
 pub struct Client {
     pub env: String,
     client: String,
@@ -91,55 +97,101 @@ impl Client {
         )?;
         Ok((result.s("access_token").into(), result.s("item_id").into()))
     }
+    pub(crate) fn item(&self, token: &str, item: &str) -> std::result::Result<Value, Failure> {
+        let info = self.post("/item/get", &json!({"access_token":token}))?;
+        if info.at("item").at("item_id").as_str() != Some(item) {
+            return Err(Failure::Incomplete);
+        }
+        Ok(info)
+    }
+
+    pub(crate) fn accounts(&self, token: &str) -> std::result::Result<Vec<Value>, Failure> {
+        let response = self.post("/accounts/get", &json!({"access_token":token}))?;
+        let accounts = sources::rows(&response, "accounts").map_err(|_| Failure::Incomplete)?;
+        for account in accounts {
+            let balances = account.at("balances");
+            if sources::required(account, "account_id").is_err() || balances.get("current").is_none() {
+                return Err(Failure::Incomplete);
+            }
+            for key in ["current", "available", "limit"] {
+                if !balances.at(key).is_null() && sources::bank_amount(balances.at(key)).is_err() {
+                    return Err(Failure::Incomplete);
+                }
+            }
+        }
+        Ok(accounts.to_vec())
+    }
+
     pub fn changes(
         &self,
         token: &str,
         cursor: Option<&str>,
         item: &str,
     ) -> std::result::Result<Value, Failure> {
-        let mut restarts = 0;
-        loop {
-            let (mut added, mut modified, mut removed) = (vec![], vec![], vec![]);
-            let mut current = cursor.map(str::to_string);
-            let result = (|| -> std::result::Result<Value, Failure> {
-                loop {
-                    let mut body = json!({"access_token":token,"count":500});
-                    if let Some(cursor) = current.as_ref().filter(|s| !s.is_empty()) {
-                        body["cursor"] = json!(cursor);
-                    }
-                    let page = self.post("/transactions/sync", &body)?;
-                    for value in page.at("added").as_array().into_iter().flatten() {
-                        added.push(sources::plaid_transaction(value, item)?);
-                    }
-                    for value in page.at("modified").as_array().into_iter().flatten() {
-                        modified.push(sources::plaid_transaction(value, item)?);
-                    }
-                    for value in page.at("removed").as_array().into_iter().flatten() {
-                        removed.push(value.s("transaction_id").to_string());
-                    }
-                    if let Some(next) = page.at("next_cursor").as_str().filter(|s| !s.is_empty()) {
-                        current = Some(next.into());
-                    }
-                    if !truthy(page.at("has_more")) {
-                        return Ok(
-                            json!({"added":added,"modified":modified,"removed":removed,"cursor":current,"restarts":restarts,"status":page.at("transactions_update_status")}),
-                        );
-                    }
-                }
-            })();
-            match result {
-                Err(Failure::Net(error))
-                    if error.code() == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
-                        && restarts < 3 =>
-                {
-                    restarts += 1;
-                }
-                other => return other,
+        read_changes(cursor, item, MAX_SYNC_PAGES, Instant::now() + MAX_SYNC_TIME, |cur| {
+            let mut body = json!({"access_token":token,"count":500});
+            if let Some(cursor) = cur.filter(|s| !s.is_empty()) {
+                body["cursor"] = json!(cursor);
             }
+            self.post("/transactions/sync", &body)
+        })
+    }
+}
+
+fn read_changes(
+    cursor: Option<&str>,
+    item: &str,
+    mut pages_left: usize,
+    deadline: Instant,
+    mut fetch: impl FnMut(Option<&str>) -> net::Result<Value>,
+) -> std::result::Result<Value, Failure> {
+    let mut restarts = 0;
+    'restart: loop {
+        let (mut added, mut modified, mut removed) = (vec![], vec![], vec![]);
+        let mut current = cursor.map(str::to_owned);
+        let mut seen: HashSet<_> = current.iter().cloned().collect();
+        loop {
+            if pages_left == 0 || Instant::now() >= deadline {
+                return Err(Failure::Incomplete);
+            }
+            pages_left -= 1;
+            let page = match fetch(current.as_deref()) {
+                Err(e) if e.code() == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION" && restarts < 3 => {
+                    restarts += 1;
+                    continue 'restart;
+                }
+                result => result?,
+            };
+            let more = page.at("has_more").as_bool().ok_or(Failure::Incomplete)?;
+            let next = sources::required(&page, "next_cursor").map_err(|_| Failure::Incomplete)?;
+            let list = |key| sources::rows(&page, key).map_err(|_| Failure::Incomplete);
+            let (new, changed, deleted) = (list("added")?, list("modified")?, list("removed")?);
+            // A quiet final page may return the cursor we already have.
+            let quiet = !more && new.is_empty() && changed.is_empty() && deleted.is_empty();
+            if Instant::now() >= deadline
+                || (!seen.insert(next.to_owned()) && !(quiet && current.as_deref() == Some(next)))
+            {
+                return Err(Failure::Incomplete);
+            }
+            for (rows, output) in [(new, &mut added), (changed, &mut modified)] {
+                for row in rows {
+                    output.push(sources::plaid_transaction(row, item).map_err(|_| Failure::Incomplete)?);
+                }
+            }
+            for row in deleted {
+                let id = sources::required(row, "transaction_id").map_err(|_| Failure::Incomplete)?;
+                removed.push(id.to_owned());
+            }
+            if !more {
+                return Ok(json!({"added":added,"modified":modified,"removed":removed,
+                    "cursor":next,"restarts":restarts,"status":page.at("transactions_update_status")}));
+            }
+            current = Some(next.to_owned());
         }
     }
 }
 pub enum Failure {
+    Incomplete,
     Token,
     Net(net::Error),
     Data(String),
@@ -157,6 +209,7 @@ impl From<String> for Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Incomplete => f.write_str("Plaid sent an incomplete response. Try syncing again."),
             Self::Token => f.write_str("the stored bank credential cannot be opened with this key"),
             Self::Net(e) => write!(f, "{e}"),
             Self::Data(e) => f.write_str(e),
@@ -175,14 +228,14 @@ pub fn one(
     start: &str,
 ) -> std::result::Result<Value, Failure> {
     let token = cipher.decrypt(blob).map_err(|_| Failure::Token)?;
-    let info = client.post("/item/get", &json!({"access_token":token}))?;
+    let info = client.item(&token, item)?;
+    let accounts = client.accounts(&token)?;
+    let cursor = store.cursor(item)?;
+    let changes = client.changes(&token, cursor.as_deref(), item)?;
     let bank = info.at("item");
     let status = info.at("status").at("transactions");
     store.upsert_item(&json!({"item_id":item,"env":client.env,"token_item":blob,"institution_id":bank.at("institution_id"),"institution_name":bank.at("institution_name"),"item_error_code":bank.at("error").at("error_code"),"bank_last_success":status.at("last_successful_update"),"bank_last_failure":status.at("last_failed_update")}))?;
-    let accounts = client.post("/accounts/get", &json!({"access_token":token}))?;
-    store.upsert_accounts(item, &values(&accounts, "accounts"), &crate::now())?;
-    let cursor = store.cursor(item)?;
-    let changes = client.changes(&token, cursor.as_deref(), item)?;
+    store.upsert_accounts(item, &accounts, &crate::now())?;
     let removed = values(&changes, "removed")
         .iter()
         .filter_map(Value::as_str)
@@ -265,6 +318,10 @@ pub fn sync(path: &Path) -> Result<Value> {
                     total[key] = json!(total.i(key) + counts.i(key));
                 }
             }
+            Err(Failure::Incomplete) => {
+                store.record_run(id, &start, false, None, Some("INCOMPLETE_RESPONSE"))?;
+                failed.push("INCOMPLETE_RESPONSE".to_string());
+            }
             Err(Failure::Token) => {
                 store.record_run(id, &start, false, None, Some("TOKEN_UNREADABLE"))?;
                 failed.push("TOKEN_UNREADABLE".to_string());
@@ -294,4 +351,31 @@ pub fn sync(path: &Path) -> Result<Value> {
         ));
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_pages_with_advancing_cursors_can_commit() {
+        let page = |next, more| json!({"added":[],"modified":[],"removed":[],"has_more":more,"next_cursor":next});
+        let read = |pages: Vec<Value>, limit, time| {
+            let mut pages = pages.into_iter();
+            read_changes(Some("a"), "i", limit, Instant::now() + time, |_| Ok(pages.next().unwrap()))
+        };
+        let ok = |pages| read(pages, 3, MAX_SYNC_TIME).is_ok();
+        assert!(ok(vec![page("a", false)]));
+        assert!(ok(vec![page("b", true), page("c", false)]));
+        assert!(!ok(vec![page("a", true)]));
+        assert!(!ok(vec![page("b", true), page("a", true)]));
+        assert!(!ok(vec![page("b", true), json!({})]));
+        for key in ["added", "modified", "removed", "has_more", "next_cursor"] {
+            let mut bad = page("b", false);
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(!ok(vec![bad]));
+        }
+        assert!(read(vec![page("b", true)], 1, MAX_SYNC_TIME).is_err());
+        assert!(read(vec![], 3, Duration::ZERO).is_err());
+    }
 }

@@ -45,6 +45,12 @@ Options go after `sh -s --`, as in `curl -fsSL .../install.sh | sh -s -- --port 
 **Update:** run the same line again, or `plainbook update`. It replaces the program and keeps your data,
 port and settings.
 
+An update checks that the app and both workers start. If the switch fails, Plainbook puts the
+previous files back when it can do so safely. A new program may have changed the database.
+In that case, the installer stops the services and prints the folder with the saved files.
+Keep that folder private. Check the logs and retry the same version. To go back to an older
+version, restore a backup from before the update.
+
 **Already set Plainbook up by hand?** The installer marks the folders it makes. If
 `~/.config/plainbook` (where the bank key lives) or the program folder is already there without that
 mark, it stops and changes nothing, so that two bank sync workers never share one bank key. It also
@@ -107,7 +113,11 @@ http://127.0.0.1:8151 in Windows as usual.
 
 Options, set before the line: `$env:PLAINBOOK_PORT = 8200`, `$env:PLAINBOOK_VERSION = 'v0.1.0'`, or
 `$env:PLAINBOOK_USE = 'docker'` to use Docker Desktop instead of WSL. To remove it: `$env:PLAINBOOK_UNINSTALL = 1`, then
-the same line; add `$env:PLAINBOOK_DELETE_DATA = 1` to delete your data too. If the installer in WSL
+the same line. If you have both installations, choose `$env:PLAINBOOK_USE = 'docker'` or
+`$env:PLAINBOOK_USE = 'wsl'`. Plainbook remembers the Docker engine and project or the WSL
+distribution. For an older WSL install, set `$env:PLAINBOOK_DISTRO` to its original distribution name.
+Add `$env:PLAINBOOK_DELETE_DATA = 1` to delete that installation's data too. Check the target before
+you type `DELETE`. The Linux installer may also ask you to confirm in WSL. If the installer in WSL
 stops and suggests `--force`, set `$env:PLAINBOOK_FORCE = 1` and run the line again.
 
 The Windows installer has not been tried on a Windows PC yet. What it runs inside WSL is the Linux
@@ -322,6 +332,8 @@ Assistant keys, receipt upload keys, and passkeys are separate and keep working.
 
 ### Add it to your home screen
 
+Plainbook needs a connection to your server to open your accounts and receipts. The browser saves the app files for offline startup. It does not save copies of your financial screens.
+
 Once Plainbook is [behind HTTPS](#reach-it-from-your-phone), open it in your phone's browser and choose **Add to Home Screen**. To turn on phone reminders, see `MONEYHUB_NOTIFIER` in [Reference](reference.md#settings).
 
 ## Reach it from your phone
@@ -394,12 +406,12 @@ Run a backup at any time:
 
 ```sh
 plainbook backup                                 # saves to <data folder>/backups/
-plainbook backup --no-files --out /srv/backups   # databases only, skip photos and logos
+plainbook backup --no-files --out /srv/backups   # skip photos, uploads and logos
 ```
 
 Under Docker, the `jobs` service makes a backup every day and keeps the last 7 daily and 4 weekly copies.
 
-A backup is one `.tar.gz` file containing your databases (`hub.sqlite`, `bank.sqlite`, `passkeys.sqlite`), `session.key`, bill statements, receipt photos, uploaded files, logo cache, and a checksum list of every file. It includes configured `MONEYHUB_BANK_DB` and `MONEYHUB_STATEMENTS` paths even if they live outside your data folder. It does **not** include `.env`, `.env.sync`, your bank key, or external secret files.
+A backup is one `.tar.gz` file containing your databases (`hub.sqlite`, `bank.sqlite`, `passkeys.sqlite`), `session.key`, bill statements, receipt photos, uploaded files (including bank files waiting to be imported), logo cache, and a checksum list of every file. It includes configured `MONEYHUB_BANK_DB` and `MONEYHUB_STATEMENTS` paths even if they live outside your data folder. It does **not** include `.env`, `.env.sync`, your bank key, or external secret files.
 
 **Backups are not encrypted.** Encrypt them before copying them off your machine. A backup contains your financial data, `session.key`, and a scrypt password verifier (used to detect password changes), so anyone with a backup file can test password guesses offline. A long password makes that impractical.
 
@@ -409,33 +421,39 @@ A backup is one `.tar.gz` file containing your databases (`hub.sqlite`, `bank.sq
 - A server that has never been started has no `session.key`; `plainbook backup` never creates one, so that archive is marked incomplete and does not preserve sign-ins.
 - Configured folders must be full (absolute) paths with no symlinked parent folders.
 - If a bank sync or file import is busy, backup exits safely without writing a bad copy — wait for the job to finish and try again. The daily schedule retries on its next interval.
+- Plainbook checks the new backup before saving it. If a check fails or the file list exceeds 16 MiB, the daily job fails and keeps your older backups.
 
 ### Restore
 
-Check a backup file first, then restore it:
+Keep the app private until you have signed in and checked your access. Stop the app, sync, jobs, OCR, file watchers and any other clients first. Only use a backup you trust.
+
+**Use `--reset-access` if you revoked anything since the backup or are unsure.** It signs everyone out, forgets known browsers, revokes passkeys, assistant keys and receipt upload keys, and turns off push subscriptions. It removes the password made in the app. It keeps your money records and activity log.
+
+Check the server settings too. Turn off `MONEYHUB_NO_AUTH` and replace any old password, password hash or PIN set on the server or in a secret file. Restore cannot change those settings.
+
+Allow free space for the expanded backup, another copy at the destination and a copy of the files you are replacing. Docker uses the data volume for the temporary copy. On other systems, set `TMPDIR` to a folder with enough space outside the folders being restored.
+
+Check the backup first. Replace `backup.tar.gz` with your file name. Add `--force` to the second command if you are replacing an existing installation.
 
 ```sh
-plainbook restore /srv/backups/moneyhub-<time>.tar.gz --dry-run    # check only, writes nothing
-plainbook restore /srv/backups/moneyhub-<time>.tar.gz
+plainbook restore /srv/backups/backup.tar.gz --dry-run --reset-access
+plainbook restore /srv/backups/backup.tar.gz --reset-access
 ```
 
-Under Docker, stop all Plainbook services first (and stop `ocr` too if you run it):
+For Docker, stop `ocr` too if you use it. Keep any extra Compose files you use for your sign-in settings.
 
 ```sh
 docker compose stop app sync jobs
-docker compose run --rm app \
-  plainbook restore /data/backups/moneyhub-<time>.tar.gz --force
-docker compose start app sync jobs
+docker compose run --rm app plainbook restore /data/backups/backup.tar.gz --dry-run --reset-access
+docker compose run --rm app plainbook restore /data/backups/backup.tar.gz --force --reset-access
+docker compose start app
 ```
 
-Without Docker, stop the web app, sync helper, background jobs, file watchers, local CLI/MCP clients, and any other program reading the databases before restoring.
+Start only the app and keep it private. If the server has no password or PIN set, use the new setup code from startup to create a password. With Docker, run `docker compose logs app` and use the latest code. Sign in, check your balances and add back only the passkeys, keys and notifications you still want. Then start the other services (`docker compose start sync jobs` under Docker) and allow access again.
 
-What restore does:
+If you leave out `--reset-access`, an old password, sessions, passkeys, assistant keys, receipt upload keys and push subscriptions can work again. Review each one before allowing access. `plainbook sessions revoke-all` only ends sessions and forgets known browsers. If in doubt, repeat the restore with `--force --reset-access` before restarting.
 
-- Checks every file's checksum before writing anything.
-- Refuses to overwrite existing files unless you pass `--force` (including an existing bank database at `MONEYHUB_BANK_DB`, even if the data folder is empty).
-- With `--force`, moves your current files into `pre-restore-<time>-<token>/` instead of deleting them, and moves SQLite sidecar files (`-wal`, `-shm`, `-journal`) for the three owned databases before putting the restored files in place.
-- Brings back sign-ins, passkeys, and revocations from the time of the backup (only complete archives with the original `session.key` keep existing sign-ins). Run `plainbook sessions revoke-all` if you revoked anything after the backup was taken.
+Restore checks each file before replacing anything. With `--force`, it keeps your current files, including pending uploads and database sidecars, in `pre-restore-<time>-<token>/`. Only uploads in the backup run after restart. Check the old folder before you discard it. Backups made with `--no-files` or older versions may have no pending uploads.
 
 #### If a restore is interrupted or files are damaged
 

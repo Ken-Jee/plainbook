@@ -194,6 +194,32 @@ class _Upload(_Receipts):
             ctx.close(); b.close()
         self.assertEqual(self.errors, [])
 
+    def test_dashboard_receipt_button_keeps_the_next_press_during_upload_refresh(self):
+        with sync_playwright() as p:
+            b, ctx, page = self.page(p, fake=True)
+            self.go(page, "#/dashboard", ".band-cam")
+            # Let any Home refresh from the first upload land during the next press.
+            held = []
+            page.route("**/api/home*", lambda route: held.append(route), times=1)
+            self.pick(page, ".band-cam", [PHOTO])
+            page.wait_for_selector("[data-upload-done]")
+            rid = int(page.get_attribute("[data-upload-done]", "data-upload-done"))
+            self.close_sheet(page)
+            page.locator(".band-cam").hover()
+            page.mouse.down()
+            if held:
+                with page.expect_response("**/api/home*") as home:
+                    held[0].continue_()
+                home.value.finished()
+                page.wait_for_load_state("networkidle")
+            with page.expect_file_chooser() as fc:
+                page.mouse.up()
+            self.assertEqual(fc.value.element.get_attribute("id"), "receipt-file")
+            fc.value.set_files([PHOTO])
+            self.done_photos(page, rid, 2)
+            ctx.close(); b.close()
+        self.assertEqual(self.errors, [])
+
     def test_photo_library_and_files_every_accepted_kind_goes_through_the_real_input(self):
         n0 = self.api("GET", "/api/receipts")["count"]
         with sync_playwright() as p:
