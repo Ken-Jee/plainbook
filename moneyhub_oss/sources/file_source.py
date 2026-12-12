@@ -163,10 +163,30 @@ def load(st, got: dict, currency: str, institution: str | None) -> tuple[dict, s
         return _save_statement(st, bank, account, got, currency)
 
 
-CONFLICT = "file: account records conflict. Check your original statements before importing again"
+CONFLICT = "file: account records conflict. Save a backup now. Restore a copy from before the mix-up and import the original statements one account at a time."
+
+
+def _stored_nickname(st, bank, account):
+    # The original spelling is part of both the account and transaction keys.
+    def folded(value):
+        return " ".join(value.split()).lower()
+
+    matches = []
+    for item, key, name in st.db.execute(
+            "SELECT item_id, account_id, name FROM accounts JOIN items USING(item_id) "
+            "WHERE env='file' AND institution_name=?", (bank,)):
+        original = key if item_id_for(bank, key) == item else name
+        if original and folded(original) == folded(account) and item_id_for(bank, original) == item:
+            matches.append(original)
+    if len(matches) > 1:
+        raise SourceError("file: this nickname matches more than one account. Check the old statements before importing more.")
+    return matches[0] if matches else account
 
 
 def _save_statement(st, bank, account, got, currency):
+    supplied = account
+    if got.get("nickname"):
+        account = _stored_nickname(st, bank, account)
     item = item_id_for(bank, account)
     scope = "file_" + hashlib.sha256(f"{bank}\0{account}".encode()).hexdigest()
     existing = st.db.execute(
@@ -187,17 +207,31 @@ def _save_statement(st, bank, account, got, currency):
             "SELECT 1 FROM balances WHERE account_id=? AND currency IS NOT ? "
             "UNION ALL SELECT 1 FROM transactions WHERE account_id=? AND currency IS NOT ? LIMIT 1",
             (dest, currency, dest, currency)).fetchone()):
+        if st.db.execute(
+                "SELECT count(*) > 1 FROM (SELECT currency FROM balances WHERE account_id=? "
+                "UNION SELECT currency FROM transactions WHERE account_id=?)", (dest, dest)).fetchone()[0]:
+            raise SourceError("file: this account has mixed currencies. Save a backup now. Restore a copy from before the mix-up, "
+                              "then import statements in one currency per account.")
         raise SourceError("file: the currency does not match this account. Check the statement and account.")
 
     added, modified, seen = [], [], set()
     for txn in got["transactions"]:
         reference = txn["transaction_id"]
         occurrence = txn.get("occurrence", 1)
+        if supplied != account:
+            if reference.startswith(supplied + ":"):
+                reference = account + reference[len(supplied):]
+            else:
+                cents = txn["amount_cents"] if got["nickname"] == "csv" else -txn["amount_cents"]
+                reference = _row_hash(account, txn["date"], cents, txn["name"])
+                if occurrence > 1:
+                    reference += f":{occurrence}"
         key = "file_" + hashlib.sha256(f"{scope}\0{occurrence}\0{reference}".encode()).hexdigest()
         if legacy and st.db.execute("SELECT 1 FROM transactions WHERE item_id=? AND transaction_id=?",
                                     (item, reference[:200])).fetchone():
             if len(reference) >= 200 or re.search(r":[0-9]+$", reference[len(account) + 1:]):
-                raise SourceError(CONFLICT)
+                raise SourceError("file: a bank reference could match more than one old charge. "
+                                  "Use a bank export with unique references and only charges you have not imported yet.")
             key = reference
         if key in seen:
             raise SourceError(CONFLICT)
@@ -209,11 +243,13 @@ def _save_statement(st, bank, account, got, currency):
 
     fetched = datetime.now(timezone.utc).isoformat(timespec="microseconds")
     st.upsert_item(item, ENV, "", None, bank, None, fetched, None)
-    label = account if bank == "Imported statement" else bank
+    label = account if got.get("nickname") or bank == "Imported statement" else bank
     details = _account(dest, label, currency, got.get("balance"))
     details["balances"]["observed_at"] = got.get("observed_at")
     st.upsert_accounts(item, [details], fetched)
     counts = st.apply_sync(item, added, modified, [], None, replace=False)
+    if not existing:
+        counts["new_account"] = details["name"]
     return counts, item
 
 
@@ -260,6 +296,10 @@ def _currency(value: str, expected: str | None = None) -> str:
     return code
 
 
+def _row_hash(account, day, cents, name):
+    return hashlib.sha256(f"{account}|{day}|{cents}|{name}".encode()).hexdigest()[:24]
+
+
 def parse_csv(text: str, mapping: dict, account: str, currency: str | None, institution: str | None) -> dict:
     positional = mapping.get("positional")
     split = bool(mapping.get("debit") or mapping.get("credit"))
@@ -301,7 +341,7 @@ def parse_csv(text: str, mapping: dict, account: str, currency: str | None, inst
         if mapping.get("account") and row.get(mapping["account"]):
             acct = str(row[mapping["account"]]).strip()
         txn_id = f"{acct}:{row.get(mapping['id'])}" if mapping.get("id") and row.get(mapping["id"]) else \
-            hashlib.sha256(f"{acct}|{day}|{cents}|{name}".encode()).hexdigest()[:24]
+            _row_hash(acct, day, cents, name)
         seen[txn_id] = seen.get(txn_id, 0) + 1
         occurrence = seen[txn_id]
         if occurrence > 1:
@@ -310,7 +350,8 @@ def parse_csv(text: str, mapping: dict, account: str, currency: str | None, inst
         if occurrence > 1:
             txn["occurrence"] = occurrence
         txns.append(txn)
-    return {"transactions": txns, "accounts": {t["account_id"] for t in txns}, "institution": institution, "currency": currency}
+    return {"transactions": txns, "accounts": {t["account_id"] for t in txns}, "institution": institution,
+            "currency": currency, "nickname": None if mapping.get("account") else "csv"}
 
 
 def _fields(block: str) -> dict:
@@ -322,11 +363,12 @@ def parse_ofx(text: str, account: str, currency: str | None, institution: str | 
     header = text[:idx] if idx >= 0 else text
     ids = {m.group(1).strip() for m in re.finditer(r"<ACCTID>([^<\r\n]+)", header, re.I)}
     # A transfer destination inside STMTTRN is not another statement source.
-    statements = list(re.finditer(r"<(?:CC)?STMTRS\b[^>]*>", text, re.I))
-    sources = list(re.finditer(r"<(?:BANK|CC)ACCTFROM\b[^>]*>", text, re.I))
+    statements = list(re.finditer(r"<(?:CC|INV)?STMTRS\b[^>]*>", text, re.I))
+    sources = list(re.finditer(r"<(?:BANK|CC|INV)ACCTFROM\b[^>]*>", text, re.I))
     if (len(ids) > 1 or len(statements) > 1 or len(sources) > 1
             or any(m.start() >= len(header) for m in statements + sources)):
         raise SourceError("file: import one account per statement")
+    nickname = None if ids else "ofx"
     account = ids.pop() if ids else account
     head = _fields(text[:idx] if idx >= 0 else text[:4000])
     for code in re.findall(r"<CURDEF>([^<\r\n]*)", text, re.I):
@@ -354,7 +396,7 @@ def parse_ofx(text: str, account: str, currency: str | None, institution: str | 
             raise SourceError(f"file: the statement transaction {n} has no usable date or amount")
         name = (f.get("NAME") or f.get("MEMO") or f.get("TRNTYPE") or "").strip()[:200] or None
         txn_id = f"{account}:{f.get('FITID')}" if f.get("FITID") else \
-            hashlib.sha256(f"{account}|{day}|{cents}|{name}".encode()).hexdigest()[:24]
+            _row_hash(account, day, cents, name)
         seen[txn_id] = seen.get(txn_id, 0) + 1
         occurrence = seen[txn_id]
         if occurrence > 1:
@@ -364,7 +406,7 @@ def parse_ofx(text: str, account: str, currency: str | None, institution: str | 
             txn["occurrence"] = occurrence
         txns.append(txn)
     return {"transactions": txns, "accounts": {account}, "institution": institution, "currency": currency,
-            "balance": balance, "observed_at": observed.isoformat() if observed else None}
+            "balance": balance, "observed_at": observed.isoformat() if observed else None, "nickname": nickname}
 
 
 class FileSource:
@@ -432,6 +474,7 @@ class FileSource:
         started = store.now()
         try:
             counts, item_id = load(st, got, got["currency"], s["institution"])
+            counts.pop("new_account", None)
             st.record_run(item_id, started, True, counts, None)
             return counts
         finally:

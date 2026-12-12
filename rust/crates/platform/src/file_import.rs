@@ -178,7 +178,10 @@ impl Settings {
         let got = self.parse()?;
         let store = Store::open(bank_path)?;
         let started = crate::now();
-        let (counts, item) = load_file(&store, &got, got.s("currency"), self.institution.as_deref())?;
+        let (mut counts, item) = load_file(&store, &got, got.s("currency"), self.institution.as_deref())?;
+        if let Some(fields) = counts.as_object_mut() {
+            fields.remove("new_account");
+        }
         store.record_run(&item, &started, true, Some(&counts), None)?;
         Ok(counts)
     }

@@ -698,7 +698,11 @@ install() {
 
   umask 077
   make_dir "$prog"
-  mkdir "$prog/.updating" || die "another update is in progress. If it was interrupted, check $prog before retrying."
+  if ! mkdir "$prog/.updating" 2>/dev/null; then
+    [ -d "$prog/.updating" ] || die "could not create the update lock in $prog. Check the folder permissions."
+    die "another update may be running. Wait for it to finish. If it was interrupted and no update is running, run this command and then retry:
+  rmdir $(shq "$prog/.updating")"
+  fi
   locked=1
   old_version=$(cat "$prog/VERSION" 2>/dev/null || true)
   old_mode=$(recorded_mode)

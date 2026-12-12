@@ -153,6 +153,21 @@ class UploadImport(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.cfg.bank_db)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM transactions").fetchone()[0], 0)
 
+    def test_nickname_variants_keep_both_kinds_of_5d73934_keys(self):
+        data = b"Date,Description,Amount,Reference\n2026-01-01,Shop,-3,X\n2026-01-02,Cafe,-4,\n"
+        first, = self.run_job(self.send(data, "jan.csv", account="Daily checking"))
+        more = data + b"2026-01-03,Fare,-5,Z\n"
+        second, = self.run_job(self.send(more, "more.csv", account=" Daily   CHECKING "))
+        self.assertEqual((second["added"], second["skipped"]), (1, 2))
+        self.assertEqual(first["new_account"], "Daily checking")
+        self.assertIsNone(second.get("new_account"))
+        with contextlib.closing(sqlite3.connect(self.cfg.bank_db)) as db:
+            self.assertEqual(db.execute("SELECT name FROM accounts").fetchall(), [("Daily checking",)])
+            self.assertEqual(db.execute("SELECT sum(amount_cents) FROM transactions").fetchone(), (1200,))
+            self.assertEqual(db.execute("SELECT transaction_id FROM transactions ORDER BY date LIMIT 2").fetchall(), [
+                ("file_1bb281f0c45db7b2e71b07f2004a9ece1366eb00225a6ef6893e56ffa501a6cd",),
+                ("file_d2a2430aca1dd14d427d5a07be80a5af90ad2a978ab9d040777a156cff5c5154",)])
+
     def test_named_csv_uploads_separate_reused_references_and_retry(self):
         for name, amount in (("Daily", 1), ("Savings", 9)):
             data = f"Date,Description,Amount,Reference\n2026-01-01,Shop,-{amount},1\n".encode()

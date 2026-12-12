@@ -100,6 +100,10 @@ fn currency_code(raw: &str, expected: &str) -> Result<String> {
     Ok(code)
 }
 
+pub(crate) fn row_hash(account: &str, date: &str, cents: i64, name: &Value) -> String {
+    hash(format!("{account}|{date}|{cents}|{}", fstr(name)))[..24].to_string()
+}
+
 pub fn parse_csv(input: &str, mapping: &Value, account: &str, currency: &str, institution: Value) -> Result<Value> {
     let positional = mapping.at("positional").as_array();
     let split = truthy(mapping.at("debit")) || truthy(mapping.at("credit"));
@@ -144,11 +148,12 @@ pub fn parse_csv(input: &str, mapping: &Value, account: &str, currency: &str, in
         let (Some(date),Some(n))=(date,n) else{return Err(format!("file: the CSV row {} has no usable date or amount",ordinal+usize::from(positional.is_none())))};
         let name=short(&val("description"),200);
         let acct=if truthy(mapping.at("account")) && truthy(&val("account")){text(&val("account")).trim().to_string()}else{account.to_string()};
-        let mut id=if truthy(mapping.at("id")) && truthy(&val("id")){format!("{acct}:{}",text(&val("id")))}else{hash(format!("{acct}|{date}|{n}|{}",fstr(&name)))[..24].to_string()};
+        let mut id=if truthy(mapping.at("id")) && truthy(&val("id")){format!("{acct}:{}",text(&val("id")))}else{row_hash(&acct, &date, n, &name)};
         let count=seen.entry(id.clone()).or_default();*count+=1;if *count>1{id=format!("{id}:{count}");}
         accounts.insert(acct.clone());transactions.push(file_row(&acct,&date,n,name,&currency,id,*count));
     }
-    Ok(json!({"transactions":transactions,"accounts":accounts,"institution":institution,"currency":currency}))
+    let nickname = (!truthy(mapping.at("account"))).then_some("csv");
+    Ok(json!({"transactions":transactions,"accounts":accounts,"institution":institution,"currency":currency,"nickname":nickname}))
 }
 
 fn fields(text: &str) -> HashMap<String,String> {
@@ -164,7 +169,7 @@ pub fn parse_ofx(input:&str, fallback:&str, currency:&str, institution:Value)->R
         let mut matches = tags.find_iter(input);
         matches.next().is_some_and(|m| m.start() >= header.len() || matches.next().is_some())
     };
-    if ids.len() > 1 || multiple(r"(?i)<(?:CC)?STMTRS\b[^>]*>") || multiple(r"(?i)<(?:BANK|CC)ACCTFROM\b[^>]*>") {
+    if ids.len() > 1 || multiple(r"(?i)<(?:CC|INV)?STMTRS\b[^>]*>") || multiple(r"(?i)<(?:BANK|CC|INV)ACCTFROM\b[^>]*>") {
         return Err("file: import one account per statement".into());
     }
     let account=ids.iter().next().map(String::as_str).unwrap_or(fallback);let head=fields(header);
@@ -188,11 +193,11 @@ pub fn parse_ofx(input:&str, fallback:&str, currency:&str, institution:Value)->R
         let date=f.get("DTPOSTED").and_then(|s|s.get(..8)).and_then(|s|day(&json!(s),"%Y%m%d"));let amt=f.get("TRNAMT").and_then(|s|amount(&json!(s),"."));
         let(Some(date),Some(amt))=(date,amt)else{return Err(format!("file: the statement transaction {} has no usable date or amount",n+1))};
         let name=f.get("NAME").or_else(||f.get("MEMO")).or_else(||f.get("TRNTYPE")).map_or(Value::Null,|v|short(&json!(v),200));
-        let mut id=if let Some(id)=f.get("FITID").filter(|s|!s.is_empty()){format!("{account}:{id}")}else{hash(format!("{account}|{date}|{}|{}",amt.0,fstr(&name)))[..24].to_string()};
+        let mut id=if let Some(id)=f.get("FITID").filter(|s|!s.is_empty()){format!("{account}:{id}")}else{row_hash(account, &date, amt.0, &name)};
         let count=seen.entry(id.clone()).or_default();*count+=1;if *count>1{id=format!("{id}:{count}");}
         transactions.push(file_row(account,&date,-amt.0,name,&currency,id,*count));
     }
-    Ok(json!({"transactions":transactions,"accounts":[account],"institution":institution,"currency":currency,"balance":balance,"observed_at":observed}))
+    Ok(json!({"transactions":transactions,"accounts":[account],"institution":institution,"currency":currency,"balance":balance,"observed_at":observed,"nickname":ids.is_empty().then_some("ofx")}))
 }
 
 fn https(value:&Value)->Value{value.as_str().filter(|s|s.len()<=512&&s.starts_with("https://")&&!s.chars().any(char::is_whitespace)).map_or(Value::Null,|s|json!(s))}
@@ -230,29 +235,64 @@ pub fn plaid_transaction(t:&Value,item:&str)->Result<Value>{
 
 fn epoch_day(v:&Value)->Option<String>{let n=v.as_f64().or_else(||v.as_str()?.parse().ok())?;if !n.is_finite()||n<=0.0{return None;}let ordinal=719163i64.checked_add((n/86400.0).floor()as i64)?;Day::from_ordinal(i32::try_from(ordinal).ok()?).ok().map(|d|d.iso())}
 
-pub fn simplefin(payload:&Value,item:&str,today:&str)->Result<Value>{
-    let mut accounts=Vec::new();let mut transactions=Vec::new();let mut names=Vec::new();
-    for conn in rows(payload, "connections")? {
-        let name=short(if truthy(conn.at("org_name")){conn.at("org_name")}else{conn.at("name")},80);if !name.is_null()&&!names.contains(&name){names.push(name);}
-        for a in rows(conn, "accounts")? {
-            let aid = required(a, "id")?;
-            bank_amount(a.at("balance"))?;
-            if !a.at("available-balance").is_null() {
-                bank_amount(a.at("available-balance"))?;
+pub fn simplefin(payload: &Value, item: &str, today: &str) -> Result<Value> {
+    // SimpleFIN v1 and v2 use a top-level list. Also accept the bridge
+    // layout with accounts grouped by connection, but never silently skip a list.
+    let flat = payload.get("accounts").is_some();
+    let mut input = Vec::new();
+    if flat {
+        input.extend(rows(payload, "accounts")?);
+    }
+    let mut names = Vec::new();
+    if !flat || payload.get("connections").is_some() {
+        for conn in rows(payload, "connections")? {
+            if !conn.is_object() {
+                return Err("invalid SimpleFIN connection".into());
             }
-            accounts.push(json!({"account_id":aid,"name":short(a.at("name"),200),"official_name":null,"type":null,"subtype":null,"mask":null,
-                "balances":{"current":a.at("balance"),"available":a.at("available-balance"),"limit":null,"iso_currency_code":short(a.at("currency"),12)}}));
-            for t in rows(a, "transactions")? {
-                let id = required(t, "id")?;
-                let amount = bank_amount(t.at("amount"))?;
-                let date = epoch_day(t.at("posted")).or_else(||epoch_day(t.at("transacted_at")))
-                    .or_else(|| (t.at("posted").as_f64() == Some(0.0) || t.at("pending") == true).then(|| today.to_owned()))
-                    .ok_or("invalid SimpleFIN date")?;
-                let mut out=row(aid,item,&date,-amount.0,short(t.at("description"),200),a.s("currency"),&format!("{aid}:{id}"));
-                let o=out.as_object_mut().unwrap();o.insert("currency".into(),short(a.at("currency"),12));o.insert("pending".into(),json!(i32::from(truthy(t.at("pending"))||!truthy(t.at("posted")))));transactions.push(out);
+            let org = conn.at("org_name");
+            let name = short(if truthy(org) { org } else { conn.at("name") }, 80);
+            if !name.is_null() && !names.contains(&name) {
+                names.push(name);
+            }
+            if !flat {
+                input.extend(rows(conn, "accounts")?);
+            } else if conn.get("accounts").is_some() {
+                return Err("conflicting SimpleFIN account lists".into());
             }
         }
     }
+
+    let (mut accounts, mut transactions, mut listed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen = BTreeSet::new();
+    for a in input {
+        let aid = required(a, "id")?;
+        if !seen.insert(aid) {
+            return Err("repeated SimpleFIN account ID".into());
+        }
+        bank_amount(a.at("balance"))?;
+        if !a.at("available-balance").is_null() {
+            bank_amount(a.at("available-balance"))?;
+        }
+        accounts.push(json!({"account_id":aid,"name":short(a.at("name"),200),"official_name":null,"type":null,"subtype":null,"mask":null,
+            "balances":{"current":a.at("balance"),"available":a.at("available-balance"),"limit":null,"iso_currency_code":short(a.at("currency"),12)}}));
+        if a.get("transactions").is_none() {
+            // A dated balance says nothing about outstanding pending charges.
+            required(a, "name")?;
+            required(a, "currency")?;
+            epoch_day(a.at("balance-date")).ok_or("invalid SimpleFIN balance date")?;
+            continue;
+        }
+        listed.push(aid);
+        for t in rows(a, "transactions")? {
+            let id = required(t, "id")?;
+            let amount = bank_amount(t.at("amount"))?;
+            let date = epoch_day(t.at("posted")).or_else(||epoch_day(t.at("transacted_at")))
+                .or_else(|| (t.at("posted").as_f64() == Some(0.0) || t.at("pending") == true).then(|| today.to_owned()))
+                .ok_or("invalid SimpleFIN date")?;
+            let mut out=row(aid,item,&date,-amount.0,short(t.at("description"),200),a.s("currency"),&format!("{aid}:{id}"));
+            let o=out.as_object_mut().unwrap();o.insert("currency".into(),short(a.at("currency"),12));o.insert("pending".into(),json!(i32::from(truthy(t.at("pending"))||!truthy(t.at("posted")))));transactions.push(out);
+        }
+    }
     let institution=if names.is_empty(){Value::Null}else{json!(names.iter().map(|n|n.as_str().unwrap_or("")).collect::<Vec<_>>().join(" + ").chars().take(120).collect::<String>())};
-    Ok(json!({"accounts":accounts,"transactions":transactions,"institution":institution}))
+    Ok(json!({"accounts":accounts,"transactions":transactions,"institution":institution,"listed_accounts":listed}))
 }

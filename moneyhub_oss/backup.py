@@ -235,8 +235,10 @@ def restore(archive: Path, data_dir: Path, *, force: bool = False, dry_run: bool
         sizes = [entry.get("bytes") for entry in files]
         if any(type(size) is not int or size < 0 for size in sizes):
             raise BackupError("invalid manifest size")
-        if sum(sizes) > shutil.disk_usage(tmp).free:
-            raise BackupError("not enough temporary space for this backup")
+        need, free = sum(sizes), shutil.disk_usage(tmp).free
+        if need > free:
+            unit = "byte" if free == 1 else "bytes"
+            raise BackupError(f"restore needs {need} bytes of temporary space. You have {free} {unit} free.")
         checked = 0
         with tarfile.open(archive, "r:gz") as tar:
             for entry in files:

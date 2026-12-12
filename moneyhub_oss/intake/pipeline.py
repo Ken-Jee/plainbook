@@ -22,7 +22,7 @@ def _load(cfg, result: parsers.ParseResult) -> dict:
     txns = list(result.rows)
     accounts = {result.account} if result.account else {t.get("account_id") for t in txns if t.get("account_id")}
     got = {"transactions": txns, "accounts": accounts, "institution": result.institution,
-           "balance": result.balance, "observed_at": result.observed_at}
+           "balance": result.balance, "observed_at": result.observed_at, "nickname": result.nickname}
     path = Path(cfg.bank_db)
     st = bankstore.Store(path.parent, name=path.name)
     try:
@@ -40,6 +40,7 @@ def _out(sha: str, status: str, *, name: str | None = None, parser: str | None =
     counts = counts or {}
     return {"sha": sha, "status": status, "name": name, "parser": parser, "parser_version": parser_version,
             "preset": preset, **({"accounts": counts["accounts"]} if "accounts" in counts else {}),
+            **({"new_account": counts["new_account"]} if "new_account" in counts else {}),
             "added": counts.get("added", 0), "modified": counts.get("modified", 0),
             "removed": counts.get("removed", 0), "transactions": transactions, "documents": documents,
             "rows": rows, "duplicate": duplicate, "error": error, "loaded": loaded, "synthetic": synthetic}

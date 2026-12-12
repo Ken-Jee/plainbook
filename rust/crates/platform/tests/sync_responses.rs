@@ -2,7 +2,7 @@ use platform::sources;
 use serde_json::json;
 
 #[test]
-fn simplefin_requires_explicit_lists_and_usable_rows() {
+fn simplefin_requires_account_lists_and_usable_rows() {
     let parse = |body| sources::simplefin(&body, "item", "2030-06-01");
     assert!(parse(json!({"connections":[]})).is_ok());
     let account = json!({"id":"a","currency":"USD","balance":"10","transactions":[]});
@@ -21,6 +21,24 @@ fn simplefin_requires_explicit_lists_and_usable_rows() {
         bad["transactions"] = json!([row]);
         assert!(parse(payload(bad)).is_err());
     }
+}
+
+#[test]
+fn simplefin_accepts_balances_but_only_reconciles_explicit_lists() {
+    let quiet = json!({"id":"a","name":"Savings","balance":"10","balance-date":123456,"currency":"USD"});
+    let active = json!({"id":"b","balance":"20","currency":"USD","transactions":[]});
+    for body in [
+        json!({"accounts":[quiet, active], "errors":[]}),
+        json!({"connections":[{"conn_id":"1"}],"accounts":[quiet,active]}),
+        json!({"connections":[{"accounts":[quiet,active]}]}),
+    ] {
+        let got = sources::simplefin(&body, "item", "2030-06-01").unwrap();
+        assert_eq!(got["accounts"][0]["balances"]["current"], "10");
+        assert_eq!(got["listed_accounts"], json!(["b"]));
+    }
+    let mut bad = quiet;
+    bad["transactions"] = serde_json::Value::Null;
+    assert!(sources::simplefin(&json!({"accounts":[bad]}), "item", "2030-06-01").is_err());
 }
 
 #[test]

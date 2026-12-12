@@ -107,6 +107,23 @@ class Widgets(unittest.TestCase):
         self.snapshot(grant['token'], 401)
         OBSERVATIONS.append({'case': 'revoked/expired/foreign/restart', 'denied': True})
 
+    def test_csv_without_a_balance_keeps_linked_checking_forecasts(self):
+        token = self.grant()['token']
+        code, _, _ = self.app.request('POST', '/api/files/upload?name=shop.csv&account=Daily',
+                                      b'Date,Description,Amount\n2030-01-01,Store,-1\n',
+                                      cookie=self.cookie, headers={'Content-Type': 'application/octet-stream'})
+        self.assertEqual(code, 201)
+        subprocess.run([self.app.binary, 'schedule', '--once', '--jobs', 'uploads'],
+                       env=self.app.env, check=True, capture_output=True, timeout=120)
+        with sqlite3.connect(self.root/'bank.sqlite') as bank:
+            self.assertEqual(bank.execute("SELECT count(*) FROM accounts LEFT JOIN balances USING(account_id) "
+                                          "WHERE name='Daily' AND fetched_at IS NULL").fetchone(), (1,))
+        snapshot = self.snapshot(token)
+        self.assertEqual(snapshot['upcoming']['status'], 'available')
+        self.assertEqual(snapshot['safe_to_spend']['status'], 'available')
+        self.assertEqual(snapshot['safe_to_spend']['amount_cents'],
+                         self.app.api('GET', '/api/home', cookie=self.cookie)['safe']['safe_cents'])
+
     def test_a_legacy_mislabeled_balance_cannot_enable_dollar_forecasts(self):
         token = self.grant()['token']
         with sqlite3.connect(self.root/'bank.sqlite') as bank:

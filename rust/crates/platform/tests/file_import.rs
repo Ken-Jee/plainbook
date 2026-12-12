@@ -116,6 +116,11 @@ fn only_one_statement_source_is_allowed_including_cards() {
     let card = "<CCSTMTRS><CCACCTFROM><ACCTID>C</CCACCTFROM><STMTTRN><DTPOSTED>20260101<TRNAMT>-1<FITID>Y<CCACCTTO><ACCTID>T</CCACCTTO></STMTTRN></CCSTMTRS>";
     let parse = |s: &str| sources::parse_ofx(s, "", "USD", Value::Null);
     assert_eq!(parse(card).unwrap()["accounts"], json!(["C"]));
+    let investment = card.replace("CCSTMTRS", "INVSTMTRS").replace("CCACCT", "INVACCT");
+    assert_eq!(parse(&investment).unwrap()["accounts"], json!(["C"]));
+    for other in [investment.replace(">C<", ">D<"), "<INVSTMTRS>".into(), "<INVACCTFROM>".into()] {
+        assert!(parse(&format!("{investment}{other}")).unwrap_err().contains("one account"));
+    }
     for other in [
         card.to_string(),
         card.replace(">C<", ">D<"),
@@ -144,7 +149,7 @@ fn changed_and_unchanged_rows_are_reported_separately() {
 }
 
 #[test]
-fn old_bank_keeps_linked_keys_and_unknown_dates_when_replayed() {
+fn old_bank_keeps_linked_keys_and_uses_the_import_day() {
     let path = std::env::temp_dir().join(platform::random_token("old-import-").unwrap());
     std::fs::create_dir(&path).unwrap();
     let file = path.join("bank.sqlite");
@@ -152,17 +157,14 @@ fn old_bank_keeps_linked_keys_and_unknown_dates_when_replayed() {
     old.execute_batch(include_str!("../../hub-store/src/bank-schema.sql"))
         .unwrap();
     let item = format!("imp_{}", &platform::hash("One\0A")[..16]);
-    old.execute_batch(&format!("INSERT INTO items(item_id,env,token_item,institution_name) VALUES('{item}','file','','One');
-        INSERT INTO accounts(account_id,item_id,name,updated_at) VALUES('A','{item}','One','old');
-        INSERT INTO balances VALUES('A','2026-11-01',5000,NULL,NULL,'USD');
-        INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,pending,updated_at)
-        VALUES('A:X','A','{item}','2024-01-01',100,'USD',0,'old');")).unwrap();
+    old.execute_batch(include_str!("../../../../tests/data/file-cf374a3.sql")).unwrap();
     drop(old);
     let db = Bank(Store::open(&file).unwrap());
     assert_eq!(
-        db.load(&statement("One", "1", "20260101", "50"))["added"],
+        db.load(&statement("One", "1", "20240101", "200"))["added"],
         0
     );
+    assert_eq!(db.current(), 5000);
     let mut second = statement("Two", "9", "20260101", "10");
     second["currency"] = json!("EUR");
     second["transactions"][0]["currency"] = json!("EUR");
@@ -179,7 +181,18 @@ fn old_bank_keeps_linked_keys_and_unknown_dates_when_replayed() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-    assert_eq!(dates, (2, 1));
+    assert_eq!(dates, (2, 2));
+    db.load(&statement("One", "1", "20261102", "0"));
+    assert_eq!(db.current(), 0);
+    db.0.db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,pending,updated_at)
+        SELECT 'A:X:2',account_id,item_id,date,amount_cents,currency,pending,updated_at FROM transactions WHERE transaction_id='A:X'", []).unwrap();
+    let mut repeated = statement("One", "1", "20261103", "5");
+    repeated["transactions"][0]["transaction_id"] = json!("A:X:2");
+    let error = load_file(&db.0, &repeated, "USD", None).unwrap_err();
+    assert!(error.contains("reference") && error.contains("export"));
+    db.0.db.execute("UPDATE transactions SET currency='EUR' WHERE account_id='A'", []).unwrap();
+    let error = load_file(&db.0, &statement("One", "1", "20261103", "5"), "USD", None).unwrap_err();
+    assert!(error.contains("currencies") && error.contains("backup"));
 }
 
 #[test]
@@ -205,6 +218,8 @@ fn a_csv_needs_an_account_and_uses_the_whole_reference() {
             .unwrap_err()
             .contains("account")
     );
+    assert_eq!(db.load(&file("Daily checking"))["added"], 5);
+    assert_eq!(db.load(&file("Daily   CHECKING"))["added"], 0);
     for added in [5, 0] {
         for account in ["checking", "card"] {
             assert_eq!(db.load(&file(account))["added"], added);
@@ -212,7 +227,7 @@ fn a_csv_needs_an_account_and_uses_the_whole_reference() {
     }
     assert_eq!(
         db.0.counts().unwrap(),
-        json!({"accounts":2,"transactions":10})
+        json!({"accounts":3,"transactions":15})
     );
 }
 
@@ -224,6 +239,7 @@ fn mixed_owners_require_review_before_any_write() {
         .execute("UPDATE transactions SET item_id='other'", [])
         .unwrap();
     let result = load_file(&db.0, &statement("One", "7", "20260202", "77"), "USD", None);
-    assert!(result.unwrap_err().contains("original statements"));
+    let error = result.unwrap_err();
+    assert!(error.contains("backup") && error.contains("original statements"));
     assert_eq!(db.current(), 5000);
 }

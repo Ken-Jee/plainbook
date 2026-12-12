@@ -47,8 +47,19 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON;").map_err(err)?;
         db.execute_batch(include_str!("../../hub-store/src/bank-schema.sql"))
             .map_err(err)?;
+        // Only rows that predate statement dates get this fallback. A later
+        // undated upload must never acquire a date just by reopening the store.
+        if !rebuild::store::has_col(&db, "balances", "observed_at").map_err(|e| e.to_string())? {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE balances ADD COLUMN observed_at TEXT;
+                 UPDATE balances SET observed_at=date(fetched_at)
+                 WHERE current_cents IS NOT NULL AND account_id IN
+                    (SELECT account_id FROM accounts JOIN items USING(item_id) WHERE env='file');
+                 COMMIT;",
+            ).map_err(err)?;
+        }
         for (table, column) in [
-            ("balances", "observed_at"),
             ("accounts", "mask"),
             ("transactions", "logo_url"),
             ("transactions", "website"),
@@ -197,7 +208,32 @@ pub fn load_file(
     store.transaction(|| save_statement(store, bank, account, txns, got, currency))
 }
 
-const CONFLICT: &str = "file: account records conflict. Check your original statements before importing again";
+const CONFLICT: &str = "file: account records conflict. Save a backup now. Restore a copy from before the mix-up and import the original statements one account at a time.";
+
+// The original spelling is part of both the account and transaction keys.
+fn stored_nickname(store: &Store, bank: &str, supplied: &str) -> Result<String> {
+    let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let item_for = |s: &str| format!("imp_{}", &crate::hash(format!("{bank}\0{s}"))[..16]);
+    let name = fold(supplied);
+    let mut found = None;
+    for row in rows(
+        &store.db,
+        "SELECT item_id, account_id, name FROM accounts JOIN items USING(item_id)
+         WHERE env='file' AND institution_name=?",
+        [bank],
+    ).map_err(err)? {
+        let item = row.s("item_id");
+        let key = row.s("account_id");
+        let original = if item_for(key) == item { key } else { row.s("name") };
+        if fold(original) == name && item_for(original) == item {
+            if found.is_some() {
+                return Err("file: this nickname matches more than one account. Check the old statements before importing more.".into());
+            }
+            found = Some(original.to_owned());
+        }
+    }
+    Ok(found.unwrap_or_else(|| supplied.to_owned()))
+}
 
 fn save_statement(
     store: &Store,
@@ -207,6 +243,10 @@ fn save_statement(
     got: &Value,
     currency: &str,
 ) -> Result<(Value, String)> {
+    let supplied = account;
+    let nickname = got.at("nickname").as_str();
+    let stored = nickname.map(|_| stored_nickname(store, bank, supplied)).transpose()?;
+    let account = stored.as_deref().unwrap_or(supplied);
     let digest = crate::hash(format!("{bank}\0{account}"));
     let item = format!("imp_{}", &digest[..16]);
     let scope = format!("file_{digest}");
@@ -237,6 +277,13 @@ fn save_statement(
             params![dest, currency], |r| r.get::<_, bool>(0),
         ).map_err(err)?
     {
+        if store.db.query_row(
+            "SELECT count(*) > 1 FROM (SELECT currency FROM balances WHERE account_id=?1
+             UNION SELECT currency FROM transactions WHERE account_id=?1)",
+            [dest], |r| r.get::<_, bool>(0),
+        ).map_err(err)? {
+            return Err("file: this account has mixed currencies. Save a backup now. Restore a copy from before the mix-up, then import statements in one currency per account.".into());
+        }
         return Err("file: the currency does not match this account. Check the statement and account.".into());
     }
     let mut owner = store.db.prepare(
@@ -248,8 +295,20 @@ fn save_statement(
     };
     let (mut added, mut modified, mut seen) = (vec![], vec![], BTreeSet::new());
     for mut row in txns {
-        let reference = row.s("transaction_id");
         let occurrence = row.i("occurrence").max(1);
+        let mut reference = row.s("transaction_id").to_owned();
+        if supplied != account {
+            if let Some(suffix) = reference.strip_prefix(supplied).filter(|s| s.starts_with(':')) {
+                reference = format!("{account}{suffix}");
+            } else {
+                let amount = row.i("amount_cents");
+                let cents = if nickname == Some("csv") { amount } else { -amount };
+                reference = sources::row_hash(account, row.s("date"), cents, row.at("name"));
+                if occurrence > 1 {
+                    reference.push_str(&format!(":{occurrence}"));
+                }
+            }
+        }
         let mut key = format!("file_{}", crate::hash(format!("{scope}\0{occurrence}\0{reference}")));
         if dest == account {
             let old: String = reference.chars().take(200).collect();
@@ -257,7 +316,7 @@ fn save_statement(
                 let suffix = reference.strip_prefix(account).and_then(|v| v.strip_prefix(':'))
                     .and_then(|v| v.rsplit_once(':')).map(|(_, s)| s);
                 if reference.chars().count() >= 200 || suffix.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
-                    return Err(CONFLICT.into());
+                    return Err("file: a bank reference could match more than one old charge. Use a bank export with unique references and only charges you have not imported yet.".into());
                 }
                 key = old;
             }
@@ -277,12 +336,15 @@ fn save_statement(
     }
     let stamp = views::dt::Dt::now_utc().isoformat();
     store.upsert_item(&json!({"item_id":item,"env":"file","token_item":"","institution_name":bank,"bank_last_success":stamp}))?;
-    let label = if bank == "Imported statement" { account } else { bank };
+    let label = if nickname.is_some() || bank == "Imported statement" { account } else { bank };
     let details = json!({
         "account_id":dest,"name":label.chars().take(200).collect::<String>(),
         "balances":{"current":got.at("balance"),"observed_at":got.at("observed_at"),"iso_currency_code":currency}
     });
-    store.upsert_accounts(&item, &[details], &stamp)?;
-    let counts = store.apply_sync(&item, &added, &modified, &[], None, false)?;
+    store.upsert_accounts(&item, std::slice::from_ref(&details), &stamp)?;
+    let mut counts = store.apply_sync(&item, &added, &modified, &[], None, false)?;
+    if existing.is_empty() {
+        counts["new_account"] = details.at("name").clone();
+    }
     Ok((counts, item))
 }

@@ -144,6 +144,7 @@ pub fn result(id: &str, name: &str, preset: Option<&str>, got: Option<&Value>, e
         out["skipped"] = json!(got.i("transactions") - added - modified);
         out["transactions"] = json!(got.i("transactions"));
         out["accounts"] = json!(got.i("accounts"));
+        out["new_account"] = got.at("new_account").clone();
         return out;
     }
     let csv = kind(name) == Some("csv");

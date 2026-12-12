@@ -203,7 +203,7 @@ class CreateAndRestore(Fixture):
         before = self.settings(self.data)
         with mock.patch.object(backup.shutil, "disk_usage", return_value=mock.Mock(free=1)):
             for dry in (True, False):
-                with self.assertRaisesRegex(backup.BackupError, "temporary space"):
+                with self.assertRaisesRegex(backup.BackupError, r"needs [0-9]+ bytes of temporary space.*1 byte free"):
                     backup.restore(archive, self.data, force=True, dry_run=dry)
         self.assertEqual(self.settings(self.data), before)
         self.assertFalse(list(self.data.glob("pre-restore-*")))

@@ -13,30 +13,64 @@ def run(*args):
     return subprocess.check_output(args, text=True)
 
 
+STABLE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
 def version(tag):
-    if not re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag):
+    if not STABLE.fullmatch(tag):
         raise ValueError(f"Unexpected stable version {tag!r}")
     return tuple(map(int, tag[1:].split(".")))
 
 
-def decision(tag):
-    # A failed lookup, incomplete page or unrecognised stable tag must stop the job.
+def _workflow_draft(release, tag):
+    # The publish job uses its built-in token. Leave human drafts alone.
+    author = release.get("author")
+    return (release.get("draft") is True and release.get("name") == "Plainbook " + tag
+            and isinstance(author, dict) and author.get("login") == "github-actions[bot]"
+            and type(release.get("id")) is int and release["id"] > 0)
+
+
+def _lookup(tag):
+    # Fail closed on a broken lookup. Only stable version tags compete for latest.
     pages = json.loads(run("gh", "api", "--paginate", "--slurp", "repos/{owner}/{repo}/releases?per_page=100"))
     if not isinstance(pages, list) or not pages or not all(isinstance(p, list) for p in pages):
         raise ValueError("Missing release list")
-    current, newest = False, (0, 0, 0)
+    current, newest = None, (0, 0, 0)
     for page in pages:
         for release in page:
             if (not isinstance(release, dict) or not isinstance(release.get("tag_name"), str)
                     or not isinstance(release.get("draft"), bool) or not isinstance(release.get("prerelease"), bool)):
                 raise ValueError("Incomplete release lookup")
             if release["tag_name"] == tag:
-                if release["draft"] or release["prerelease"] != ("-" in tag):
-                    raise ValueError(f"Please check the unfinished or conflicting release for {tag}")
-                current = True
-            if not release["draft"] and not release["prerelease"]:
+                if current is not None or release["prerelease"] != ("-" in tag):
+                    raise ValueError(f"Conflicting releases for {tag}")
+                if release["draft"] and not _workflow_draft(release, tag):
+                    raise ValueError(f"Unexpected draft for {tag}")
+                current = release
+            if not release["draft"] and not release["prerelease"] and STABLE.fullmatch(release["tag_name"]):
                 newest = max(newest, version(release["tag_name"]))
     return current, "-" not in tag and version(tag) >= newest
+
+
+def decision(tag):
+    release, latest = _lookup(tag)
+    return release is not None and not release["draft"], latest
+
+
+def _replace_draft(draft, files):
+    # A failed upload can leave a partial draft. Check the specific release
+    # again after local verification. Never delete by tag or touch the git ref.
+    path = "repos/{owner}/{repo}/releases/" + str(draft["id"])
+    fresh = json.loads(run("gh", "api", path))
+    if (not isinstance(fresh, dict) or not _workflow_draft(fresh, draft["tag_name"])
+            or fresh["id"] != draft["id"] or fresh.get("tag_name") != draft["tag_name"]
+            or fresh.get("prerelease") is not draft["prerelease"]):
+        raise ValueError("The draft changed. Check it before retrying.")
+    expected = {p.name for p in files}
+    assets = fresh.get("assets")
+    if not isinstance(assets, list) or any(not isinstance(a, dict) or a.get("name") not in expected for a in assets):
+        raise ValueError("The draft has unexpected files. Check it before retrying.")
+    run("gh", "api", "--method", "DELETE", path)
 
 
 def verify_files(folder):
@@ -62,13 +96,16 @@ def check_image(ref, digest):
 
 
 def promote(tag, image):
-    exists, _ = decision(tag)
-    if not exists:
+    release, _ = _lookup(tag)
+    if release is None or release["draft"]:
         digest = verify_files(Path("release"))
         check_image(f"{image}@{digest}", digest)
+        files = sorted(Path("release").iterdir())
+        if release is not None:
+            _replace_draft(release, files)
         flags = ["--prerelease"] if "-" in tag else []
         run("gh", "release", "create", tag, "--verify-tag", "--title", "Plainbook " + tag,
-            "--generate-notes", "--latest=false", *flags, *sorted(Path("release").iterdir()))
+            "--generate-notes", "--latest=false", *flags, *files)
     # Use the attested assets already published for this tag, even on a retry with a fresh build.
     with tempfile.TemporaryDirectory() as tmp:
         run("gh", "release", "download", tag, "--dir", tmp)

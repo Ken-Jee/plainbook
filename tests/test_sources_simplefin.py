@@ -165,6 +165,26 @@ class ClaimOnce(SimpleFinCase):
         with mock.patch.object(net, "simplefin_get", return_value={"connections": []}):
             self.assertEqual(self.sync()["removed"], 0)
 
+    def test_balances_only_do_not_remove_pending_transactions(self):
+        account = {"id": "a", "name": "Checking", "currency": "USD", "balance-date": DAY, "balance": "10"}
+        pending = {"id": "p", "posted": 0, "pending": True, "amount": "-4.00"}
+        self.bridge.connections = [{"accounts": [dict(account, transactions=[pending])]}]
+        self.assertEqual(self.sync()["added"], 1)
+        self.rows("UPDATE items SET cursor='2026-01-01'")
+        account["balance"] = "20"
+        for payload in [{"accounts": [account], "errors": []},
+                        {"connections": [{"conn_id": "1"}], "accounts": [account]},
+                        {"connections": [{"accounts": [account]}]}]:
+            with self.subTest(payload=payload), mock.patch.object(net, "simplefin_get", return_value=payload):
+                self.assertEqual(self.sync()["removed"], 0)
+                self.assertEqual(self.rows("SELECT amount_cents,pending FROM transactions"), [(400, 1)])
+                self.assertEqual(self.rows("SELECT max(current_cents) FROM balances"), [(2000,)])
+                self.assertEqual(self.rows("SELECT cursor FROM items"), [("2026-01-01",)])
+        with mock.patch.object(net, "simplefin_get", return_value={"accounts": [dict(account, transactions=None)]}):
+            with self.assertRaises(simplefin.SourceError):
+                self.sync()
+        self.assertEqual(self.rows("SELECT count(*) FROM transactions"), [(1,)])
+
     def test_incomplete_read_keeps_pending_balance_cursor_and_success(self):
         row = {"id": "p", "posted": 0, "pending": True, "amount": "-4.00",
                "transacted_at": int(datetime.now(timezone.utc).timestamp())}

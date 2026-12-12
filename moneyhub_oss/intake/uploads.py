@@ -141,7 +141,7 @@ def result(rid: str, name: str, preset: str | None, got: dict | None, error: str
             return out
         out.update(status="loaded", added=got["added"], modified=got["modified"],
                    skipped=got["transactions"] - got["added"] - got["modified"],
-                   transactions=got["transactions"], accounts=got["accounts"])
+                   transactions=got["transactions"], accounts=got["accounts"], new_account=got.get("new_account"))
         return out
     csv = kind(name) == "csv"
     if csv and (got["status"] == "unsupported" or got["status"] == "failed" and not got["transactions"]):

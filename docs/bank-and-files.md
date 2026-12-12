@@ -215,7 +215,7 @@ Built-in guesses stay unconfirmed and appear under **Check these**, biggest doll
 
 Give Plainbook a file and it automatically detects whether it is a bank statement, store order export, receipt, or bill statement. Duplicate files are only stored once.
 
-**In the app:** open **More › Connections** and tap **Upload a bank file**. Plainbook shows **Importing…**, then shows how many transactions it added, updated, or found unchanged. It also shows the number of accounts in the file. If Plainbook cannot guess a CSV's columns, it lets you pick a [CSV layout](#bank-statements) and retry. (A CSV that matches none of the built-in layouts needs `plainbook import-file --map`.)
+**In the app:** open **More › Connections** and tap **Upload a bank file**. Plainbook shows **Importing…**, then shows how many transactions it added, updated, or found unchanged. It also tells you when it creates an account and shows its name. If Plainbook cannot guess a CSV's columns, it lets you pick a [CSV layout](#bank-statements) and retry. (A CSV that matches none of the built-in layouts needs `plainbook import-file --map`.)
 
 Uploaded files are saved in `<data folder>/file-uploads` and imported within seconds by the `jobs` worker (`uploads` job). If background jobs have not run in the last 90 seconds (such as in `plainbook demo` or standalone `plainbook serve`), the web app imports the file itself. Neither holds your bank keys.
 
@@ -247,11 +247,11 @@ You can upload receipt photos and PDFs right in the app (set `MONEYHUB_RECEIPTS=
 
 ### Bank statements
 
-For a CSV, enter a short account nickname like **Daily checking**. Use a different nickname for each account, even at different banks. Use the same nickname for later files from that account. Leave out account numbers. OFX and QFX usually name the account for you. Export one account at a time.
+For a CSV, enter a short account nickname like **Daily checking**. Use a different nickname for each account, even at different banks. Use the same nickname for later files from that account. Capital letters and extra spaces do not matter. Leave out account numbers. OFX and QFX usually name the account for you. Export one account at a time.
 
 Older CSV uploads used the name `imported` by default. Use that name again only if those files all belong to this account. If files from different accounts were mixed together, compare them with your original statements before you import more.
 
-Plainbook uses the date beside the closing balance. An older or undated balance cannot replace a newer dated one. Older imports did not save that date. To restore it, run `plainbook import-file statement.ofx` with the original file and the same account and bank details.
+Plainbook uses the date beside the closing balance. An older or undated balance cannot replace a newer dated one. For balances saved before Plainbook kept statement dates, it uses the day you imported the file. A statement dated before that day still adds its transactions.
 
 Built-in CSV layouts (`--preset` names):
 

@@ -229,6 +229,13 @@ EOF
   fi
 fi
 
+echo "== an interrupted update gives safe recovery steps"
+mkdir "$prog/.updating"
+refused 'rmdir .*\.updating'
+[ -d "$prog/.updating" ] || fail "the installer removed a lock it did not own"
+rmdir "$prog/.updating"
+ok "the installer explains how to clear an abandoned lock"
+
 echo "== update in place keeps the data"
 out=$(installer 2>&1) || { echo "$out"; fail "update exited non-zero"; }
 echo "$out"

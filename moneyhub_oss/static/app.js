@@ -2329,8 +2329,11 @@ function fileSheet(s = { phase: "pick" }) {
   const again = `<button class="btn" type="button" data-file-again>Upload another file</button>`;
   let body;
   if (s.phase === "pick") {
+    const nicknames = (state.conn?.institutions || []).filter(i => i.name === "Imported statement")
+      .flatMap(i => i.accounts.filter(a => a.name && !a.as_of).map(a => a.name));
     body = `${head("Upload a bank file", "CSV, OFX or QFX")}<form id="bf-form"><div class="field"><label for="bf-file">Bank file</label><input id="bf-file" type="file" accept=".csv,.ofx,.qfx,text/csv" required></div>
-      <div class="field"><label for="bf-account">Account nickname (required for CSV)</label><input id="bf-account" maxlength="80" pattern=".*\\S.*" autocomplete="off" aria-describedby="bf-account-help">
+      <div class="field"><label for="bf-account">Account nickname (required for CSV)</label><input id="bf-account" list="bf-nicknames" maxlength="80" pattern=".*\\S.*" autocomplete="off" aria-describedby="bf-account-help">
+      <datalist id="bf-nicknames">${nicknames.map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>
       <p class="cap" id="bf-account-help">Use the same nickname for each file from this account. Pick a different one for each account. Leave out account numbers. OFX and QFX use the account in the file when present.</p></div>
       <p class="cap">OFX or QFX works best. Download it from your bank's website, usually under Statements or Export.</p>
       <div class="btn-row"><button class="btn primary" type="submit">Upload</button></div></form>`;
@@ -2341,6 +2344,7 @@ function fileSheet(s = { phase: "pick" }) {
   } else if (s.r.status === "loaded") {
     const r = s.r;
     body = `${head("Imported", name)}${currencyWarning()}<p class="sheet-p" data-file-done><b>${esc(r.added)}</b> ${r.added === 1 ? "transaction" : "transactions"} added · <b>${esc(r.modified ?? 0)}</b> updated · <b>${esc(r.skipped)}</b> already here · <b>${esc(r.accounts)}</b> ${r.accounts === 1 ? "account" : "accounts"}</p>
+      ${r.new_account ? `<p class="sheet-p">New account created · <b>${esc(r.new_account)}</b></p>` : ""}
       <div class="btn-row">${again}<button class="btn primary" data-act="close">Done</button></div>`;
   } else if (s.r.status === "duplicate") {
     body = `${head("Already imported", name)}<p class="sheet-p" data-file-done>This file was imported before. Nothing new was added.</p><div class="btn-row">${again}<button class="btn primary" data-act="close">Done</button></div>`;
@@ -3153,7 +3157,7 @@ const sheets = {
       <div class="field"><label>Planned per month</label><input name="amount" type="number" inputmode="decimal" step="0.01" min="0" required value="${esc(amount)}" placeholder="0"></div>
       <div class="toggle"><label for="roll">Unspent money rolls over</label><input id="roll" name="rollover" type="checkbox" ${row ? (row.rollover ? "checked" : "") : "checked"}></div>
       <div class="btn-row"><button class="btn primary" type="submit">Save</button>${cat ? `<a class="btn" href="#/category?id=${encodeURIComponent(cat)}&month=${esc(month)}" data-act="close">Details</a>` : ""}</div>
-      ${row ? `<button class="btn danger block" type="button" data-act="del-budget" data-cat="${esc(cat)}" data-month="${esc(month)}" style="margin-top:var(--sp-3)">Remove from ${esc(fmt.month(month))} onward</button>` : ""}</form>`, (root) => {
+      ${row ? `<button class="btn danger block" type="button" data-act="del-budget" data-cat="${esc(cat)}" data-month="${esc(month)}" style="margin-top:var(--sp-3)">Remove from ${esc(fmt.month(month))} · Later plans stay</button>` : ""}</form>`, (root) => {
       $("#cat-form", root).addEventListener("submit", async (e) => {
         e.preventDefault(); const fd = new FormData(e.target);
         const c = fd.get("category"); if (!c) return toast("Pick a category");
@@ -4153,7 +4157,7 @@ document.addEventListener("click", async (e) => {
     else if (act === "candidate-undo") { const u = state.candidateUndo; if (u.feedback) await api("POST", "/api/feedback/" + u.feedback + "/undo"); else await api("PATCH", "/api/bills/" + u.id, { ends_on: u.ends_on, cancel_intent: u.cancel_intent }); state.candidateUndo = null; await route(); toast("Cancellation record undone"); }
     else if (act === "subs-undo") { if (state.subsUndo) { await api("POST", "/api/subscriptions/confirm", { items: state.subsUndo }); state.subsUndo = null; toast("Undone"); await route(); } }
     else if (act === "adopt") { await api("POST", "/api/plan/suggest"); toast("Plan created"); await route(); }
-    else if (act === "del-budget") { await api("DELETE", "/api/plan/" + t.dataset.cat + "?month=" + t.dataset.month); toast("Removed from " + fmt.month(t.dataset.month)); closeSheet(); await route(); }
+    else if (act === "del-budget") { await api("DELETE", "/api/plan/" + t.dataset.cat + "?month=" + t.dataset.month); toast("Removed from " + fmt.month(t.dataset.month) + ". Later plans stay in place."); closeSheet(); await route(); }
     else if (act === "mark") { const st = t.dataset.status; await api("PATCH", "/api/recurring/" + encodeURIComponent(t.dataset.key), { status: st }); toast(st === "dismiss" ? "Hidden" : "Saved"); closeSheet(); await route(); }
     else if (act === "goal-done") { await api("PATCH", "/api/goals/" + t.dataset.id, { done: t.dataset.done === "1" }); toast("Saved"); closeSheet(); await route(); }
     else if (act === "goal-del") { if (!confirm("Delete this goal?")) return; await api("DELETE", "/api/goals/" + t.dataset.id); toast("Deleted"); closeSheet(); await route(); }

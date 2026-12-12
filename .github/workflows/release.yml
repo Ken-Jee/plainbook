@@ -70,11 +70,20 @@ jobs:
           .venv/bin/pip install -e '.[test]'
           .venv/bin/python -m playwright install --with-deps chromium webkit
       - name: Test this checkout
+        env:
+          OUT: ${{ runner.temp }}/plainbook-tests
         run: tools/test-all.sh
       - name: Check Windows removal with fake Docker and WSL commands on Linux
         run: pwsh -NoProfile -NonInteractive -File tests/install/windows.ps1
       - name: Shell scripts
         run: shellcheck -s sh -S warning install.sh tools/test-install.sh tools/test-compose.sh tools/release/*.sh tests/install/check.sh
+      - name: Keep the full suite logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: suite-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plainbook-tests
+          retention-days: 7
 
   linux:
     name: Linux ${{ matrix.arch }}
@@ -211,6 +220,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: '{linux,macos}-*'
           merge-multiple: true
           path: dist
       - name: Collect release files

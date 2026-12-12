@@ -682,6 +682,7 @@ class MoneyEntryChromium(_SubsServer):
             page.goto(self.base + "/#/spending?view=plan&month=2030-03")
             page.wait_for_selector("text=Overlapping budgets", timeout=5000)
             page.click(".plan-row[data-cat=dining][data-month='2030-03']")
+            self.assertIn("later plans stay", page.inner_text("[data-act=del-budget]").lower())
             with page.expect_response(lambda r: r.request.method == "DELETE" and "/api/plan/" in r.url) as removed:
                 page.click("[data-act=del-budget]")
             self.assertTrue(removed.value.url.endswith("/api/plan/dining?month=2030-03"))

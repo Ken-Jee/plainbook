@@ -91,23 +91,46 @@ def parse_transaction(account: dict, t: dict, item_id: str) -> dict:
 
 
 def parse(payload: dict, item_id: str) -> dict:
-    accounts, txns, names = [], [], []
-    for conn in _rows(payload, "connections"):
-        name = _text(conn.get("org_name") or conn.get("name"), 80)
-        if name and name not in names:
-            names.append(name)
-        for a in _rows(conn, "accounts"):
-            _check_id(a)
-            _amount(a.get("balance"))
-            if a.get("available-balance") is not None:
-                _amount(a["available-balance"])
-            accounts.append({"account_id": str(a["id"]), "name": _text(a.get("name")), "official_name": None,
-                             "type": None, "subtype": None, "mask": None,
-                             "balances": {"current": a.get("balance"), "available": a.get("available-balance"),
-                                          "limit": None, "iso_currency_code": _text(a.get("currency"), 12)}})
-            for t in _rows(a, "transactions"):
-                txns.append(parse_transaction(a, t, item_id))
-    return {"accounts": accounts, "transactions": txns, "institution": " + ".join(names)[:120] or None}
+    # SimpleFIN v1 and v2 put accounts at the top level. Some bridges
+    # group them under connections instead. Never discard a second list.
+    flat = "accounts" in payload
+    rows = list(_rows(payload, "accounts")) if flat else []
+    names = []
+    if not flat or "connections" in payload:
+        for conn in _rows(payload, "connections"):
+            name = _text(conn.get("org_name") or conn.get("name"), 80)
+            if name and name not in names:
+                names.append(name)
+            if not flat:
+                rows.extend(_rows(conn, "accounts"))
+            elif "accounts" in conn:
+                raise SourceError("SimpleFIN sent conflicting account lists. Try syncing again.")
+
+    accounts, txns, listed, seen = [], [], [], set()
+    for a in rows:
+        _check_id(a)
+        if a["id"] in seen:
+            raise SourceError("SimpleFIN repeated an account ID. Check your connections.")
+        seen.add(a["id"])
+        _amount(a.get("balance"))
+        if a.get("available-balance") is not None:
+            _amount(a["available-balance"])
+        accounts.append({"account_id": a["id"], "name": _text(a.get("name")), "official_name": None,
+                         "type": None, "subtype": None, "mask": None,
+                         "balances": {"current": a["balance"], "available": a.get("available-balance"),
+                                      "limit": None, "iso_currency_code": _text(a.get("currency"), 12)}})
+        if "transactions" not in a:
+            # A dated balance can stand alone. Omission says nothing about
+            # pending charges, unlike an explicitly empty list.
+            if (_day(a.get("balance-date")) is None or
+                    any(not isinstance(a.get(k), str) or not a[k].strip() for k in ("name", "currency"))):
+                raise SourceError("SimpleFIN sent an incomplete balance. Try syncing again.")
+            continue
+        listed.append(a["id"])
+        for t in _rows(a, "transactions"):
+            txns.append(parse_transaction(a, t, item_id))
+    return {"accounts": accounts, "transactions": txns, "listed_accounts": listed,
+            "institution": " + ".join(names)[:120] or None}
 
 
 class SimpleFinSource:
@@ -191,7 +214,7 @@ class SimpleFinSource:
             added = [t for t in got["transactions"] if t["transaction_id"] not in known]
             modified = [t for t in got["transactions"] if t["transaction_id"] in known]
             payload_ids = {t["transaction_id"] for t in got["transactions"]}
-            account_ids = [a["account_id"] for a in got["accounts"]]
+            account_ids = got["listed_accounts"]
             if account_ids:
                 marks = ",".join("?" * len(account_ids))
                 removed = [r[0] for r in st.db.execute(
@@ -203,7 +226,9 @@ class SimpleFinSource:
             fetched = store.now()
             st.upsert_item(item_id, ENV, self.cipher().encrypt(access), None, got["institution"], None, fetched, None)
             st.upsert_accounts(item_id, got["accounts"], fetched)
-            counts = st.apply_sync(item_id, added, modified, removed, end.isoformat(), replace=False)
+            # Keep the shared history window open when an account only reported a balance.
+            cursor = end.isoformat() if len(account_ids) == len(got["accounts"]) else cur
+            counts = st.apply_sync(item_id, added, modified, removed, cursor, replace=False)
             st.record_run(item_id, started, True, counts, None)
             return counts
         finally:

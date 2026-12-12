@@ -32,6 +32,7 @@ class ParseResult:
     balance: str | None = None
     preset: str | None = None
     observed_at: str | None = None
+    nickname: str | None = None
 
 
 @runtime_checkable
@@ -139,7 +140,7 @@ class CsvBankParser:
         account = sorted(got["accounts"])[0] if got["accounts"] else self.account
         return ParseResult(rows=got["transactions"], schema_version=1, kind="transactions",
                            account=account, institution=got["institution"], currency=got["currency"],
-                           balance=got.get("balance"), preset=used)
+                           balance=got.get("balance"), preset=used, nickname=got["nickname"])
 
 
 class OfxParser:
@@ -165,7 +166,7 @@ class OfxParser:
         account = sorted(got["accounts"])[0] if got["accounts"] else self.account
         return ParseResult(rows=got["transactions"], schema_version=1, kind="transactions",
                            account=account, institution=got["institution"], currency=got["currency"],
-                           balance=got.get("balance"), observed_at=got.get("observed_at"))
+                           balance=got.get("balance"), observed_at=got.get("observed_at"), nickname=got["nickname"])
 
 
 class QfxParser(OfxParser):

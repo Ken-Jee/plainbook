@@ -68,7 +68,13 @@ def secure_dir(path: Path) -> Path:
 def ensure_schema(db: sqlite3.Connection) -> None:
     db.executescript(SCHEMA)
     if "observed_at" not in {r[1] for r in db.execute("PRAGMA table_info(balances)")}:
-        db.execute("ALTER TABLE balances ADD COLUMN observed_at TEXT")
+        # Only imports from before statement dates were saved get a fallback.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE balances ADD COLUMN observed_at TEXT")
+            db.execute("""UPDATE balances SET observed_at=date(fetched_at)
+                          WHERE current_cents IS NOT NULL AND account_id IN
+                            (SELECT account_id FROM accounts JOIN items USING(item_id) WHERE env='file')""")
     cols = [r[1] for r in db.execute("PRAGMA table_info(accounts)")]
     if "mask" not in cols:
         db.execute("ALTER TABLE accounts ADD COLUMN mask TEXT")

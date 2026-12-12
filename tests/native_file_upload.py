@@ -89,6 +89,16 @@ class FileUpload(unittest.TestCase):
         corrected = send(16, "Bank One")
         self.assertEqual([corrected[k] for k in ("added", "modified", "skipped", "accounts")], [0, 1, 0, 1])
 
+    def test_nickname_variants_overlap_and_name_the_new_account(self):
+        self.worker_seen()
+        data = b"Date,Description,Amount,Reference\n2026-01-01,Shop,-3,X\n2026-01-02,Cafe,-4,\n"
+        first, = self.worker(self.upload(data, "jan.csv", account="Daily checking")[1]["id"])
+        more = data + b"2026-01-03,Fare,-5,Z\n"
+        second, = self.worker(self.upload(more, "more.csv", account="Daily   CHECKING")[1]["id"])
+        self.assertEqual((second["added"], second["skipped"]), (1, 2))
+        self.assertEqual(first["new_account"], "Daily checking")
+        self.assertIsNone(second.get("new_account"))
+
     def test_statement_overlap_and_balance_changes(self):
         from tests.test_statement_import import statement
 

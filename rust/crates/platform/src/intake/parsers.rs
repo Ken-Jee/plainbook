@@ -662,7 +662,7 @@ pub fn parse(
             .and_then(|a| a.iter().filter_map(Value::as_str).min())
             .unwrap_or(options.account());
         return Ok(
-            json!({"rows":got.at("transactions"),"schema_version":1,"kind":"transactions","account":account,"institution":got.at("institution"),"currency":got.at("currency"),"balance":got.at("balance"),"observed_at":got.at("observed_at"),"preset":used}),
+            json!({"rows":got.at("transactions"),"schema_version":1,"kind":"transactions","account":account,"institution":got.at("institution"),"currency":got.at("currency"),"balance":got.at("balance"),"observed_at":got.at("observed_at"),"nickname":got.at("nickname"),"preset":used}),
         );
     }
     if name == "receipt_text" {

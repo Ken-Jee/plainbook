@@ -68,7 +68,7 @@ impl CopySpace {
         }
         let free = free_bytes(disk).ok_or("cannot check free space for restore")?;
         if *need > free {
-            return Err(format!("restore needs {need} more bytes for new and previous files on {}. Only {free} bytes are free", disk.display()));
+            return Err(format!("restore needs {need} bytes for new and previous files on {}. You have {free} bytes free.", disk.display()));
         }
         Ok(())
     }
@@ -86,7 +86,9 @@ fn rollback_and_destination_copies_share_one_budget_per_disk() {
     let device = temp.0.metadata().unwrap().dev();
     assert_eq!(budget.0[&device], 20);
     budget.0.insert(device, u64::MAX);
-    assert!(budget.add(&file, &temp.0).is_err());
+    let message = budget.add(&file, &temp.0).unwrap_err();
+    assert!(message.contains(&format!("needs {} bytes", u64::MAX)));
+    assert!(message.contains("bytes free"));
 }
 
 pub struct Paths {
@@ -597,9 +599,10 @@ fn read_checked(path: &Path, parent: &Path) -> Result<(Temp, Value)> {
         .values()
         .map(|e| e.at("bytes").as_u64().ok_or("invalid manifest size"))
         .try_fold(0u64, |sum, n| n.map(|n| sum.saturating_add(n)))?;
-    if declared > free_bytes(&temp.0).ok_or("cannot check free temporary space")? {
+    let free = free_bytes(&temp.0).ok_or("cannot check free temporary space")?;
+    if declared > free {
         return Err(format!(
-            "the backup needs {declared} bytes of temporary space; not enough is free"
+            "restore needs {declared} bytes of temporary space. You have {free} bytes free."
         ));
     }
     let mut seen = BTreeSet::new();

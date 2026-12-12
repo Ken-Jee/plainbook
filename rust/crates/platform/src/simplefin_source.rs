@@ -138,7 +138,8 @@ pub fn sync(path: &Path) -> Result<Value> {
         }
     }
     let ids: BTreeSet<_> = transactions.iter().map(|r| r.s("transaction_id")).collect();
-    let account_ids: BTreeSet<_> = accounts.iter().map(|r| r.s("account_id")).collect();
+    let account_ids: BTreeSet<_> = got.at("listed_accounts").as_array().into_iter()
+        .flatten().filter_map(Value::as_str).collect();
     let mut removed = vec![];
     if !account_ids.is_empty() {
         for row in views::db::rows(&store.db,"SELECT transaction_id,account_id FROM transactions WHERE item_id=? AND pending=1 AND date>=?",params![item,start.iso()]).map_err(|e|e.to_string())?{if account_ids.contains(row.s("account_id"))&&!ids.contains(row.s("transaction_id")){removed.push(row.s("transaction_id").to_string());}}
@@ -146,7 +147,9 @@ pub fn sync(path: &Path) -> Result<Value> {
     let stamp = crate::now();
     store.upsert_item(&json!({"item_id":item,"env":"simplefin","token_item":cipher.encrypt(&access)?,"institution_name":got.at("institution"),"bank_last_success":stamp}))?;
     store.upsert_accounts(&item, &accounts, &stamp)?;
-    let counts = store.apply_sync(&item, &added, &modified, &removed, Some(&end.iso()), false)?;
+    // Keep the shared history window open after a balance-only read.
+    let next = if account_ids.len() == accounts.len() { Some(end.iso()) } else { cursor };
+    let counts = store.apply_sync(&item, &added, &modified, &removed, next.as_deref(), false)?;
     store.record_run(&item, &started, true, Some(&counts), None)?;
     Ok(counts)
 }

@@ -64,6 +64,71 @@ class Release(unittest.TestCase):
                 publish.promote(tag, image)
             self.assertFalse(any("--tag" in c for c in calls))
 
+    def test_retry_replaces_only_its_own_unfinished_draft(self):
+        from tools.release import publish
+        tag = "v1.2.3"
+        draft = dict(tag_name=tag, id=57, name="Plainbook " + tag, draft=True, prerelease=False,
+                     author={"login": "github-actions[bot]"},
+                     assets=[{"name": "install.sh"}])
+        other = dict(draft, tag_name="v2.0.0", id=58)
+        releases = [other, draft]
+        commands = []
+        def run(*args):
+            commands.append(args)
+            if args[:2] == ("gh", "api"):
+                if "--paginate" in args:
+                    return json.dumps([releases])
+                self.assertEqual(args[-1], "repos/{owner}/{repo}/releases/57")
+                if "DELETE" in args:
+                    releases.remove(draft)
+                    return ""
+                return json.dumps(draft)
+            if args[:3] == ("gh", "release", "create"):
+                self.assertEqual(releases, [other])
+                releases.append(dict(draft, id=59, draft=False))
+            if args[:3] == ("gh", "release", "view"):
+                return tag
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.object(publish, "run", run), \
+                patch.dict(os.environ, GITHUB_REPOSITORY="local/test", GITHUB_SHA="commit"), \
+                patch.object(publish, "verify_files", return_value="digest"), patch.object(publish, "check_image"):
+            Path("release").mkdir()
+            Path("release/install.sh").touch()
+            self.assertEqual(publish.decision(tag), (False, True))
+            self.assertFalse(any("DELETE" in cmd for cmd in commands))
+            publish.promote(tag, "local/image")
+            self.assertEqual(sum("DELETE" in cmd for cmd in commands), 1)
+            self.assertEqual(releases[0], other)
+            self.assertFalse(releases[1]["draft"])
+
+    def test_reject_conflicting_drafts_and_published_releases(self):
+        from tools.release import publish
+        tag = "v1.2.3"
+        draft = dict(tag_name=tag, id=57, name="Plainbook " + tag, draft=True, prerelease=False,
+                     author={"login": "github-actions[bot]"}, assets=[])
+        for releases in [[draft, dict(draft, id=58)], [draft, dict(draft, draft=False)],
+                         [dict(draft, author={"login": "person"})], [dict(draft, name="Other")], [dict(draft, prerelease=True)]]:
+            with self.subTest(releases=releases), patch.object(publish, "run", return_value=json.dumps([releases])) as run:
+                with self.assertRaises(ValueError):
+                    publish.decision(tag)
+                self.assertEqual(run.call_count, 1)
+
+    def test_draft_cleanup_rechecks_the_id_and_rejects_unexpected_assets(self):
+        from tools.release import publish
+        tag = "v1.2.3"
+        draft = dict(tag_name=tag, id=57, name="Plainbook " + tag, draft=True, prerelease=False,
+                     author={"login": "github-actions[bot]"}, assets=[])
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.object(publish, "verify_files", return_value="digest"), \
+                patch.object(publish, "check_image"):
+            Path("release").mkdir()
+            for fresh in [dict(draft, draft=False), dict(draft, id=58), dict(draft, tag_name="v2.0.0"),
+                          dict(draft, author={"login": "person"}), dict(draft, assets=[{"name": "manual.zip"}])]:
+                with self.subTest(fresh=fresh), patch.object(publish, "run", side_effect=[
+                        json.dumps([[draft]]), json.dumps(fresh)]) as run:
+                    with self.assertRaises(ValueError):
+                        publish.promote(tag, "local/image")
+                    self.assertFalse(any("DELETE" in cmd.args for cmd in run.call_args_list))
+
     def test_only_the_approved_publisher_can_choose_latest(self):
         jobs = WORKFLOW["jobs"]
         publish = jobs["publish"]
@@ -80,6 +145,65 @@ class Release(unittest.TestCase):
         self.assertIn("actions/checkout@", steps[0]["uses"])
         self.assertNotIn("ref", steps[0]["with"])
         self.assertIn("tools/test-all.sh", [s.get("run") for s in steps])
+
+    def test_suite_keeps_logs_separate_from_release_archives_even_on_failure(self):
+        jobs = WORKFLOW["jobs"]
+        steps = jobs["suite"]["steps"]
+        test = next(s for s in steps if s.get("run") == "tools/test-all.sh")
+        uploads = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertEqual(len(uploads), 1)
+        upload = uploads[0]
+        self.assertRegex(upload["uses"], r"^actions/upload-artifact@[a-f0-9]{40}$")
+        self.assertEqual(upload["if"], "always()")
+        self.assertGreater(steps.index(upload), steps.index(test))
+        self.assertEqual(upload["with"]["path"], test["env"]["OUT"])
+        self.assertIn("runner.temp", test["env"]["OUT"])
+        self.assertTrue(upload["with"]["name"].startswith("suite-logs-"))
+        collect = next(s for s in jobs["publish"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
+        self.assertEqual(collect["with"]["pattern"], "{linux,macos}-*")
+
+    def test_failed_suite_prints_bounded_unittest_blocks_and_retains_full_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "fake-python"
+            fake.write_text("""#!/bin/sh
+echo 'unrelated output before the failures'
+echo '======================================================================'
+echo 'FAIL: test_receipt (Example)'
+echo '----------------------------------------------------------------------'
+echo 'Traceback (most recent call last):'
+echo 'AssertionError: wrong amount'
+echo '======================================================================'
+echo 'ERROR: test_bill (Example)'
+echo '----------------------------------------------------------------------'
+echo 'ValueError: missing date'
+printf '%060000d\\n' 0
+echo 'oversize tail'
+echo '======================================================================'
+echo 'FAIL: test_plan (Example)'
+echo '----------------------------------------------------------------------'
+echo 'AssertionError: wrong month'
+echo '----------------------------------------------------------------------'
+for n in 1 2 3 4 5 6; do
+  echo "FAIL: test_large_$n (Example)"
+  printf '%06000d\\n' 0
+done
+echo 'Ran 9 tests in 0.001s'
+echo 'FAILED (failures=8, errors=1)'
+echo 'unrelated output after the failures'
+exit 1
+""")
+            fake.chmod(0o700)
+            run = subprocess.run(["bash", "tools/test-all.sh", "python"], cwd=ROOT,
+                                 env=dict(os.environ, PYTHON=str(fake), OUT=tmp), text=True, capture_output=True)
+            self.assertNotEqual(run.returncode, 0)
+            for detail in ("FAIL: test_receipt", "AssertionError: wrong amount", "ERROR: test_bill",
+                           "ValueError: missing date", "FAIL: test_plan", "AssertionError: wrong month", "truncated"):
+                self.assertIn(detail, run.stdout)
+            self.assertIn("failure details truncated", run.stdout)
+            self.assertNotIn("unrelated output", run.stdout)
+            self.assertNotIn("oversize tail", run.stdout)
+            self.assertLess(len(run.stdout.encode()), 35000)
+            self.assertIn("oversize tail", (Path(tmp) / "python-unittest.log").read_text())
 
     def test_native_test_classes_are_in_the_runner(self):
         run = subprocess.run(["bash", "tools/test-all.sh", "native-inventory"], cwd=ROOT,
@@ -117,14 +241,13 @@ class Release(unittest.TestCase):
             return dict(tag_name=version, draft=False, prerelease=False)
         with patch.object(publish, "run") as run:
             for current, latest in [([], True), ([stable("v1.2.2")], True),
-                                    ([stable("v1.2.10")], False), ([stable(tag)], True),
+                                    ([stable("latest"), stable("v1.2.10")], False), ([stable("unknown")], True), ([stable(tag)], True),
                                     ([dict(stable("v2.0.0-rc.1"), prerelease=True)], True)]:
                 run.return_value = json.dumps([current])
                 self.assertEqual(publish.decision(tag), (tag in [r["tag_name"] for r in current], latest))
             run.return_value = "[[]]"
             self.assertEqual(publish.decision("v1.3.0-rc.1"), (False, False))
-            for invalid in ["", "[]", "[{}]", '[[{"tag_name":"v1.2.3"}]]', '[[null]]',
-                            json.dumps([[stable("unknown")]])]:
+            for invalid in ["", "[]", "[{}]", '[[{"tag_name":"v1.2.3"}]]', '[[null]]']:
                 run.return_value = invalid
                 with self.assertRaises(ValueError):
                     publish.decision(tag)
