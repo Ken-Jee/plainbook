@@ -2685,7 +2685,8 @@ async function uploadReceipts(files, o = {}) {
   } finally { UP.busy = false; rBusy(false); }
   UP.queue = code === null ? [] : files.slice(sent); UP.code = code;
   rSheet(code === null ? { phase: "done", res } : { phase: "error", code, sent, total, res });
-  if (["receipts", "receipt", "dashboard"].includes(state.route.tab)) route();
+  // Home doesn't count "received" uploads. Redrawing it can replace Add receipt mid-press.
+  if (["receipts", "receipt"].includes(state.route.tab)) route();
 }
 function rSheet(s) {
   let body;

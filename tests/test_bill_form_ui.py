@@ -54,8 +54,9 @@ class _BillForm:
             more = page.get_by_role("button", name="More options", exact=True)
             expect(more).to_have_attribute("aria-expanded", "false")
             save = page.locator("#bill-form [type=submit]")
-            self.assertTrue(save.evaluate("el => { const r = el.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; }"),
-                            "Save is on screen at 390x844 before any scrolling")
+            # The sheet slides up. Check the whole button without scrolling it into view.
+            expect(save).to_be_in_viewport(ratio=1)
+            self.assertEqual(page.locator(".sheet").evaluate("sheet => sheet.scrollTop"), 0)
             self.assertEqual(page.locator("#bill-cad option").all_inner_texts(), ["Every month", "Every week", "Every 2 weeks", "Every 3 months", "Every year"])
             more.click()
             expect(page.get_by_role("button", name="Fewer options", exact=True)).to_have_attribute("aria-expanded", "true")

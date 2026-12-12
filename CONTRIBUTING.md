@@ -46,6 +46,21 @@ It builds the release binaries, runs every test group in order, logs each step, 
   ```
 - Python (`moneyhub_oss/`) is a test reference copy and optional plugin host, not the production server. Setting `MONEYHUB_TEST_NATIVE_BIN` runs the shared browser tests against the Rust binary (using Python only to seed temporary made-up databases).
 
+### Run the Python tests with WebKit in Docker
+
+If your machine lacks WebKit's libraries, run this from the repo root. It tests the latest commit and stops if WebKit cannot open a blank page. To repeat a CI run, set `pw` to the Playwright version in its log.
+
+```sh
+pw=1.66.0
+git archive HEAD | docker run --rm -i --shm-size=1g -e PW="$pw" -w /repo \
+  "mcr.microsoft.com/playwright/python:v${pw}-noble" bash -ec '
+    tar -xf -
+    python -m pip install -e ".[test]" "playwright==$PW"
+    python -m playwright screenshot --browser webkit about:blank /tmp/webkit.png
+    PYTHON=python tools/test-all.sh python
+  '
+```
+
 ## Developing screens and schemas
 
 Test screen edits live against made-up data (PIN `demo`, http://127.0.0.1:8151):
