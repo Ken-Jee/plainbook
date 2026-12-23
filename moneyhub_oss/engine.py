@@ -470,15 +470,14 @@ def rollup(leaf_totals: dict[str, int], tax: Taxonomy) -> dict[str, int]:
 
 
 def month_range(txns: list[dict], as_of: date) -> list[str]:
-    if not txns:
-        return [month_of(as_of.isoformat())]
-    first = min(t["date"] for t in txns)[:7]
-    last = month_of(as_of.isoformat())
-    m, out = min(first, last), []
-    while m <= last and len(out) < 120:
+    """The months from the first transaction to today, oldest first: at most the newest 120."""
+    m = month_of(as_of.isoformat())
+    first = min((month_of(t["date"]) for t in txns), default=m)
+    out = [m]
+    while first < m and len(out) < 120:
+        m = prev_month(m)
         out.append(m)
-        m = next_month(m)
-    return out
+    return out[::-1]
 
 
 def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int = 6) -> dict:
@@ -492,11 +491,14 @@ def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int
     transfers: dict[str, int] = defaultdict(int)
     pending_cents: dict[str, int] = defaultdict(int)
     cur_charges: list[tuple[str, int]] = []
+    older: dict[str, int] = defaultdict(int)  # spending before the first listed month: only in the all-time totals
     for t in txns:
         m = month_of(t["date"])
-        if m not in leaf:
-            continue
         role = role_of(t, tax)
+        if m not in leaf:
+            if m < months[0] and role not in ("income", "transfer") and is_spend(t):
+                older[t["category"]] += -t["amount_cents"]
+            continue
         if role == "income":
             income[m] += t["amount_cents"]
         elif role == "transfer":
@@ -511,6 +513,7 @@ def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int
             if m == cur and t["amount_cents"] < 0:
                 cur_charges.append((t["category"], -t["amount_cents"]))
     by_month = {m: rollup(leaf[m], tax) for m in months}
+    older = rollup(older, tax)
     count_by_month = {m: rollup(counts[m], tax) for m in months}
     full = [m for m in months if m < cur]
     last_full = full[-1] if full else None
@@ -535,7 +538,7 @@ def true_spend(txns: list[dict], tax: Taxonomy, as_of: date, typical_months: int
             "avg3_cents": avg3, "typical_cents": typical, "typical_months": len(vals),
             "typical_to_day_cents": int(statistics.median(to_day[m].get(nid, 0) for m in typ_src)) if len(vals) >= 2 and tax.role(nid) in FLEX_ROLES else None,
             "vs_typical_cents": (this - typical) if typical is not None else None,
-            "all_time_cents": sum(by_month[m].get(nid, 0) for m in months),
+            "all_time_cents": sum(by_month[m].get(nid, 0) for m in months) + older.get(nid, 0),
         }
     spend_total = sum(v for n, v in by_month[cur].items() if tax.depth(n) == 0 and tax.role(n) in OUTFLOW_ROLES)
     typ_total_vals = [sum(v for n, v in by_month[m].items() if tax.depth(n) == 0 and tax.role(n) in OUTFLOW_ROLES) for m in typ_src]

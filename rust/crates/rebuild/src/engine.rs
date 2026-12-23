@@ -1388,16 +1388,16 @@ pub fn rollup<V: Tally>(leaf: &Counter<V>, tax: &Taxonomy) -> Result<Counter<V>,
     Ok(out)
 }
 
+/// The months from the first transaction to today, oldest first: at most the newest 120.
 pub fn month_range(txns: &[Tx], as_of: Day) -> Result<Vec<String>, Error> {
-    let last = as_of.month();
-    let Some(first) = txns.iter().map(|t| t.date).min() else { return Ok(vec![last]) };
-    let first = py::head(first, 7).to_string();
-    let mut m = if first < last { first } else { last.clone() };
-    let mut out = Vec::new();
-    while m <= last && out.len() < 120 {
+    let first = txns.iter().map(|t| py::head(t.date, 7)).min();
+    let mut m = as_of.month();
+    let mut out = vec![m.clone()];
+    while out.len() < 120 && first.is_some_and(|f| f < m.as_str()) {
+        m = prev_month(&m)?;
         out.push(m.clone());
-        m = next_month(&m)?;
     }
+    out.reverse();
     Ok(out)
 }
 
@@ -1429,12 +1429,18 @@ pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Erro
     let mut counts: Vec<Counter<i64>> = vec![Counter::default(); months.len()];
     let (mut income, mut transfers, mut pending) = (Counter::default(), Counter::default(), Counter::default());
     let mut cur_charges: Vec<(&str, Cents)> = Vec::new();
+    let mut older = Counter::default(); // spending before the first listed month: only in the all-time totals
     for t in txns {
         let d = t.date;
         let m = month_of(d);
-        let Some(&mi) = idx.get(m) else { continue };
         let role = t.role_with(tax);
         let amt = t.amount;
+        let Some(&mi) = idx.get(m) else {
+            if m < months[0].as_str() && role != "income" && role != "transfer" && t.spend {
+                bump(&mut older, t.category, py::neg(amt)?)?;
+            }
+            continue;
+        };
         if role == "income" {
             bump(&mut income, m, amt)?;
         } else if role == "transfer" {
@@ -1455,6 +1461,7 @@ pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Erro
         }
     }
     let by_month: Vec<Counter> = leaf.iter().map(|l| rollup(l, tax)).collect::<Result<_, _>>()?;
+    let older = rollup(&older, tax)?;
     let ci = idx[cur.as_str()];
     let count_cur = rollup(&counts[ci], tax)?;
     let full: Vec<usize> = (0..months.len()).filter(|&i| months[i] < cur).collect();
@@ -1502,7 +1509,7 @@ pub fn true_spend(txns: &[Tx], tax: &Taxonomy, as_of: Day) -> Result<Value, Erro
             "avg3_cents": avg3, "typical_cents": typical, "typical_months": vals.len(),
             "typical_to_day_cents": ttd,
             "vs_typical_cents": match typical { Some(t) => json!(py::sub(this, t)?), None => Value::Null },
-            "all_time_cents": py::sum(by_month.iter().map(|b| get(b, &nid)))?,
+            "all_time_cents": py::sum(by_month.iter().chain([&older]).map(|b| get(b, &nid)))?,
         }));
     }
     let top = |c: &Counter| -> Result<Cents, Error> {

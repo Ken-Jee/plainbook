@@ -298,6 +298,26 @@ class BudgetMaths(unittest.TestCase):
         self.assertEqual(engine.prev_month("2030-01"), "2029-12")
         self.assertEqual(engine.next_month("2030-12"), "2031-01")
 
+    def test_month_list_keeps_the_newest_ten_years(self):
+        listed = engine.month_range([txn(date(2010, 1, 5), -500, "Old", "dining"), txn(date(2030, 6, 2), -700, "New", "dining")], AS_OF)
+        self.assertEqual((len(listed), listed[0], listed[-1]), (120, "2020-07", "2030-06"))
+        self.assertEqual(listed, sorted(set(listed)))
+        exact = engine.month_range([txn(date(2020, 7, 1), -500, "Old", "dining")], AS_OF)
+        self.assertEqual((len(exact), exact[0], exact[-1]), (120, "2020-07", "2030-06"))
+        self.assertEqual(engine.month_range([], AS_OF), ["2030-06"])
+        self.assertEqual(engine.month_range([txn(date(2031, 2, 1), -500, "Later", "dining")], AS_OF), ["2030-06"])
+
+    def test_history_older_than_ten_years(self):
+        recent = monthly("Cafe", -2000, 5, "dining.coffee")
+        old = [txn(date(2005, 3, 2), -1500, "Old Cafe", "dining.coffee"), txn(date(2005, 3, 3), 90000, "Old Pay", "income.salary"),
+               txn(date(2005, 3, 4), -4000, "Old Move", "transfer")]
+        plain, ts = engine.true_spend(recent, TAX, AS_OF), engine.true_spend(old + recent, TAX, AS_OF)
+        self.assertEqual((ts["current"], ts["months"][-1], len(ts["months"])), ("2030-06", "2030-06", 120))
+        coffee, before = ts["nodes"]["dining.coffee"], plain["nodes"]["dining.coffee"]
+        self.assertEqual(coffee["all_time_cents"], before["all_time_cents"] + 1500, "all time counts the old charge, not the old pay or transfer")
+        self.assertEqual({k: v for k, v in coffee.items() if k != "all_time_cents"}, {k: v for k, v in before.items() if k != "all_time_cents"})
+        self.assertEqual(ts["nodes"]["dining"]["all_time_cents"], coffee["all_time_cents"])
+
 
 class CashAndSafe(unittest.TestCase):
     def test_daily_balances_walk_back(self):

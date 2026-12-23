@@ -456,16 +456,16 @@ pub(crate) fn merge_splits(items: &[&Value]) -> Vec<Value> {
     out
 }
 
+/// The months from the first item to today, oldest first: at most the newest 120.
 fn month_range(items: &[&Value], as_of: Day) -> Vec<String> {
-    let last = as_of.month();
-    let Some(first) = items.iter().map(|t| t.s("date")).min() else { return vec![last] };
-    let first = first.get(..7).unwrap_or(first).to_string();
-    let mut m = if first < last { first } else { last.clone() };
-    let mut out = Vec::new();
-    while m <= last && out.len() < 120 {
+    let first = items.iter().map(|t| engine::month_of(t.s("date"))).min();
+    let mut m = as_of.month();
+    let mut out = vec![m.clone()];
+    while out.len() < 120 && first.is_some_and(|f| f < m.as_str()) {
+        m = engine::prev_month(&m);
         out.push(m.clone());
-        m = engine::next_month(&m);
     }
+    out.reverse();
     out
 }
 
