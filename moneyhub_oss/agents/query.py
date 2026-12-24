@@ -4,9 +4,9 @@ import os
 import sqlite3
 from datetime import date, datetime, timedelta
 
-from .. import engine, hubdb
-from ..source import USABLE
-from ..taxonomy import PLAID_MAP
+from .. import engine, hubdb, ledger, periods
+from ..entries import ENTRY_ACCOUNT
+from ..search import plain
 from . import scopes as scopes_mod
 
 
@@ -62,22 +62,15 @@ def _account_id(value) -> str | None:
     return value.strip()
 
 
-def _like(text: str) -> str:
-    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-
-
-def _merge_window(date_from: str | None, date_to: str | None, lo: str | None, hi: str | None):
-    start = max([d for d in (date_from, lo) if d], default=None)
-    end = min([d for d in (date_to, hi) if d], default=None)
-    if start and end and start > end:
-        return None, None, False
-    return start, end, True
-
-
 def bill_sort_key(item: dict, date_key: str = "next_date") -> tuple:
     """Date, then list bills by number, then bank bills by key."""
     i = item["id"]
     return (item.get(date_key) or "9999-12-31", i if isinstance(i, int) else 0, i if isinstance(i, str) else "")
+
+
+def _listed_on(b: dict) -> str | None:
+    """The day a grant's dates are checked against for a bill the person added."""
+    return b.get("next_date") or (b.get("created_at") or "")[:10] or None
 
 
 def _label(value) -> dict:
@@ -121,15 +114,11 @@ class Query:
         return {r[0] for r in self.hub.money.conn.execute("SELECT account_id FROM accounts")}
 
     def masked_id(self, account: str | None) -> str | None:
+        if account == ENTRY_ACCOUNT:
+            return account
         if not hasattr(self, "_ids"):
             self._ids = self._known_accounts()
         return alias_account(account, self._ids)
-
-    def _receipt_cats(self) -> dict[str, str]:
-        side = self.hub._receipt_side()
-        return {ln["transaction_id"]: ln["category"] for ln in side["links"]
-                if ln["state"] == "linked" and ln["category"]
-                and engine.receipt_counts(side["receipts"].get(ln["receipt_id"]) or {})}
 
     def _resolve_account(self, value, scopes: list) -> str | None:
         account = _account_id(value)
@@ -197,8 +186,10 @@ class Query:
         sql += " ORDER BY a.type, a.subtype, a.name"
         out = []
         excluded = self.hub.money.currency_exclusions()
+        owed = {a["account_id"]: a["current_cents"] for a in self.hub.money.accounts() if a.get("owed_unsigned")}
         for row in self.hub.money.conn.execute(sql, tuple(args)):
             item = dict(row)
+            item["current_cents"] = owed.get(item["account_id"], item["current_cents"])
             if item["account_id"] in excluded:
                 item.update(current_cents=None, available_cents=None, limit_cents=None)
             try:
@@ -222,81 +213,49 @@ class Query:
 
     def get_balances(self, account: str | None = None) -> dict:
         rows = self._account_rows("balances", account)
-        total = sum((r.get("current_cents") or 0) for r in rows if r.get("type") == "depository")
-        total -= sum((r.get("current_cents") or 0) for r in rows if r.get("type") == "credit")
-        return {"balances": rows, "count": len(rows), "net_worth_cents": total}
+        return {"balances": rows, "count": len(rows), "net_worth_cents": engine.net_worth(rows)["total_cents"]}
 
-    def _transaction_where(self, scopes: list, account: str | None, date_from: str | None, date_to: str | None,
-                           text: str | None, category: str | None = None) -> tuple[str, list]:
-        clauses, params = [], []
-        for s in scopes:
-            parts, p = [], []
-            if account:
-                if s.accounts and account not in s.accounts:
-                    continue
-                parts.append("account_id=?")
-                p.append(account)
-            elif s.accounts:
-                parts.append(f"account_id IN ({','.join('?' for _ in s.accounts)})")
-                p.extend(s.accounts)
-            start, end, ok = _merge_window(date_from, date_to, s.date_from, s.date_to)
-            if not ok:
-                continue
-            if start:
-                parts.append("date>=?")
-                p.append(start)
-            if end:
-                parts.append("date<=?")
-                p.append(end)
-            clauses.append("(" + (" AND ".join(parts) if parts else "1=1") + ")")
-            params.extend(p)
-        if not clauses:
-            return "", []
-        where = USABLE + " AND (" + " OR ".join(clauses) + ")"
-        if category:
-            clause, extra = self._category_clause(category)
-            where += " AND " + clause
-            params.extend(extra)
-        if text:
-            where += " AND (name LIKE ? ESCAPE '\\' OR merchant_name LIKE ? ESCAPE '\\')"
-            pattern = _like(text)
-            params.extend((pattern, pattern))
-        return where, params
+    def _finished(self) -> list[dict]:
+        if not hasattr(self, "_all"):
+            app = getattr(self.hub, "data", None)  # the running app keeps its rows until something changes; a quick command has none
+            parts = [app()["txns"]] if app else []
+            for outside in [False] * (not app) + [True] * bool(self.hub.money.currency_exclusions()):
+                parts.append(ledger.build(self.hub.money, self.hub.hub, today(), outside)["txns"])
+            self._all = sorted((t for p in parts for t in p), key=lambda t: t["date"], reverse=True)
+        return self._all
 
-    def _transaction_sql(self, scopes: list, account: str | None, date_from: str | None, date_to: str | None,
-                         text: str | None, limit: int | None, category: str | None = None) -> tuple[str, list]:
-        where, params = self._transaction_where(scopes, account, date_from, date_to, text, category)
-        if not where:
-            return "", []
-        sql = ("SELECT transaction_id, account_id, date, -amount_cents AS amount_cents, currency, name, merchant_name, pending, "
-               "category_primary, category_detailed, payment_channel, updated_at FROM transactions WHERE " + where +
-               " ORDER BY date DESC, transaction_id")
-        if limit is not None:
-            sql += " LIMIT ?"
-            params.append(limit)
-        return sql, params
+    def _rows(self, data_type: str, account: str | None = None, date_from: str | None = None, date_to: str | None = None,
+              text: str | None = None, category: str | None = None) -> list[dict]:
+        """The app's finished rows that this grant and these filters cover, newest first."""
+        if category is not None and (not isinstance(category, str) or not category.strip() or len(category) > 80):
+            raise AgentInputError("category must be text of at most 80 characters")
+        start = _day(date_from, "from")
+        end = _day(date_to, "to")
+        if start and end and start > end:
+            raise AgentInputError("from is after to")
+        scopes = self._scopes(data_type)
+        if not scopes:
+            raise AgentDenied(f"no {data_type} read grant")
+        account = self._resolve_account(account, scopes)
+        wanted = self.tax.normalise(category) if category else None
+        nodes = set(self.tax.descendants(wanted)) if wanted in self.tax.nodes else {wanted}
+        text = plain((text or "").strip())
 
-    def _category_expr(self) -> tuple[str, list]:
-        parts, params = [], []
-        for prefix, node in PLAID_MAP:
-            parts.append("WHEN category_detailed LIKE ? OR category_primary = ? THEN ?")
-            params.extend((prefix + "%", prefix, node if node in self.tax.nodes else "other"))
-        return "CASE " + " ".join(parts) + " ELSE 'other' END", params
+        def covered(r: dict) -> bool:
+            return any((not s.accounts or r["account_id"] in s.accounts) and (s.date_from or "") <= r["date"] <= (s.date_to or "9999-12-31")
+                       for s in scopes)
+        return [r for r in self._finished() if (not account or r["account_id"] == account) and (start or "") <= r["date"] <= (end or "9999-12-31")
+                and (not wanted or r["category"] in nodes) and (not text or text in plain(r["name"] or "") or text in plain(r["merchant_name"] or ""))
+                and covered(r)]
 
-    def _category_clause(self, category: str) -> tuple[str, list]:
-        wanted = self.tax.normalise(category)
-        nodes = sorted(set(self.tax.descendants(wanted))) if wanted in self.tax.nodes else [wanted]
-        expr, params = self._category_expr()
-        return expr + " IN (" + ",".join("?" for _ in nodes) + ")", params + nodes
-
-    def _group_expr(self, group: str) -> tuple[str, list]:
-        if group == "day":
-            return "date", []
-        if group == "week":
-            return "date(date, 'weekday 0', '-6 days')", []
-        if group == "month":
-            return "substr(date,1,7)", []
-        return self._category_expr()
+    def _dollar_rows(self, data_type: str, account: str | None = None, date_from: str | None = None, date_to: str | None = None,
+                     category: str | None = None) -> list[dict]:
+        """The same rows without the ones the app's totals leave out: charges and accounts not in US dollars."""
+        rows = self._rows(data_type, account, date_from, date_to, None, category)
+        other = self.hub.money.currency_exclusions()
+        if _account_id(account) in other:
+            raise AgentInputError("Totals need transactions in USD. Choose a USD account.")
+        return [r for r in rows if r["currency"] == "USD" and r["account_id"] not in other]
 
     def transaction_summary(self, account: str | None = None, date_from: str | None = None,
                             date_to: str | None = None, category: str | None = None,
@@ -305,61 +264,15 @@ class Query:
             raise AgentInputError("metric must be sum or count")
         if group not in (None, "day", "week", "month", "category"):
             raise AgentInputError("group must be day, week, month or category")
-        if category is not None and (not isinstance(category, str) or not category.strip() or len(category) > 80):
-            raise AgentInputError("category must be text of at most 80 characters")
-        start = _day(date_from, "from")
-        end = _day(date_to, "to")
-        if start and end and start > end:
-            raise AgentInputError("from is after to")
-        scopes = self._scopes("transactions")
-        if not scopes:
-            raise AgentDenied("no transactions read grant")
-        account = self._resolve_account(account, scopes)
-        where, params = self._transaction_where(scopes, account, start, end, None, category)
-        if not where:
-            return {"count": 0, "value": 0, "groups": []}
-        if self.hub.money.conn.execute(
-                "SELECT 1 FROM transactions WHERE (" + where + ") AND currency IS NOT 'USD' LIMIT 1", tuple(params)).fetchone():
-            raise AgentInputError("Totals need transactions in USD. Choose a USD account.")
-        count, total = self.hub.money.conn.execute(
-            "SELECT count(*), COALESCE(SUM(-amount_cents),0) FROM transactions WHERE " + where,
-            tuple(params)).fetchone()
-        groups = []
-        if group:
-            expr, extra = self._group_expr(group)
-            rows = self.hub.money.conn.execute(
-                "SELECT " + expr + " AS k, count(*) AS n, COALESCE(SUM(-amount_cents),0) AS total "
-                "FROM transactions WHERE " + where + " GROUP BY k ORDER BY k", tuple(extra + params))
-            groups = [{"key": row["k"], "value": row["total"] if metric == "sum" else row["n"], "count": row["n"]}
-                      for row in rows]
-        return {"count": count, "value": total if metric == "sum" else count, "groups": groups}
-
-    def _rows(self, account: str | None, date_from: str | None, date_to: str | None,
-              text: str | None = None, limit: int | None = None, data_type: str = "transactions") -> list[dict]:
-        scopes = self._scopes(data_type)
-        if not scopes:
-            raise AgentDenied(f"no {data_type} grant")
-        account = self._resolve_account(account, scopes)
-        sql, params = self._transaction_sql(scopes, account, date_from, date_to, text, limit)
-        if not sql:
-            return []
-        raw = [dict(r) for r in self.hub.money.conn.execute(sql, tuple(params))]
-        if any(r.get("currency") != "USD" for r in raw):
-            raise AgentInputError("Totals need transactions in USD. Choose a USD account.")
-        if not raw:
-            return []
-        ids = [r["transaction_id"] for r in raw]
-        marks = ",".join("?" for _ in ids)
-        merchants = {r["merchant_key"]: r for r in hubdb.rows(self.hub.hub, "SELECT * FROM merchants")}
-        overrides = {r["transaction_id"]: dict(r) for r in self.hub.hub.execute(
-            f"SELECT * FROM txn_overrides WHERE transaction_id IN ({marks})", tuple(ids))}
-        splits: dict[str, list[dict]] = {}
-        for p in self.hub.hub.execute(f"SELECT * FROM txn_splits WHERE transaction_id IN ({marks}) ORDER BY transaction_id, part", tuple(ids)):
-            splits.setdefault(p["transaction_id"], []).append(dict(p))
-        rules = hubdb.rows(self.hub.hub, "SELECT * FROM rules ORDER BY id")
-        txns = engine.apply_overlays(raw, merchants, overrides, rules, self.tax, self._receipt_cats())
-        txns = engine.apply_splits(txns, splits, self.tax)
-        return txns
+        rows = self._card_rows(account, date_from, date_to, category)
+        total = sum(r["amount_cents"] for r in rows)
+        groups: dict[str, list[int]] = {}
+        for r in rows if group else ():
+            day = date.fromisoformat(r["date"])
+            key = {"day": r["date"], "week": (day - timedelta(days=day.weekday())).isoformat(), "month": r["date"][:7], "category": r["category"]}[group]
+            groups.setdefault(key, []).append(r["amount_cents"])
+        return {"count": len(rows), "value": total if metric == "sum" else len(rows),
+                "groups": [{"key": k, "value": sum(v) if metric == "sum" else len(v), "count": len(v)} for k, v in sorted(groups.items())]}
 
     def _txn_view(self, row: dict, scopes: list) -> dict:
         redaction = self._redaction(scopes, row.get("account_id"), row.get("date"))
@@ -385,40 +298,20 @@ class Query:
             raise AgentDenied("no transactions write grant")
         self._redaction(scopes, row["account_id"], row["date"])
 
+    def _card_rows(self, account, date_from, date_to, category) -> list[dict]:
+        """The charges a page card lists and adds up."""
+        return engine.counting(self._dollar_rows("transactions", account, date_from, date_to, category))
+
     def search_transactions(self, query: str | None = None, account: str | None = None,
                             date_from: str | None = None, date_to: str | None = None, limit: int = 100,
-                            category: str | None = None) -> dict:
+                            category: str | None = None, card: bool = False) -> dict:
         if query is not None and (not isinstance(query, str) or len(query) > 200):
             raise AgentInputError("query must be text of at most 200 characters")
-        if category is not None and (not isinstance(category, str) or not category.strip() or len(category) > 80):
-            raise AgentInputError("category must be text of at most 80 characters")
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
             raise AgentInputError("limit must be a whole number from 1 to 500")
-        start = _day(date_from, "from")
-        end = _day(date_to, "to")
-        if start and end and start > end:
-            raise AgentInputError("from is after to")
+        rows = self._card_rows(account, date_from, date_to, category) if card else self._rows("transactions", account, date_from, date_to, query, category)
         scopes = self._scopes("transactions")
-        if not scopes:
-            raise AgentDenied("no transactions read grant")
-        account = self._resolve_account(account, scopes)
-        sql, params = self._transaction_sql(scopes, account, start, end, (query or "").strip() or None, None, category)
-        if not sql:
-            return {"items": [], "count": 0, "truncated": False}
-        raw = [dict(r) for r in self.hub.money.conn.execute(sql, tuple(params))]
-        total = len(raw)
-        if total > limit:
-            raw = raw[:limit]
-        marks = ",".join("?" for _ in raw) or "''"
-        ids = [r["transaction_id"] for r in raw]
-        merchants = {r["merchant_key"]: r for r in hubdb.rows(self.hub.hub, "SELECT * FROM merchants")}
-        overrides = {r["transaction_id"]: dict(r) for r in self.hub.hub.execute(
-            f"SELECT * FROM txn_overrides WHERE transaction_id IN ({marks})", tuple(ids))}
-        splits: dict[str, list[dict]] = {}
-        for p in self.hub.hub.execute(f"SELECT * FROM txn_splits WHERE transaction_id IN ({marks}) ORDER BY transaction_id, part", tuple(ids)):
-            splits.setdefault(p["transaction_id"], []).append(dict(p))
-        rules = hubdb.rows(self.hub.hub, "SELECT * FROM rules ORDER BY id")
-        txns = engine.apply_splits(engine.apply_overlays(raw, merchants, overrides, rules, self.tax, self._receipt_cats()), splits, self.tax)
+        total, txns = len(rows), rows[:limit]
         items = [self._txn_view(t, scopes) for t in txns]
         out = {"items": items, "count": len(items), "total": total, "truncated": total > len(items)}
         notes = {i["untrusted"].get("merchant") for i in items if i["untrusted"].get("merchant")}
@@ -429,6 +322,19 @@ class Query:
     def _bill_scopes(self) -> list:
         return self._scopes("bills")
 
+    def _projected(self, scopes: list) -> tuple[list[dict], dict]:
+        """The app's recurring charges and bill list, with the person's answers, over the rows this grant covers."""
+        from .. import bills as billsmod
+        now = today()
+        start = max((s.date_from for s in scopes if s.date_from), default=None)
+        end = min((s.date_to for s in scopes if s.date_to), default=None)
+        rows = [] if start and end and start > end else self._dollar_rows("bills", None, start, end)
+        # A bill the bank dates ahead stays due until its day, as in the app.
+        txns = [r for r in rows if r["role"] != engine.UPCOMING]
+        marks = {r["series_key"]: r for r in hubdb.rows(self.hub.hub, "SELECT * FROM recurring_marks")}
+        bill_rows = hubdb.rows(self.hub.hub, "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id")
+        return billsmod.project(txns, marks, bill_rows, now)
+
     def list_bills(self) -> dict:
         """The bills the app counts: bills and debt payments seen in the bank, plus bills on your list the bank
         doesn't show. A bill on your list that the bank shows appears once, as the bank's."""
@@ -437,19 +343,7 @@ class Query:
         if not scopes:
             raise AgentDenied("no bills read grant")
         now = today()
-        floor = (now - timedelta(days=800)).isoformat()
-        start = max(s.date_from or floor for s in scopes)
-        end = min(s.date_to or now.isoformat() for s in scopes)
-        txns = []
-        for r in self._rows(None, start, end, None, None, "bills"):
-            try:
-                self._redaction(scopes, r.get("account_id"), r.get("date"))
-            except AgentDenied:
-                continue
-            txns.append(r)
-        marks = {r["series_key"]: r for r in hubdb.rows(self.hub.hub, "SELECT * FROM recurring_marks")}
-        bill_rows = hubdb.rows(self.hub.hub, "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id")
-        recurring, recon = billsmod.project(txns, marks, bill_rows, now)
+        recurring, recon = self._projected(scopes)
         items, bank, added = [], [], []
         for r in recurring:
             if not billsmod.bank_bill(r):
@@ -470,7 +364,7 @@ class Query:
             if not billsmod.added_bill(b, now.isoformat()):
                 continue
             try:
-                redaction = self._redaction(scopes, None, b.get("next_date") or (b.get("created_at") or "")[:10] or None)
+                redaction = self._redaction(scopes, None, _listed_on(b))
             except AgentDenied:
                 continue
             added.append(b)
@@ -486,25 +380,15 @@ class Query:
         return {"bills": items, "count": len(items), "monthly_cents": billsmod.bills_total(bank, added)["monthly_cents"]}
 
     def list_subscriptions(self) -> dict:
+        from .. import bills as billsmod
         scopes = self._bill_scopes()
         if not scopes:
             raise AgentDenied("no bills read grant")
         if all(s.accounts for s in scopes):
             raise AgentDenied("subscriptions are detected across accounts")
-        floor = (today() - timedelta(days=800)).isoformat()
-        starts = [s.date_from or floor for s in scopes]
-        ends = [s.date_to or today().isoformat() for s in scopes]
-        rows = self._rows(None, max(starts), min(ends), None, None, "bills")
-        txns = []
-        for r in rows:
-            try:
-                self._redaction(scopes, r.get("account_id"), r.get("date"))
-            except AgentDenied:
-                continue
-            txns.append(r)
-        found = engine.detect_recurring(txns, today())
+        recurring, recon = self._projected(scopes)
         items = []
-        for r in found:
+        for r in recurring:
             if not engine.is_subscription(r) or not r.get("active") or not r.get("counted", True):
                 continue
             try:
@@ -518,6 +402,22 @@ class Query:
                 "category": r.get("category"),
                 "category_path": self.tax.path(r.get("category")) if r.get("category") in self.tax.nodes else r.get("category"),
                 "redaction": redaction, "untrusted": {k: r.get(k) for k in ("merchant", "merchant_key") if r.get(k)},
+            })
+        # Subscriptions the person added that the bank doesn't show, as on the Bills page.
+        for b in recon["bills"]:
+            if not b.get("keyed") or b.get("matched") or b.get("ended") or b.get("kind") != "subscription":
+                continue
+            try:
+                redaction = self._redaction(scopes, None, _listed_on(b))
+            except AgentDenied:
+                continue
+            known = b.get("amount_cents") is not None
+            items.append({
+                "series_key": f"bill:{b['id']}", "cadence": billsmod.cadence_of(b), "typical_cents": b.get("amount_cents"),
+                "yearly_cents": billsmod.bills_total([], [b])["yearly_cents"] if known else None, "next_expected": b.get("next_expected"),
+                "last_seen": b.get("last_charge"), "first_seen": None, "occurrences": 0, "active": True, "category": b.get("category"),
+                "category_path": self.tax.path(b.get("category")) if b.get("category") in self.tax.nodes else b.get("category"),
+                "redaction": redaction, "untrusted": {"merchant": b["label"]} if b.get("label") else {},
             })
         items.sort(key=lambda x: (-(x["yearly_cents"] or 0), x["series_key"]))
         return {"subscriptions": items, "count": len(items),
@@ -600,39 +500,22 @@ class Query:
 
     def spending_summary(self, period: str | None = None, *, include_counts: bool = False) -> dict:
         key, start, end = self._period(period)
-        scopes = self._scopes("transactions")
-        if not scopes:
-            raise AgentDenied("no transactions read grant")
-        rows = self._rows(None, start, end, None, None, "transactions")
-        buckets: dict[str, int] = {}
+        rows = [r for r in self._dollar_rows("transactions", None, start, end) if r["date"] <= today().isoformat()]
+        categories, total, income = periods.spent_between(rows, self.tax, date.fromisoformat(start), date.fromisoformat(end), today())
         category_counts: dict[str, int] = {}
-        total = income = count = 0
-        lows, highs = [], []
         for r in rows:
-            try:
-                redaction = self._redaction(scopes, r.get("account_id"), r.get("date"))
-            except AgentDenied:
-                continue
-            lows.append(r["date"])
-            highs.append(r["date"])
-            amount = r["amount_cents"]
-            if amount > 0:
-                income += amount
-                continue
-            if not engine.is_spend(r):
-                continue
-            cat = self.tax.normalise(r.get("category") or "other")
-            root = (self.tax.ancestors(cat) or [cat])[0]
-            buckets[root] = buckets.get(root, 0) + (-amount)
-            category_counts[root] = category_counts.get(root, 0) + 1
-            total += -amount
-            count += 1
+            if engine.is_spend(r):
+                root = (self.tax.ancestors(r["category"]) or [r["category"]])[0]
+                category_counts[root] = category_counts.get(root, 0) + 1
+        days = [r["date"] for r in rows]
         by_category = [{"category": k, "path": self.tax.path(k), "label": self.tax.label(k), "amount_cents": v}
-                       for k, v in sorted(buckets.items(), key=lambda kv: (-kv[1], kv[0]))]
+                       for k, v in categories]
         if include_counts:
             for row in by_category:
                 row["transaction_count"] = category_counts[row["category"]]
+        left_out = sum(1 for a in self.hub.money.accounts() if a.get("currency_excluded")
+                       and any(not s.accounts or a["account_id"] in s.accounts for s in self._scopes("transactions")))
         out = {"period": key, "from": start, "to": end, "total_cents": total,
-               "income_cents": income, "transaction_count": count, "by_category": by_category,
-               "observed_from": min(lows) if lows else None, "observed_to": max(highs) if highs else None}
+               "income_cents": income, "transaction_count": sum(category_counts.values()), "accounts_left_out": left_out, "by_category": by_category,
+               "observed_from": min(days, default=None), "observed_to": max(days, default=None)}
         return out

@@ -237,6 +237,23 @@ pub fn plaid_transaction(t:&Value,item:&str)->Result<Value>{
 
 fn epoch_day(v:&Value)->Option<String>{let n=v.as_f64().or_else(||v.as_str()?.parse().ok())?;if !n.is_finite()||n<=0.0{return None;}let ordinal=719163i64.checked_add((n/86400.0).floor()as i64)?;Day::from_ordinal(i32::try_from(ordinal).ok()?).ok().map(|d|d.iso())}
 
+/// The day it is here at a time in seconds.
+pub(crate) fn local_day(at: i64) -> String {
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    let tm = unsafe {
+        libc::localtime_r(&at, tm.as_mut_ptr());
+        tm.assume_init()
+    };
+    format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+}
+
+/// The day it was here, when that time has passed and the UTC day is a later one; else empty. A time on the
+/// exact hour is a whole day, stamped at midnight or noon somewhere, so its UTC day stands.
+fn own_day(v: &Value, now: i64) -> String {
+    let at = v.as_f64().or_else(|| v.as_str()?.parse().ok()).unwrap_or(0.0);
+    epoch_day(v).filter(|_| at % 3600.0 != 0.0 && at <= now as f64).map(|day| (local_day(at as i64), day)).filter(|(own, day)| own < day).map_or_else(String::new, |(own, _)| own)
+}
+
 /// A bank's message as one short line, without control characters or secrets.
 fn message(value: &Value) -> String {
     let shown = Regex::new(r"\p{C}").unwrap().replace_all(&text(value), " ").into_owned();
@@ -244,7 +261,18 @@ fn message(value: &Value) -> String {
     shown.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
 }
 
-/// What SimpleFIN reported: a line to show, whether it can touch every account, and the accounts it names.
+/// The connection a plain sentence is about: the only one it names after "connection to". Null when a name is part
+/// of another one, or two connections may be at the same bank.
+fn only_bank(said: &str, payload: &Value) -> Value {
+    let names: Vec<(&Value, String, String)> = payload.at("connections").as_array().into_iter().flatten().filter(|c| c.is_object())
+        .map(|c| (c.at("conn_id"), text(&short(if truthy(c.at("name")) { c.at("name") } else { c.at("org_name") }, 80)), text(&short(c.at("org_name"), 80)).to_lowercase())).collect();
+    let held = |name: &str| Regex::new(&format!(r"\b[Cc]onnection to {}(\W|$)", regex::escape(name))).is_ok_and(|rule| rule.is_match(said));
+    let found: Vec<_> = names.iter().filter(|(_, name, _)| !name.is_empty() && held(name)).collect();
+    let [(conn, name, _)] = found[..] else { return Value::Null };
+    let name = name.to_lowercase();
+    if names.iter().filter(|(_, other, org)| other.to_lowercase().contains(&name) || org.contains(&name)).count() == 1 { (*conn).clone() } else { Value::Null }
+}
+
 /// SimpleFIN recommends 45 days at most in one request: over that it adds a notice, and it may refuse.
 pub const SIMPLEFIN_WINDOW: i32 = 44;
 
@@ -275,6 +303,7 @@ fn range_notice(error: &Value) -> bool {
     limit.is_some_and(|days| days >= SIMPLEFIN_WINDOW) || !cut.is_match(&msg) && (limit.is_none() || msg.contains("recommend"))
 }
 
+/// What SimpleFIN reported: a line to show, whether it can touch every account, and the accounts it names.
 pub fn simplefin_reported(payload: &Value, accounts: &[Value], unread: &[Value]) -> (Option<String>, bool, BTreeSet<String>) {
     let accounts: Vec<&Value> = accounts.iter().chain(unread).collect();
     let list = |key: &str| match payload.at(key) {
@@ -296,7 +325,7 @@ pub fn simplefin_reported(payload: &Value, accounts: &[Value], unread: &[Value])
     }
     let (mut lines, mut general, mut named, mut login) = (Vec::<String>::new(), false, BTreeSet::new(), false);
     for error in &errors {
-        let error = if error.is_object() { error.clone() } else { json!({"msg": error}) };
+        let error = if error.is_object() { error.clone() } else { json!({"msg": error, "conn_id": only_bank(&text(error), payload)}) };
         let mut name = Value::Null;
         login |= error.s("code").ends_with(".auth");
         if truthy(error.at("account_id")) {
@@ -368,14 +397,29 @@ fn simplefin_account(a: &Value, conn: &Value, item: &str, today: &str) -> Result
         return Ok((account, vec![]));
     }
     let mut transactions = Vec::new();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     for t in rows(a, "transactions")? {
         let id = required(t, "id")?;
         let amount = bank_amount(t.at("amount"))?;
-        let date = epoch_day(t.at("posted")).or_else(||epoch_day(t.at("transacted_at")))
+        let at = if epoch_day(t.at("posted")).is_some() { t.at("posted") } else { t.at("transacted_at") };
+        let (given, bought) = (epoch_day(at), epoch_day(t.at("transacted_at")));
+        let own = given.as_ref().map(|_| own_day(at, now));
+        let date = given
             .or_else(|| (t.at("posted").as_f64() == Some(0.0) || t.at("pending") == true).then(|| today.to_owned()))
             .ok_or("invalid SimpleFIN date")?;
         let mut out=row(aid,item,&date,-amount.0,short(t.at("description"),200),a.s("currency"),&format!("{aid}:{id}"));
-        let o=out.as_object_mut().unwrap();o.insert("currency".into(),short(a.at("currency"),12));o.insert("pending".into(),json!(i32::from(truthy(t.at("pending"))||!truthy(t.at("posted")))));o.insert("bought".into(),json!(epoch_day(t.at("transacted_at")).unwrap_or_default()));transactions.push(out);
+        let o=out.as_object_mut().unwrap();o.insert("currency".into(),short(a.at("currency"),12));o.insert("pending".into(),json!(i32::from(truthy(t.at("pending"))||!truthy(t.at("posted")))));
+        if let Some(day) = bought.as_ref().filter(|day| **day <= date) {
+            let own = own_day(t.at("transacted_at"), now);
+            o.insert("authorized_date".into(), json!(if own.is_empty() { day } else { &own }));
+        }
+        if o["pending"] == 1 && own.as_ref().is_some_and(|own| !own.is_empty()) {
+            // A hold keeps its UTC day here: the charge it becomes is found by that day.
+            o.insert("authorized_date".into(), json!(date));
+        }
+        o.insert("own_day".into(), json!(own));
+        o.insert("bought".into(), json!(bought.unwrap_or_default()));
+        transactions.push(out);
     }
     Ok((account, transactions))
 }

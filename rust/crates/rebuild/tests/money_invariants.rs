@@ -44,7 +44,7 @@ fn generated_transfers_splits_refunds_and_posted_pairs_count_once() {
         replacement["pending_transaction_id"] = json!("pending");
         let mut rows = classify(vec![row("purchase",-charge,"groceries"),row("refund",refund,"groceries"),row("out",-transfer,"transfer.internal"),row("in",transfer,"transfer.internal"),pending,replacement]);
         let splits = FastIndexMap::from_iter([("purchase".to_owned(),vec![json!({"part":1,"amount_cents":1,"category":"groceries"}),json!({"part":2,"amount_cents":charge-1,"category":"groceries"})])]);
-        rows = engine::apply_splits(rows,&splits,engine::default_tax()).unwrap();
+        rows = engine::apply_splits(rows,&splits,&FastIndexMap::default(),engine::default_tax()).unwrap();
         let totals = engine::true_spend(&tx::view(&rows),engine::default_tax(),Day::from_ymd(2030,6,15).unwrap()).unwrap();
         assert_eq!(totals["totals"]["this_month_cents"],charge+posted-refund);
         assert_eq!(totals["transfers_by_month"]["2030-06"],0);

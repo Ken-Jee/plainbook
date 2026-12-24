@@ -311,6 +311,8 @@ fn thresholds(hub: &mut Hub, now: &Now, v: &views::View) -> Res<i64> {
         }
     }
     let mut valid_prefixes = Vec::new();
+    // An alert about one account needs only that account's own fresh balance, not a good last sync of every bank.
+    let today = now.date() == v.as_of;
     let fresh = |stamp: &str| {
         views::dt::Dt::parse(stamp).is_some_and(|d| {
             let age = now.unix_us - crate::clock::unix_us(&d.with_utc());
@@ -319,13 +321,17 @@ fn thresholds(hub: &mut Hub, now: &Now, v: &views::View) -> Res<i64> {
     };
     let accounts = v.d.at("accounts").as_array().cloned().unwrap_or_default();
     let source_ok = now.date() == v.as_of && v.d.at("sync").at("last_sync_ok") == &json!(true);
-    let complete = source_ok
-        && !accounts.is_empty()
+    // Each alert needs only its own accounts: a closed card or a euro account says nothing about the plan.
+    // An account of unknown type could be any of them.
+    let typed = source_ok
         && accounts.iter().all(|a| {
-            matches!(a.s("type"), "depository" | "credit" | "investment" | "loan")
-                && a.at("current_cents").is_i64()
-                && fresh(a.s("fetched_at"))
+            a.is("currency_excluded")
+                || matches!(a.s("type"), "depository" | "credit" | "investment" | "loan")
         });
+    let spending_known = typed
+        && accounts
+            .iter()
+            .any(|a| matches!(a.s("type"), "depository" | "credit") && fresh(a.s("fetched_at")));
     let mut observe = |id: String,
                        kind: &str,
                        active: Option<bool>,
@@ -389,15 +395,14 @@ fn thresholds(hub: &mut Hub, now: &Now, v: &views::View) -> Res<i64> {
                 let limit = limits.at(field).as_i64();
                 let value = account
                     .filter(|a| {
-                        a.s("type") == account_type && fresh(a.s("fetched_at")) && source_ok
+                        a.s("type") == account_type && fresh(a.s("fetched_at")) && today
                     })
                     .and_then(|a| {
-                        a.at(if low {
-                            "available_cents"
-                        } else {
-                            "current_cents"
-                        })
-                        .as_i64()
+                        // A bank may leave out the available figure when it is the balance.
+                        a.at("available_cents")
+                            .as_i64()
+                            .filter(|_| low)
+                            .or(a.at("current_cents").as_i64())
                     });
                 observe(
                     format!("{kind}:{id}"),
@@ -426,7 +431,7 @@ fn thresholds(hub: &mut Hub, now: &Now, v: &views::View) -> Res<i64> {
                 ("near", p["budget_percent"].as_i64().unwrap_or(80)),
                 ("over", 100),
             ] {
-                let active = (complete && total > 0).then_some(
+                let active = (spending_known && total > 0).then_some(
                     i128::from(row.i("spent_cents")) * 100
                         >= i128::from(total) * i128::from(percent),
                 );
@@ -452,15 +457,12 @@ fn thresholds(hub: &mut Hub, now: &Now, v: &views::View) -> Res<i64> {
         }
     }
     let safe = v.d.at("safe");
-    let safe_valid = complete
+    // An old balance of zero is a closed account.
+    let safe_valid = typed
         && safe.at("complete") == &json!(true)
-        && accounts
+        && rebuild::engine::checking_accounts(&accounts)
             .iter()
-            .any(|a| a.s("type") == "depository" && a.s("subtype") == "checking")
-        && accounts
-            .iter()
-            .filter(|a| a.s("type") == "depository" && a.s("subtype") == "checking")
-            .all(|a| a.at("available_cents").is_i64());
+            .all(|a| fresh(a.s("fetched_at")) || a.at("current_cents") == &json!(0));
     observe(
         "safe".into(),
         "safe",
@@ -485,7 +487,7 @@ fn thresholds(hub: &mut Hub, now: &Now, v: &views::View) -> Res<i64> {
         let account = accounts
             .iter()
             .find(|a| a.s("account_id") == t.s("account_id"));
-        let valid = source_ok
+        let valid = today
             && account.is_some_and(|a| {
                 matches!(a.s("type"), "credit" | "depository") && fresh(a.s("fetched_at"))
             })

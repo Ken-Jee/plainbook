@@ -16,6 +16,9 @@ from datetime import datetime, timezone
 
 def run(binary):
     binary = Path(binary).resolve()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tests.test_trials import check_background_notice
+    check_background_notice([str(binary)])
     with tempfile.TemporaryDirectory(prefix='native-alerts-') as tmp:
         root = Path(tmp)
         env = {k:v for k,v in os.environ.items() if not k.startswith('MONEYHUB_')}
@@ -148,19 +151,18 @@ def run(binary):
                     db.execute("DELETE FROM push_events WHERE state != 'sent'")
                     db.execute("UPDATE push_events SET sent_at='2020-01-01T00:00:00Z' WHERE state='sent'")
             api('PUT','/api/push/prefs',{'budget':False,'safe':False,'large_charge':False,'names':True,'amounts':False})
-            for failure in ['sync','stale','null','classification']:
+            for failure in ['stale','null','classification']:
                 clear_events()
                 api('PUT','/api/push/prefs',{'low_balance':False})
                 api('PUT','/api/push/prefs',{'low_balance':True,'accounts':{account['account_id']:{'low_balance_cents':1000000000000}}})
                 assert tick()['queued']['queued'] == 1
-                if failure == 'sync': bank('UPDATE items SET last_sync_ok=0')
                 if failure == 'stale': bank("UPDATE balances SET fetched_at='2030-06-01T00:00:00Z'")
-                if failure == 'null': bank('UPDATE balances SET available_cents=NULL WHERE account_id=?',(account['account_id'],))
+                if failure == 'null': bank('UPDATE balances SET available_cents=NULL,current_cents=NULL WHERE account_id=?',(account['account_id'],))
                 if failure == 'classification': api('PUT','/api/account-classifications/'+account['account_id'],{'type':'unknown'})
                 assert tick('queue')['posted'] == []
                 bank('UPDATE items SET last_sync_ok=1')
                 bank("UPDATE balances SET fetched_at='2030-06-15T12:00:00Z'")
-                bank('UPDATE balances SET available_cents=? WHERE account_id=?',(account['available_cents'],account['account_id']))
+                bank('UPDATE balances SET available_cents=?,current_cents=? WHERE account_id=?',(account['available_cents'],account['current_cents'],account['account_id']))
                 api('PUT','/api/account-classifications/'+account['account_id'],{'type':'depository','subtype':account['subtype']})
                 recovered = tick('queue')['posted']
                 assert len(recovered) == 1, (failure,recovered)
@@ -196,9 +198,8 @@ def run(binary):
             clear_events(); charge('queued-sync',amount=20000)
             assert tick()['queued']['queued'] == 1
             bank('UPDATE items SET last_sync_ok=0')
-            assert tick('queue')['posted'] == []
+            assert len(tick('queue')['posted']) == 1, 'a posted charge from a fresh account stays true when a later sync fails'
             bank('UPDATE items SET last_sync_ok=1')
-            assert len(tick('queue')['posted']) == 1
             assert tick('queue')['posted'] == []
             clear_events(); charge('split',amount=150000)
             cats = split_categories
@@ -252,9 +253,10 @@ def run(binary):
                 api('PUT','/api/push/prefs',{kind:True,**config})
                 assert tick()['queued']['queued'] == expected
                 bank('UPDATE items SET last_sync_ok=0')
-                assert tick('queue')['posted'] == []
+                own = kind == 'high_credit'  # needs only its own account's fresh balance
+                assert len(tick('queue')['posted']) == (expected if own else 0)
                 bank('UPDATE items SET last_sync_ok=1')
-                assert len(tick('queue')['posted']) == expected
+                assert len(tick('queue')['posted']) == (0 if own else expected)
                 assert tick('queue')['posted'] == []
                 api('PUT','/api/push/prefs',{kind:False})
             def hubsql(sql, args=()):

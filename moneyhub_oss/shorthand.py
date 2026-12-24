@@ -73,10 +73,6 @@ class _Store:
         self.money.close()
         self.hub.close()
 
-    def _receipt_side(self) -> dict:
-        from .receipts import match as rmatch
-        return rmatch.side(self.hub)
-
 
 def _open_store():
     bank, hub = _bank_db(), _hub_db()
@@ -324,15 +320,39 @@ def _due(args, opts):
     return _run("due", lambda store, q: _due_rows(store, q, days))
 
 
+def _plan(store) -> dict:
+    """The dates the app shows, from the same code, without writing to its store."""
+    import threading
+    from types import SimpleNamespace
+    from .api import Hub
+
+    class ReadOnly(Hub):
+        def __init__(self):
+            self.cfg = SimpleNamespace(bank_db=_bank_db(), hub_db=_hub_db(), data_dir=_data_dir())
+            self.money, self.hub, self.lock, self._version, self._cache = store.money, store.hub, threading.RLock(), 0, None
+
+        def _store_reconcile(self, recon, key):
+            pass
+    return ReadOnly().data()["projection"]
+
+
 def _due_rows(store, q, days):
     from . import bills as billsmod
     from .agents.query import bill_sort_key, today as agent_today
     start = agent_today()
     end = start + timedelta(days=days)
-    result = q.list_bills()
+    result, plan = q.list_bills(), _plan(store)
     items = []
     for bill in result["bills"]:
-        found = billsmod.occurrences(bill, start, end, start)
+        key = bill["id"] if isinstance(bill["id"], str) else f"bill:{bill['id']}"
+        if key in plan["series"]:  # the app's own dates: a late bill, a moved one on its new day, none that you skipped
+            o = plan["series"][key]["next"]
+            if o and o["date"] <= end.isoformat():
+                items.append({**bill, "due_on": o["date"], "amount_cents": o["amount_cents"], "late": o["late"]})
+            continue
+        # A bank bill's next date already skips a charge paid today; its earlier dates are not due again.
+        after = bill.get("next_date") if bill.get("origin") == "bank" else None
+        found = billsmod.occurrences(bill, max(start, date.fromisoformat(after)) if after else start, end, start)
         if not found:
             continue
         items.append({**bill, "due_on": found[0].isoformat()})

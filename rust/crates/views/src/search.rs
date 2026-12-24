@@ -2,6 +2,7 @@
 //!
 //! Every word must match somewhere in the charge, in any order: its text, its month or year, or its amount.
 use crate::{pages::py_float, unicode};
+use unicode_normalization::char::decompose_canonical;
 
 const MONTHS: [&str; 12] =
     ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
@@ -43,10 +44,44 @@ fn month(word: &str) -> Option<String> {
     Some(format!("{:02}", i + 1))
 }
 
+/// Lower case, no accents ("cafe" finds "Café") and one apostrophe: an iPhone types ’ where the bank writes '.
+pub fn plain(text: &str) -> String {
+    let low = text.to_lowercase();
+    if low.is_ascii() {
+        return low;
+    }
+    let mut out = String::with_capacity(low.len());
+    let mut rest = low.as_str();
+    while let Some(at) = rest.bytes().position(|b| !b.is_ascii()) {
+        out.push_str(&rest[..at]);
+        let c = rest[at..].chars().next().expect("a letter");
+        rest = &rest[at + c.len_utf8()..];
+        match c {
+            '’' | '‘' => out.push('\''),
+            'ø' => out.push('o'),
+            'ł' => out.push('l'),
+            'đ' => out.push('d'),
+            'ı' => out.push('i'),
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            _ => {
+                let (start, mut accent) = (out.len(), false);
+                decompose_canonical(c, |d| if ('\u{300}'..='\u{36f}').contains(&d) { accent = true } else { out.push(d) });
+                if !accent {
+                    out.truncate(start);
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out + rest
+}
+
 impl Search {
     /// None when nothing was typed.
     pub(crate) fn new(text: &str) -> Option<Search> {
-        let phrase = unicode::strip(text).to_lowercase();
+        let phrase = plain(unicode::strip(text));
         if phrase.is_empty() {
             return None;
         }
@@ -73,7 +108,7 @@ impl Search {
         Some(Search { phrase, cents, words })
     }
 
-    /// `hay` is the charge's text in lower case.
+    /// `hay` is the charge's text, `plain`.
     pub(crate) fn hit(&self, date: &str, amount_cents: i64, hay: &str) -> bool {
         let cents = amount_cents.checked_abs();
         if (cents.is_some() && cents == self.cents) || hay.contains(&self.phrase) {
@@ -102,7 +137,7 @@ mod tests {
             let search = Search::new(case[0].as_str().unwrap()).unwrap();
             let mut found: Vec<&str> = cases["charges"].as_object().unwrap().iter()
                 .filter(|(_, c)| {
-                    let hay = search_text(c, &c["path"].as_str().unwrap().to_lowercase(), &c["account"].as_str().unwrap().to_lowercase());
+                    let hay = search_text(c, &plain(c["path"].as_str().unwrap()), &plain(c["account"].as_str().unwrap()));
                     search.hit(c["date"].as_str().unwrap(), c["amount_cents"].as_i64().unwrap(), &hay)
                 })
                 .map(|(k, _)| k.as_str())

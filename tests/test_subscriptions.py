@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 import unittest
 from datetime import date
+from pathlib import Path
 
 from moneyhub_oss import engine
 from tests.test_core_engine import TAX, txn
@@ -269,6 +271,32 @@ class EntryParse(unittest.TestCase):
                      "$5 on 1/2/2020", "12/20 $30 dinner", "7 tacos"):
             with self.subTest(text=text), self.assertRaises(entries.NotAnEntry):
                 self.p(text)
+
+    def test_other_money_is_refused_not_stored_as_dollars(self):
+        for text in ("spent 3000 yen on ramen", "paid €20 for lunch", "paid 20€ lunch", "lunch €20", "paid 20 EUR", "$20 CAD", "$20 CAD for lunch", "C$20 lunch",
+                     "paid ¥3,000", "spent 50 centavos", "paid 5 canadian dollars tea", "paid 20円", "paid 20 pounds"):
+            with self.subTest(text=text), self.assertRaisesRegex(entries.NotAnEntry, "only US dollars"):
+                self.p(text)
+        for text, cents, note in (("€20 ($22) lunch", -2200, "lunch"), ("$12 pound cake", -1200, "pound cake"), ("2 pounds beef $12", -1200, "pounds beef"),
+                                  ("paid 20 dollars for euro adapter", -2000, "euro adapter"), ("paid 20 won ton soup", -2000, "won ton soup"),
+                                  ("$40 CAD drawing course", -4000, "CAD drawing course"), ("$20 aud cable", -2000, "aud cable")):
+            self.assertEqual((self.p(text)["amount_cents"], self.p(text)["note"]), (cents, note), text)
+
+    def test_cents_and_round_numbers_are_never_saved_as_that_many_dollars(self):
+        cases = json.loads((Path(__file__).parent / "data" / "quick-add.json").read_text())
+        for text, cents, note in cases["saved"]:
+            with self.subTest(text=text):
+                self.assertEqual((self.p(text)["amount_cents"], self.p(text)["note"]), (cents, note))
+        for text in cases["refused"]:
+            with self.subTest(text=text), self.assertRaisesRegex(entries.NotAnEntry, "write the amount in digits"):
+                self.p(text)
+        with self.assertRaises(entries.NotAnEntry):  # it was $50
+            self.p("spent 12:50 lunch")
+
+    def test_a_note_keeps_its_letters(self):
+        for text, note in (("spent $4.50 at Café Luna", "Café Luna"), ("$5 Crème brûlée", "Crème brûlée"), ("$5 Joe’s", "Joe’s"), ("$5 Łódź", "Łódź"),
+                           ("$5 日本 ramen", "日本 ramen"), ("$5 — tea", "tea"), ("$5 pizza 🍕", "pizza"), ("$5 cafe\u0301", "cafe\u0301")):
+            self.assertEqual(self.p(text)["note"], note, text)
 
     def test_category_guess(self):
         self.assertEqual(entries.guess_category("lunch", -1250, TAX, {}), "dining")

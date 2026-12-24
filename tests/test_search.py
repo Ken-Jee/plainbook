@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import quote
 
-from moneyhub_oss.search import Search
+from moneyhub_oss.search import Search, plain
 from tests.test_api import ServerCase
 
 CASES = json.loads((Path(__file__).parent / "data" / "search-cases.json").read_text())
@@ -17,8 +17,8 @@ class Words(unittest.TestCase):
         for text, want in CASES["searches"]:
             find = Search(text)
             found = [k for k, c in CASES["charges"].items()
-                     if find.hit(c["date"], c["amount_cents"], f"{c['merchant']} {c['name'] or ''} {c['merchant_name'] or ''} {c['path']} {c['note'] or ''} "
-                                                               f"{' '.join(c['tags'])}\n{c['account']}".lower())]
+                     if find.hit(c["date"], c["amount_cents"], plain(f"{c['merchant']} {c['name'] or ''} {c['merchant_name'] or ''} {c['path']} {c['note'] or ''} "
+                                                               f"{' '.join(c['tags'])}\n{c['account']}"))]
             with self.subTest(text):
                 self.assertEqual(found, want)
 

@@ -2,9 +2,9 @@ use super::txn::{fetch, sql_json, sql_truthy, text, Row, Sql};
 use super::{api, crash, int_field, iso_ok, iso_shape, s200, str_field, Body, R};
 use crate::hub::Hub;
 use super::now;
-use money_core::{Cents, Day};
+use money_core::Day;
 use rebuild::entries::{MAX_BACK_DAYS, MAX_CENTS};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{json, Map, Value};
 use views::py::Get;
 use views::tax::Taxonomy;
@@ -24,17 +24,23 @@ pub fn set_budget(hub: &mut Hub, body: &Body) -> R<Value> {
     put_budget(hub, &tax, body, || Ok(super::today()?.month()))
 }
 
-fn put_budget(hub: &mut Hub, tax: &Taxonomy, body: &Body, default_month: impl FnOnce() -> R<String>) -> R<Value> {
+fn put_budget(hub: &Hub, tax: &Taxonomy, body: &Body, default_month: impl FnOnce() -> R<String>) -> R<Value> {
     let cat = s200(body, "category")?;
     let Some(cat) = cat.filter(|c| tax.has(c) && !["excluded", "income"].contains(&plan_role(tax, c))) else {
         return api(400, "not a spending category");
     };
-    let Some(amount) = int_field(body, "amount_cents", true)? else { return crash("TypeError") };
+    let month_from = super::month(s200(body, "month_from")?.as_deref(), &default_month()?)?;
+    // What is left out stays as it is in that month's plan.
+    let planned = hub.hub.query_row("SELECT amount_cents, rollover, removed FROM budget_versions WHERE category=? AND month_from<=? ORDER BY month_from DESC LIMIT 1",
+        params![cat, month_from], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).optional()?.filter(|p| p.2 == 0);
+    let amount = match planned {
+        Some(p) if !body.contains_key("amount_cents") => p.0,
+        _ => int_field(body, "amount_cents", true)?.unwrap_or(-1),
+    };
     if amount < 0 {
         return api(400, "amount must be >= 0");
     }
-    let month_from = super::month(s200(body, "month_from")?.as_deref(), &default_month()?)?;
-    let rollover = body.get("rollover").is_none_or(views::py::truthy) as i64;
+    let rollover = body.get("rollover").map_or(planned.map_or(1, |p| p.1), |v| views::py::truthy(v) as i64);
     hub.hub.execute(
         "INSERT INTO budgets(category, month_from, amount_cents, rollover) VALUES(?,?,?,?) \
          ON CONFLICT(category, month_from) DO UPDATE SET amount_cents=excluded.amount_cents, rollover=excluded.rollover",
@@ -58,101 +64,28 @@ pub fn delete_budget(hub: &mut Hub, cat: &str, month: Option<&str>) -> R<Value> 
     Ok(json!({"deleted": n, "month_from": month}))
 }
 
-fn add(a: Cents, b: i64) -> R<Cents> {
-    a.checked_add(Cents(b)).or_else(|_| crash("OverflowError"))
-}
-
-fn py_floordiv(a: f64, b: f64) -> f64 {
-    let m = a % b;
-    let mut div = (a - m) / b;
-    if m != 0.0 && ((b < 0.0) != (m < 0.0)) {
-        div -= 1.0;
-    }
-    if div != 0.0 {
-        let mut fd = div.floor();
-        if div - fd > 0.5 {
-            fd += 1.0;
-        }
-        fd
-    } else {
-        0.0f64.copysign(a / b)
-    }
-}
-
-fn suggest_budgets(txns: &[Value], as_of: Day, tax: &Taxonomy) -> R<Vec<(String, i64, i64)>> {
-    let mut m = as_of.month();
-    let mut totals: Vec<(String, Vec<Cents>)> = Vec::new();
-    let walk = tax.walk(None);
-    for _ in 0..3 {
-        m = views::engine::prev_month(&m);
-        let mut leaf: Vec<(String, Cents)> = Vec::new();
-        for t in txns {
-            if views::engine::month_of(t.s("date")) != m || !views::engine::is_spend(t) {
-                continue;
-            }
-            let c = t.s("category");
-            let v = Cents(0).checked_sub(Cents(t.i("amount_cents"))).or_else(|_| crash("OverflowError"))?;
-            match leaf.iter_mut().find(|(k, _)| k == c) {
-                Some(slot) => slot.1 = add(slot.1, v.0)?,
-                None => leaf.push((c.to_string(), v)),
-            }
-        }
-        let mut rolled: Vec<(String, Cents)> = Vec::new();
-        for (nid, v) in &leaf {
-            let anc = tax.ancestors(nid);
-            for a in if anc.is_empty() { vec![nid.clone()] } else { anc } {
-                match rolled.iter_mut().find(|(k, _)| *k == a) {
-                    Some(slot) => slot.1 = add(slot.1, v.0)?,
-                    None => rolled.push((a, *v)),
-                }
-            }
-        }
-        for c in &walk {
-            if tax.depth(c) == 1 && ["flex", "fixed"].contains(&plan_role(tax, c)) {
-                let s = rolled.iter().find(|(k, _)| k == c).map_or(Cents(0), |(_, v)| *v);
-                match totals.iter_mut().find(|(k, _)| k == c) {
-                    Some(slot) => slot.1.push(s),
-                    None => totals.push((c.clone(), vec![s])),
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for (c, vals) in totals {
-        let sum = Cents::try_sum(vals.iter().copied()).or_else(|_| crash("OverflowError"))?;
-        let avg = if vals.is_empty() { 0.0 } else { sum.0 as f64 / vals.len() as f64 };
-        if avg <= 0.0 {
-            continue;
-        }
-        let amount = (-py_floordiv(-avg, 500.0) * 500.0) as i64;
-        let rollover = (plan_role(tax, &c) == "flex") as i64;
-        out.push((c, amount, rollover));
-    }
-    out.sort_by_key(|(_, a, _)| -a);
-    Ok(out)
-}
-
 pub fn adopt_suggestions(hub: &mut Hub) -> R<Value> {
     let view = hub.data()?;
     let month = view.as_of.month();
     let txns = rebuild::py::arr(&view.d["txns"]);
-    let suggestions = suggest_budgets(txns, view.as_of, &view.tax)?;
+    let suggestions = views::suggest_budgets(txns, view.as_of, &view.tax);
     if suggestions.is_empty() {
         return Ok(json!({"created": 0}));
     }
     let tax = super::taxonomy(hub)?;
     let today = super::today()?.month();
-    let mut n = 0;
-    for (category, amount, rollover) in suggestions {
-        let mut b = Map::new();
-        b.insert("category".into(), category.into());
-        b.insert("amount_cents".into(), amount.into());
-        b.insert("rollover".into(), rollover.into());
-        b.insert("month_from".into(), month.clone().into());
-        put_budget(hub, &tax, &b, || Ok(today.clone()))?;
-        n += 1;
-    }
-    Ok(json!({"created": n}))
+    super::transaction::tx(hub, true, || {
+        let n = suggestions.len();
+        for (category, amount, rollover) in suggestions {
+            let mut b = Map::new();
+            b.insert("category".into(), category.into());
+            b.insert("amount_cents".into(), amount.into());
+            b.insert("rollover".into(), rollover.into());
+            b.insert("month_from".into(), month.clone().into());
+            put_budget(hub, &tax, &b, || Ok(today.clone()))?;
+        }
+        Ok(json!({"created": n}))
+    })
 }
 
 const KEYWORDS: &[(&str, &str)] = &[
@@ -269,11 +202,10 @@ pub(crate) fn not_entry_reason(line: &str, today: Day) -> &'static str {
     if day > today || today.days_since(day) > MAX_BACK_DAYS {
         return "date out of range";
     }
-    let num = r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d{1,6}(?:[.,]\d{1,2})?";
-    let amount = py::re(&format!(
-        r"(?<![\w/.])([-+])?\$\s?({num})(?!\.?\d|,\d|\w|/\d)|(?<![\w/.$])(?<!\d,)([-+])?({num})(?!\.?\d|,\d|[\w/%:])"
-    ));
-    let hits: Vec<(bool, bool)> = amount
+    if rebuild::entries::foreign_money(&body) {
+        return "only US dollars can be added, like $12.50";
+    }
+    let hits: Vec<(bool, bool)> = rebuild::entries::AMOUNT
         .captures_iter(&body)
         .filter_map(Result::ok)
         .map(|c| {
@@ -321,6 +253,7 @@ pub(crate) fn entries_add(
         }
     let e = match rebuild::entries::parse(line, today) {
         Ok(e) => e,
+        Err(rebuild::Error::Py(rebuild::entries::UNCLEAR)) => return Ok(Err("write the amount in digits, like $0.50 or $1200".into())),
         Err(rebuild::Error::Py("NotAnEntry")) => return Ok(Err(not_entry_reason(line, today).to_string())),
         Err(e) => return Err(super::rb(e)),
     };
@@ -406,6 +339,9 @@ pub fn patch_entry(hub: &mut Hub, eid: i64, body: &Body) -> R<Value> {
     Ok(e.to_json())
 }
 
+/// An Undo puts back old values, so it stops when they were changed after what it undoes.
+const CHANGED: &str = "it was changed again since, so this can't be undone";
+const CONFIRMS: [&str; 4] = ["state", "amount_cents", "trial_state", "trial_ends_on"];
 const TRIAL_STATES: [&str; 4] = ["suggested", "confirmed", "cancelled", "converted"];
 
 fn py_eq(a: &Sql, b: &Sql) -> bool {
@@ -446,6 +382,11 @@ pub fn confirm_subs(hub: &mut Hub, body: &Body) -> R<Value> {
             return api(404, "no such subscription");
         };
         let bid = bid.unwrap_or(0);
+        if let Some(Value::Object(after)) = it.get("after")
+            && CONFIRMS.iter().any(|k| after.get(*k).is_some_and(|v| *v != sql_json(row.get(k))))
+        {
+            return api(409, CHANGED);
+        }
         let amt = if it.contains_key("amount_cents") {
             int_field(it, "amount_cents", false)?.map_or(Sql::Null, Sql::Integer)
         } else {
@@ -500,23 +441,26 @@ pub fn confirm_subs(hub: &mut Hub, body: &Body) -> R<Value> {
         }
         let moved = sql_truthy(&tst) && !py_eq(&tend, row.get("trial_ends_on")) && py_eq(row.get("next_date"), row.get("trial_ends_on"));
         let nxt = if moved { tend.clone() } else { row.get("next_date").clone() };
-        plan.push((bid, st, amt, tst, tend, nxt));
         let mut b = Map::new();
         b.insert("id".into(), bid.into());
-        for k in ["state", "amount_cents", "trial_state", "trial_ends_on"] {
+        for k in CONFIRMS {
             b.insert(k.into(), sql_json(row.get(k)));
         }
+        b.insert("after".into(), json!({"state": st, "amount_cents": sql_json(&amt), "trial_state": sql_json(&tst), "trial_ends_on": sql_json(&tend)}));
+        plan.push((bid, st, amt, tst, tend, nxt));
         before.push(Value::Object(b));
     }
     let stamp = now();
-    for (bid, st, amt, tst, tend, nxt) in &plan {
-        let confirmed_at = (st == "confirmed").then_some(stamp.as_str());
-        hub.hub.execute(
-            "UPDATE bills SET state=?, amount_cents=?, trial_state=?, trial_ends_on=?, next_date=?, confirmed_at=?, updated_at=? WHERE id=?",
-            params![st, amt, tst, tend, nxt, confirmed_at, stamp, bid],
-        )?;
-    }
-    hub.bump();
+    super::transaction::tx(hub, true, || {
+        for (bid, st, amt, tst, tend, nxt) in &plan {
+            let confirmed_at = (st == "confirmed").then_some(stamp.as_str());
+            hub.hub.execute(
+                "UPDATE bills SET state=?, amount_cents=?, trial_state=?, trial_ends_on=?, next_date=?, confirmed_at=?, updated_at=? WHERE id=?",
+                params![st, amt, tst, tend, nxt, confirmed_at, stamp, bid],
+            )?;
+        }
+        Ok(())
+    })?;
     let count = |f: &dyn Fn(&(i64, String, Sql, Sql, Sql, Sql)) -> bool| plan.iter().filter(|p| f(p)).count();
     Ok(json!({"confirmed": count(&|p| p.1 == "confirmed"), "declined": count(&|p| p.1 == "declined"),
         "trials": count(&|p| p.1 == "confirmed" && eq_str(&p.3, "confirmed")), "changed": plan.len(), "before": before}))
@@ -540,7 +484,6 @@ pub fn trial_action(hub: &mut Hub, tid: i64, body: &Body) -> R<Value> {
     if !eq_str(row.get("state"), "confirmed") || !eq_str(row.get("trial_state"), "confirmed") {
         return api(409, "only a confirmed trial has these buttons");
     }
-    let snap = json!({"trial_state": sql_json(row.get("trial_state")), "ends_on": sql_json(row.get("ends_on"))});
     let (ts, ends) = if action == "cancelled" {
         let today = super::today()?;
         let end = match trial_day(row.get("trial_ends_on")) {
@@ -551,6 +494,7 @@ pub fn trial_action(hub: &mut Hub, tid: i64, body: &Body) -> R<Value> {
     } else {
         ("converted", row.get("ends_on").clone())
     };
+    let snap = json!({"trial_state": sql_json(row.get("trial_state")), "ends_on": sql_json(row.get("ends_on")), "after": {"ends_on": sql_json(&ends)}});
     hub.hub.execute(
         "UPDATE bills SET trial_state=?, ends_on=?, trial_undo=?, updated_at=? WHERE id=?",
         params![ts, ends, views::json::dumps_spaced(&snap), now(), tid],
@@ -586,6 +530,9 @@ pub fn trial_undo(hub: &mut Hub, tid: i64) -> R<Value> {
     else {
         return api(409, "nothing to undo");
     };
+    if snap.get("after").is_some_and(|after| *after.at("ends_on") != sql_json(row.get("ends_on"))) {
+        return api(409, CHANGED);
+    }
     let ts = snap.get("trial_state").cloned().unwrap_or(Value::Null);
     let ends = snap.get("ends_on").cloned().unwrap_or(Value::Null);
     hub.hub.execute(

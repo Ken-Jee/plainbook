@@ -34,6 +34,7 @@ class MigrationRunner(unittest.TestCase):
     def test_budget_history_matches_the_native_upgrade(self):
         sql = Path(__file__).resolve().parents[1] / "rust/crates/hub-store/src/migrations/023.sql"
         self.assertEqual(migrations.BUDGET_HISTORY.strip(), sql.read_text().strip())
+        self.assertTrue(sql.with_name("024.sql").read_text().endswith(migrations.IDS_LEFT.lstrip()))
 
     def test_budget_history_upgrade_keeps_zero_and_fractional_limits(self):
         db, conn = self.v1()

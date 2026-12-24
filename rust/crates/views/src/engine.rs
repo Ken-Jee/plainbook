@@ -121,12 +121,12 @@ pub fn next_due(due_day: i64, as_of: Day) -> Result<Day, Fail> {
 
 pub fn fmt(cents: i64) -> String {
     let (neg, dollars, c) = Cents(cents).parts();
-    let sign = if neg { "-" } else { "" };
+    let sign = if neg { "−" } else { "" };
     if cents.unsigned_abs() >= 10000 {
         let up = c > 50 || (c == 50 && dollars % 2 == 1);
-        format!("${sign}{}", group(dollars + up as u64))
+        format!("{sign}${}", group(dollars + up as u64))
     } else {
-        format!("${sign}{}.{:02}", group(dollars), c)
+        format!("{sign}${}.{:02}", group(dollars), c)
     }
 }
 

@@ -101,7 +101,7 @@ def carry_edits(conn, bank_db) -> None:
             conn.execute("DELETE FROM txn_overrides WHERE transaction_id=?", (old,))
             if not own["txn_splits"]:
                 conn.execute("""UPDATE txn_splits SET transaction_id=?2 WHERE transaction_id=?1 AND source<>'receipt'
-                                AND (SELECT sum(abs(amount_cents)) FROM txn_splits WHERE transaction_id=?1 AND source<>'receipt')=?3""",
+                                AND (SELECT abs(sum(amount_cents)) FROM txn_splits WHERE transaction_id=?1 AND source<>'receipt')=?3""",
                              (old, new, cents))
             conn.execute("""UPDATE OR IGNORE folder_members SET ref=?2||substr(ref, length(?1)+1)
                             WHERE kind='txn' AND (ref=?1 OR substr(ref, 1, length(?1)+1)=?1||'~')""", (old, new))

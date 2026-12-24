@@ -270,7 +270,7 @@ pub fn add_series_rule(hub: &mut Hub, body: &Body) -> R<Value> {
         }
     };
     drop(view);
-    let id = super::transaction::tx(hub, false, || {
+    let id = super::transaction::tx(hub, true, || {
         hub.hub.execute(
             "INSERT INTO series_rules(series_key, field, value, scope, from_date, until_date, created_at) VALUES(?,?,?,?,?,?,?)",
             rusqlite::params![key, field, value, scope, frm, until, super::now()],
@@ -302,7 +302,7 @@ pub fn undo_redo_series_rule(hub: &mut Hub, rid: i64, redo: bool) -> R<Value> {
 }
 
 fn rule_flip(hub: &Hub, _rule: &Row, sql: &str, args: impl rusqlite::Params) -> R<()> {
-    super::transaction::tx(hub, false, || {
+    super::transaction::tx(hub, true, || {
         hub.hub.execute(sql, args)?;
         Ok(())
     })

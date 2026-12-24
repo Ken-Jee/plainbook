@@ -398,7 +398,7 @@ def restore(archive: Path, data_dir: Path, *, force: bool = False, dry_run: bool
                     continue
                 if f.is_dir() and f.name in roles:
                     os.replace(f, aside / f.name)
-                elif f.is_file() and (f.name in roles or f.name.endswith("-wal") or f.name.endswith("-shm")):
+                elif f.is_file() and (f.name in roles or f.name.endswith(("-wal", "-shm", "-journal"))):
                     os.replace(f, aside / f.name)
         restored = 0
         for entry in files:

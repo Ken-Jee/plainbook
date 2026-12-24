@@ -14,6 +14,8 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 from moneyhub_oss import cli, fixture, plugins
 from moneyhub_oss.api import Hub
 from moneyhub_oss.config import Config
@@ -636,76 +638,6 @@ class BillsCase(unittest.TestCase):
                          ("parsed", "bill_statement", 0, 1))
 
 
-def parse_yaml(text: str):
-    lines = []
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        lines.append((len(raw) - len(raw.lstrip(" ")), raw.strip()))
-
-    def scalar(value: str):
-        value = value.strip()
-        if value.startswith("[") and value.endswith("]"):
-            return [scalar(part) for part in value[1:-1].split(",") if part.strip()]
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            return value[1:-1]
-        if value in ("true", "false"):
-            return value == "true"
-        if value in ("null", "~"):
-            return None
-        try:
-            return int(value)
-        except ValueError:
-            return value
-
-    def split_key(content: str):
-        quote = None
-        for index, char in enumerate(content):
-            if char in "\"'":
-                quote = None if quote == char else (quote or char)
-            elif char == ":" and quote is None:
-                return content[:index].strip(), content[index + 1:].strip()
-        raise ValueError(f"no key in {content!r}")
-
-    def block(index: int, indent: int):
-        if index >= len(lines):
-            return None, index
-        if lines[index][1].startswith("- "):
-            array = []
-            while index < len(lines) and lines[index][0] == indent and lines[index][1].startswith("- "):
-                item = lines[index][1][2:].strip()
-                index += 1
-                if ": " in item or item.endswith(":"):
-                    key, rest = split_key(item)
-                    entry = {key: scalar(rest) if rest else None}
-                    if index < len(lines) and lines[index][0] > indent:
-                        child, index = block(index, lines[index][0])
-                        if isinstance(child, dict):
-                            entry.update(child)
-                        else:
-                            entry[key] = child
-                    array.append(entry)
-                else:
-                    array.append(scalar(item))
-            return array, index
-        mapping = {}
-        while index < len(lines) and lines[index][0] == indent and not lines[index][1].startswith("- "):
-            key, rest = split_key(lines[index][1])
-            index += 1
-            if rest:
-                mapping[key] = scalar(rest)
-            elif index < len(lines) and lines[index][0] > indent:
-                mapping[key], index = block(index, lines[index][0])
-            else:
-                mapping[key] = None
-        return mapping, index
-
-    value, end = block(0, lines[0][0])
-    if end != len(lines):
-        raise ValueError(f"unparsed YAML at line {end}")
-    return value
-
-
 class WatchCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -870,7 +802,7 @@ class PackagingCase(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_the_compose_ocr_profile_parses_and_leaves_the_defaults_alone(self):
-        compose = parse_yaml((self.root / "compose.yaml").read_text())
+        compose = yaml.safe_load((self.root / "compose.yaml").read_text())
         self.assertEqual(compose["services"]["app"]["build"], ".")
         self.assertNotIn("profiles", compose["services"]["app"])
         self.assertNotIn("profiles", compose["services"]["sync"])

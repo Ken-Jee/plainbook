@@ -33,13 +33,13 @@ You can change your Plaid plan (**Change plan**) or Plaid keys (**Change Plaid k
 Keys in the sync helper's settings (`.env.sync` under Docker, or its environment) always override keys entered in the app:
 
 ```sh
+touch .env.sync && chmod 600 .env.sync
 cat > .env.sync <<'EOF'
 MONEYHUB_BANK_SOURCE=plaid
 PLAID_ENV=sandbox
 PLAID_CLIENT_ID=your-client-id
 PLAID_SECRET=your-secret
 EOF
-chmod 600 .env.sync
 ```
 
 Change `PLAID_ENV` to `production` when you are ready for real banks.
@@ -132,6 +132,7 @@ Only the **sync helper** (`sync` service / `plainbook sync --watch`) talks to yo
     > secrets/moneyhub_bank_key
   chmod 600 secrets/moneyhub_bank_key
   sudo chown 10001:10001 secrets/moneyhub_bank_key
+  touch .env && chmod 600 .env
   echo 'COMPOSE_FILE=compose.yaml:compose.bank-key.yaml' >> .env
   ```
   `compose.bank-key.yaml` mounts it as `MONEYHUB_BANK_KEY_FILE` into `sync` only; no other container can read it.

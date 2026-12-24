@@ -189,6 +189,7 @@ pub fn forget(path: &Path, kind: &str) -> Result<bool> {
 
 /// The sources with settings saved in the app, without opening them.
 pub fn stored_kinds(path: &Path) -> Vec<String> {
+    hub_store::source::mend(path);
     let Ok(db) = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return vec![];
     };
@@ -377,6 +378,7 @@ impl Helper {
     /// When the recovery code copy was saved, if there is one the helper made (a copy planted in the bank data is
     /// neither listed nor counted as saved). While the key is missing, any copy is listed: a restore checks it.
     fn code_at(&self) -> Option<String> {
+        hub_store::source::mend(&self.cfg.money_db);
         let db = rusqlite::Connection::open_with_flags(&self.cfg.money_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
         let found = key_copy::row(&db)?;
         let made = self.restoring
@@ -638,6 +640,7 @@ impl Helper {
     /// Whether this key opens the bank data's locked rows (a copy from another installation doesn't).
     fn opens(&self, key: &str) -> bool {
         let Ok(cipher) = TokenCipher::new(key) else { return false };
+        hub_store::source::mend(&self.cfg.money_db);
         let Ok(db) = rusqlite::Connection::open_with_flags(&self.cfg.money_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
             return false;
         };

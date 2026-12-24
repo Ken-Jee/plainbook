@@ -169,13 +169,13 @@ _add(Tool("get_balances", "balances", "read", _schema({"account": ACCOUNT}),
 _add(Tool("search_transactions", "transactions", "read",
           _schema({"query": {"type": "string", "maxLength": 200}, "account": ACCOUNT, "from": DATE, "to": DATE,
                    "limit": LIMIT}),
-          "Transactions inside this key's accounts and date range, newest first.", _read_transactions))
+          "Transactions inside this key's accounts and date range, newest first, with the cash you added. Add up rows where spend is true; a pending row with role superseded is already counted by its posted row, and a row with role upcoming is dated after today and counts from its day on.", _read_transactions))
 _add(Tool("list_bills", "bills", "read", _schema(),
           "The bills Plainbook counts: recurring charges from your bank plus your list, with amounts, schedule, next dates and a monthly total.", _read_bills))
 _add(Tool("list_subscriptions", "bills", "read", _schema(),
-          "Subscriptions found in transactions this key can see.", _read_subscriptions))
+          "The subscriptions Plainbook counts, same as the Bills page: found in transactions this key can see, plus ones you added (series_key starts with bill:, first_seen is null, and category, category_path, typical_cents, yearly_cents, next_expected and last_seen can be null).", _read_subscriptions))
 _add(Tool("spending_summary", "transactions", "read", _schema({"period": PERIOD}),
-          "Spending and income totals by top-level category for a period.", _read_spend))
+          "Spending and income totals by top-level category for a period, same as the Spending page: refunds lower spending (a category can be below zero), and card payments, transfers, ignored charges and money not in US dollars are left out. accounts_left_out says how many accounts this key can see are left out because they are not in US dollars.", _read_spend))
 _add(Tool("safe_to_spend", "bills", "read", _schema(),
           "What is safe to spend until the next payday: available checking cash minus bills due before payday (same as "
           "the This paycheck card). Needs read access to balances and bills on every account.", _read_safe,

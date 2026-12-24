@@ -99,7 +99,7 @@ pub fn carry_edits(conn: &Connection, path: &Path) -> Result<(), PyErr> {
         tx.execute("DELETE FROM txn_overrides WHERE transaction_id=?", [old])?;
         if !split {
             tx.execute("UPDATE txn_splits SET transaction_id=?2 WHERE transaction_id=?1 AND source<>'receipt' \
-                AND (SELECT sum(abs(amount_cents)) FROM txn_splits WHERE transaction_id=?1 AND source<>'receipt')=?3", rusqlite::params![old, new, cents])?;
+                AND (SELECT abs(sum(amount_cents)) FROM txn_splits WHERE transaction_id=?1 AND source<>'receipt')=?3", rusqlite::params![old, new, cents])?;
         }
         tx.execute("UPDATE OR IGNORE folder_members SET ref=?2||substr(ref, length(?1)+1) \
             WHERE kind='txn' AND (ref=?1 OR substr(ref, 1, length(?1)+1)=?1||'~')", [old, new])?;

@@ -68,6 +68,18 @@
         if ((Read-Host 'Type DELETE to continue') -cne 'DELETE') { Exit-WithMessage 'nothing was removed.' }
     }
 
+    # A file's SHA-256 from the release's SHA256SUMS, which lists every file this script fetches.
+    function Get-Checksum([string]$Name) {
+        $file = [IO.Path]::GetTempFileName()
+        try {
+            Invoke-WebRequest -Uri "$Base/SHA256SUMS" -OutFile $file -UseBasicParsing
+            foreach ($line in Get-Content -LiteralPath $file) {
+                if ($line -cmatch '^([0-9a-f]{64}) [ *](\S+)$' -and $Matches[2] -ceq $Name) { return $Matches[1] }
+            }
+        } finally { Remove-Item -LiteralPath $file -Force }
+        Exit-WithMessage "SHA256SUMS has no line for $Name."
+    }
+
     # The default WSL distribution's name, or $null when WSL or a distribution is missing.
     function Get-WslDistro {
         if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return $null }
@@ -104,7 +116,12 @@
     function Install-WithDocker {
         New-Item -ItemType Directory -Force -Path $Home_ | Out-Null
         Say 'Getting Plainbook for Docker...'
+        $want = Get-Checksum 'compose.yaml'
         Invoke-WebRequest -Uri "$Base/compose.yaml" -OutFile "$compose.new" -UseBasicParsing
+        if ((Get-FileHash -LiteralPath "$compose.new" -Algorithm SHA256).Hash -ne $want) {
+            Remove-Item -LiteralPath "$compose.new"
+            Exit-WithMessage 'compose.yaml is damaged or was changed (SHA-256 mismatch); nothing was installed.'
+        }
         $env:MONEYHUB_PORT = "$Port"
         if ($Version) { $env:PLAINBOOK_VERSION = $Version.TrimStart('v') } else { Remove-Item Env:PLAINBOOK_VERSION -ErrorAction SilentlyContinue }
         & docker compose -p $Project -f "$compose.new" pull app
@@ -186,8 +203,13 @@
         $flags = "--port $Port"
         if ($Version) { $flags += " --version $Version" }
         if ($Force) { $flags += ' --force' }
+        $want = Get-Checksum 'install.sh'
         # A file, not a pipe: sh reports success for an empty pipe, so a failed download would look like a finished install.
-        $script = "curl -fsSL -o ~/.plainbook-install.sh $Base/install.sh && PLAINBOOK_NO_BROWSER=1 sh ~/.plainbook-install.sh $flags && rm -f ~/.plainbook-install.sh"
+        # Only single quotes inside, as in Enable-Systemd.
+        $script = "curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o ~/.plainbook-install.sh $Base/install.sh || exit 1; " +
+                  "if [ x`$(sha256sum < ~/.plainbook-install.sh | cut -d ' ' -f 1) != x$want ]; then rm -f ~/.plainbook-install.sh; " +
+                  "echo 'Plainbook: install.sh is damaged or was changed (SHA-256 mismatch); nothing was installed.'; exit 1; fi; " +
+                  "PLAINBOOK_NO_BROWSER=1 sh ~/.plainbook-install.sh $flags && rm -f ~/.plainbook-install.sh"
         if ((Invoke-Wsl -Distro $Distro -Script $script) -ne 0) {
             Exit-WithMessage ("the installer in $Distro stopped; see the messages above. Where they suggest --force, " +
                 "set `$env:PLAINBOOK_FORCE = 1 and run this line again.")

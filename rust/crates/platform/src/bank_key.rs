@@ -117,6 +117,7 @@ pub fn write_new(path: &Path) -> Result<String, String> {
 
 /// Bank data already locked with a bank key: connected banks or keys saved in the app.
 fn locked_rows(money_db: &Path) -> bool {
+    hub_store::source::mend(money_db);
     let Ok(db) = rusqlite::Connection::open_with_flags(money_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return false;
     };

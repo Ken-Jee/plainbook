@@ -25,7 +25,7 @@ pub fn classify(hub: &Hub, aid: &str, body: &Body) -> R<Value> {
         _ => false,
     };
     if !valid { return api(400, "choose a valid account type and subtype"); }
-    tx(hub, false, || {
+    tx(hub, true, || {
         if let Some(ty) = ty {
             hub.hub.execute("INSERT INTO account_classifications VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(account_id) DO UPDATE SET type=excluded.type,subtype=excluded.subtype,updated_at=excluded.updated_at", params![aid,ty,subtype])?;
         } else {
@@ -65,7 +65,7 @@ pub fn save(hub: &Hub, kind: &str, id: Option<i64>, body: &Body) -> R<Value> {
             return api(400, "choose an existing credit or loan account");
         }
     }
-    tx(hub, false, || {
+    tx(hub, true, || {
         if let Some(id) = id {
             let exists: bool = hub.hub.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?)"), [id], |r| r.get(0))?;
             if !exists { return api(404, "manual item not found"); }
@@ -90,9 +90,18 @@ pub fn save(hub: &Hub, kind: &str, id: Option<i64>, body: &Body) -> R<Value> {
     })
 }
 
+/// Only the fields in `body`; the others stay as they are stored.
+pub fn change(hub: &Hub, kind: &str, id: i64, body: &Body) -> R<Value> {
+    let sql = if kind == "asset" { "SELECT name,category,balance_cents,balance_as_of FROM assets WHERE id=?" }
+        else { "SELECT name,category,balance_cents,balance_as_of,linked_account_id FROM debts WHERE id=?" };
+    let Some(mut row) = views::db::rows(&hub.hub, sql, [id])?.into_iter().next() else { return api(404, "manual item not found") };
+    row.extend(body.clone());
+    save(hub, kind, Some(id), &row)
+}
+
 pub fn delete(hub: &Hub, kind: &str, id: i64) -> R<Value> {
     let table = if kind == "asset" { "assets" } else { "debts" };
-    tx(hub, false, || {
+    tx(hub, true, || {
         if hub.hub.execute(&format!("DELETE FROM {table} WHERE id=?"), [id])? == 0 { return api(404, "manual item not found"); }
         hub.hub.execute("DELETE FROM manual_valuations WHERE kind=? AND item_id=?", params![kind, id])?;
         Ok(json!({"ok":true}))

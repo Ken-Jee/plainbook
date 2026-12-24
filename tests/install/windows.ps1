@@ -57,6 +57,47 @@ try {
     if (($script:calls -match '^docker|--list') -or -not ($script:calls -match '--distribution Ubuntu .*uninstall --delete-data')) {
         throw 'Did not use the original WSL distribution'
     }
+
+    # Installing: every file is compared with the release's SHA256SUMS before it is used.
+    $env:PLAINBOOK_UNINSTALL = ''
+    $env:PLAINBOOK_DELETE_DATA = ''
+    $env:PLAINBOOK_DISTRO = 'Ubuntu'
+    $env:SystemRoot = $root
+    $env:HOME = $root
+    $served = New-Item -Type Directory -Path "$root/served"
+    'services: {}' | Set-Content "$served/compose.yaml"
+    'echo ran > ~/ran' | Set-Content "$served/install.sh"
+    function Set-Sums($Compose, $Install) { "$Compose  compose.yaml`n$Install  install.sh" | Set-Content "$served/SHA256SUMS" }
+    function Get-Sum($Name) { (Get-FileHash "$served/$Name").Hash.ToLower() }
+    function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec) {
+        if ($OutFile) { Copy-Item "$served/$(Split-Path $Uri -Leaf)" $OutFile } else { @{ StatusCode = 200 } }
+    }
+    function Start-Process { }
+    function New-Object { [pscustomobject]@{} | Add-Member -PassThru ScriptMethod CreateShortcut {
+        [pscustomobject]@{ TargetPath=''; Arguments=''; WindowStyle=0; Description='' } | Add-Member -PassThru ScriptMethod Save { } } }
+    # The install script runs in a real sh, with a curl that copies the served file.
+    New-Item -Type Directory -Path "$root/bin" | Out-Null
+    "#!/bin/sh`nwhile [ `$# -gt 1 ]; do [ `$1 = -o ] && out=`$2; shift; done; cp $served/`${1##*/} `$out" | Set-Content "$root/bin/curl"
+    chmod +x "$root/bin/curl"
+    function wsl.exe {
+        $global:LASTEXITCODE = 0
+        if ($args[-1] -match 'install\.sh') { & env "PATH=$root/bin:$env:PATH" sh -c $args[-1] }
+    }
+    $bad = '0' * 64
+    foreach ($case in 'changed', 'missing', 'good') {
+        switch ($case) {
+            'changed' { Set-Sums $bad $bad }
+            'missing' { '' | Set-Content "$served/SHA256SUMS" }
+            'good' { Set-Sums (Get-Sum 'compose.yaml') (Get-Sum 'install.sh') }
+        }
+        $script:calls = @()
+        $env:PLAINBOOK_USE = 'docker'
+        if ($case -eq 'good') { & $installer } else { Expect-Refusal }
+        if ([bool]($script:calls -match 'compose') -ne ($case -eq 'good')) { throw "compose.yaml, $($case): $script:calls" }
+        $env:PLAINBOOK_USE = 'wsl'
+        if ($case -eq 'good') { & $installer } else { Expect-Refusal }
+        if ((Test-Path "$root/ran") -ne ($case -eq 'good')) { throw "install.sh, $case" }
+    }
 } finally {
     Remove-Item -Recurse -Force $root
 }

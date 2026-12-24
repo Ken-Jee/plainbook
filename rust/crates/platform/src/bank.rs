@@ -179,8 +179,10 @@ impl Store {
     ) -> Result<Value> {
         self.transaction(||{
         let stamp=crate::now();let mut counts=json!({"added":0,"modified":0,"removed":0});
-        let cols=TXN_COLS.join(",");let marks=vec!["?";TXN_COLS.len()+1].join(",");let update=TXN_COLS[1..].iter().map(|c|format!("{c}=excluded.{c}")).collect::<Vec<_>>().join(",");let changed=TXN_COLS[1..].iter().map(|c|format!("transactions.{c} IS NOT excluded.{c}")).collect::<Vec<_>>().join(" OR ");
-        let sql=format!("INSERT INTO transactions({cols},updated_at) VALUES({marks}) ON CONFLICT(transaction_id) DO UPDATE SET {update},updated_at=excluded.updated_at WHERE {changed}");
+        let cols=TXN_COLS.join(",");let marks=vec!["?";TXN_COLS.len()+1].join(",");let update=TXN_COLS[1..].iter().map(|c|format!("{c}=excluded.{c}")).collect::<Vec<_>>().join(",");let differs=|c:&&str|format!("transactions.{c} IS NOT excluded.{c}");let changed=TXN_COLS[1..].iter().map(differs).collect::<Vec<_>>().join(" OR ");
+        // A day of purchase that was not known before does not make an old charge new.
+        let news=TXN_COLS[1..].iter().filter(|c|**c!="authorized_date").map(differs).collect::<Vec<_>>().join(" OR ");
+        let sql=format!("INSERT INTO transactions({cols},updated_at) VALUES({marks}) ON CONFLICT(transaction_id) DO UPDATE SET {update},updated_at=CASE WHEN {news} OR transactions.authorized_date IS NOT NULL THEN excluded.updated_at ELSE transactions.updated_at END WHERE {changed}");
         for(kind,rows)in[("added",added),("modified",modified)]{for row in rows{let mut args:Vec<_>=TXN_COLS.iter().map(|k|sql_value(row.at(k))).collect();args.push(sql_value(&json!(stamp)));let n=self.db.execute(&sql,params_from_iter(args)).map_err(err)?;counts[kind]=json!(counts.i(kind)+n as i64);}}
         for id in removed{let n=self.db.execute("DELETE FROM transactions WHERE transaction_id=? AND item_id=?",params![id,item]).map_err(err)?;counts["removed"]=json!(counts.i("removed")+n as i64);}
         // Without a cursor the bank has not sent its history yet.
@@ -413,8 +415,10 @@ fn save_statement(
     let stamp = views::dt::Dt::now_utc().isoformat();
     store.upsert_item(&json!({"item_id":item,"env":"file","token_item":"","institution_name":bank,"bank_last_success":stamp}))?;
     let label = if nickname.is_some() || bank == "Imported statement" { account } else { bank };
+    // Without a nickname the file itself names the account, mostly by its number: only the end of that is kept.
+    let last4 = regex::Regex::new(r"([0-9]{4})\W*$").unwrap().captures(account).filter(|_| nickname.is_none()).map(|c| c[1].to_owned());
     let details = json!({
-        "account_id":dest,"name":label.chars().take(200).collect::<String>(),
+        "account_id":dest,"name":label.chars().take(200).collect::<String>(),"mask":last4,
         "balances":{"current":got.at("balance"),"observed_at":got.at("observed_at"),"iso_currency_code":currency}
     });
     store.upsert_accounts(&item, std::slice::from_ref(&details), &stamp)?;

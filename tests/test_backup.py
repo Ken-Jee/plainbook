@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import tarfile
@@ -119,6 +120,28 @@ class CreateAndRestore(Fixture):
         self.assertEqual(self.settings(self.data), json.dumps({"cadence": "biweekly", "anchor": "2030-06-01"}))
         self.assertFalse(list(self.data.glob("*.part")))
         self.assertFalse(list(self.data.glob(".restore-*")))
+
+    def test_a_restore_right_after_a_cut_off_write(self):
+        """The journal of the old bank file must not be undone into the restored one."""
+        live = self.root / "live.sqlite"
+        with sqlite3.connect(live) as c:
+            c.execute("CREATE TABLE t(x)")
+            c.executemany("INSERT INTO t VALUES(?)", [("old" * 300,)] * 400)
+        c.close()
+        shutil.copy(live, self.data / "bank.sqlite")
+        archive = Path(backup.create(self.data)["file"])
+        with sqlite3.connect(live) as c:
+            c.execute("UPDATE t SET x=?", ("new" * 300,))
+        c.execute("PRAGMA cache_size=2")
+        c.execute("UPDATE t SET x='half written'")
+        for end in ("", "-journal"):
+            shutil.copy(f"{live}{end}", self.data / f"bank.sqlite{end}")
+        c.close()
+        backup.restore(archive, self.data, force=True)
+        with sqlite3.connect(self.data / "bank.sqlite") as c:
+            self.assertEqual(c.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(c.execute("SELECT count(*), min(x), max(x) FROM t").fetchone(), (400, "old" * 300, "old" * 300))
+        c.close()
 
     def test_a_backup_without_files_leaves_the_photos_that_are_there(self):
         archive = Path(backup.create(self.data, with_files=False)["file"])

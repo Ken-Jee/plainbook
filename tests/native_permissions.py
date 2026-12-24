@@ -145,7 +145,7 @@ def register(registry):
             code, headers, raw = app.request('GET', '/api/transactions.csv?month=2030-06', cookie=cookie)
             self.assertEqual(code, 200)
             self.assertTrue(headers['content-type'].startswith('text/csv'))
-            exported = list(csv.DictReader(io.StringIO(raw.decode())))
+            exported = list(csv.DictReader(io.StringIO(raw.decode('utf-8-sig'))))
             self.assertEqual(len(exported), month['total'])
             self.assertEqual({row['id'] for row in exported}, {row['id'] for row in month['items']})
             self.assertEqual(sum(int(row['amount_cents']) for row in exported), sum(row['amount_cents'] for row in month['items']))

@@ -120,6 +120,15 @@ Write access does not include read access: a Custom key that changes categories 
 
 Because both tools total all accounts and bills, they require read access to balances and bills across every account and date. **Read only** and **Can sort and add notes** include this. Keys restricted to specific accounts or dates are refused (`403`) so totals cannot leak hidden accounts.
 
+### Spending, bills and subscriptions
+
+These use the app's own figures, so an assistant, `plainbook short` and custom pages agree with the screens.
+
+- `spending_summary` matches **Spending**: `total_cents` is after refunds, and a category can be below zero. `income_cents` counts income only. Card payments, transfers and ignored charges are in neither.
+- `list_bills` and `list_subscriptions` match **Bills**, with the ones you added by hand. A subscription the bank doesn't show has a `series_key` that starts with `bill:`, and fields you did not fill in are null.
+- Totals leave out accounts that are not in US dollars, as the app does; `accounts_left_out` in `spending_summary` says how many. `search_transactions` still lists them, with their `currency`.
+- A key limited to some accounts or dates gets totals for those only. Cash you added counts only for keys that see all accounts.
+
 ### Sorting charges
 
 Plainbook sorts common stores automatically ([how sorting works](bank-and-files.md#how-charges-get-sorted)). With **Can sort and add notes**, an assistant can sort the rest:

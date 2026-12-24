@@ -7,6 +7,36 @@
 # Put your time zone in .env, such as TZ=America/New_York. Without it, days start and end on UTC time.
 # Your password is made in the app with the setup code from `docker compose logs app`; to keep it in a
 # file instead, add compose.password.yaml (see docs/install.md).
+#
+# Every service reads your settings from .env. The secrets a service has no use for are emptied for it, by the lists below.
+x-no-bank-keys: &no-bank-keys
+  MONEYHUB_BANK_KEY: ""
+  MONEYHUB_BANK_KEY_FILE: ""
+  MONEYHUB_SIMPLEFIN_ACCESS_URL: ""
+  MONEYHUB_SIMPLEFIN_ACCESS_URL_FILE: ""
+  MONEYHUB_SIMPLEFIN_SETUP_TOKEN: ""
+  MONEYHUB_SIMPLEFIN_SETUP_TOKEN_FILE: ""
+  PLAID_CLIENT_ID: ""
+  PLAID_CLIENT_ID_FILE: ""
+  PLAID_SECRET: ""
+  PLAID_SECRET_FILE: ""
+x-no-sign-in: &no-sign-in
+  MONEYHUB_AGENT_TOKEN: ""
+  MONEYHUB_AGENT_TOKEN_FILE: ""
+  MONEYHUB_PASSWORD: ""
+  MONEYHUB_PASSWORD_FILE: ""
+  MONEYHUB_PASSWORD_HASH: ""
+  MONEYHUB_PASSWORD_HASH_FILE: ""
+  MONEYHUB_PIN: ""
+  MONEYHUB_PIN_FILE: ""
+x-no-alerts: &no-alerts
+  MONEYHUB_NOTIFY_WEBHOOK_URL: ""
+  MONEYHUB_NOTIFY_WEBHOOK_URL_FILE: ""
+  MONEYHUB_PUSH_SUB: ""
+  MONEYHUB_PUSH_SUB_FILE: ""
+  MONEYHUB_VAPID_KEY: ""
+  MONEYHUB_VAPID_KEY_FILE: ""
+
 services:
   app:
     image: ghcr.io/ken-jee/plainbook:${PLAINBOOK_VERSION:-latest}
@@ -23,8 +53,8 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *no-bank-keys
       MONEYHUB_DATA_DIR: /data
-      TZ: ${TZ:-}
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
       MONEYHUB_HELPER_DIR: /helper
@@ -52,14 +82,15 @@ services:
     healthcheck:
       disable: true
     command: ["moneyhub", "sync", "--watch"]
+    # Bank settings may be in either file; .env.sync wins.
     env_file:
       - path: .env
         required: false
       - path: .env.sync
         required: false
     environment:
+      <<: [*no-sign-in, *no-alerts]
       MONEYHUB_DATA_DIR: /data
-      TZ: ${TZ:-}
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
       MONEYHUB_BANK_KEY_FILE: /bank-key/bank.key
@@ -89,8 +120,8 @@ services:
       - path: .env
         required: false
     environment:
+      <<: [*no-bank-keys, *no-sign-in]
       MONEYHUB_DATA_DIR: /data
-      TZ: ${TZ:-}
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
     volumes:
@@ -140,8 +171,8 @@ services:
       - path: .env
         required: false
     environment:
+      <<: [*no-bank-keys, *no-sign-in, *no-alerts]
       MONEYHUB_DATA_DIR: /data
-      TZ: ${TZ:-}
       MONEYHUB_OCR: "1"
     volumes:
       - data:/data

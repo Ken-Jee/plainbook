@@ -76,7 +76,7 @@ def recent_charges(series: list[dict], txns: list[dict], as_of: date, days: int 
 
 def shown_totals(rows: list[dict], tax) -> dict:
     spent = -sum(t["amount_cents"] for t in rows if engine.is_spend(t))
-    income = sum(t["amount_cents"] for t in rows if engine.role_of(t, tax) == "income" and t["amount_cents"] > 0)
+    income = sum(t["amount_cents"] for t in rows if engine.role_of(t, tax) == "income")
     return {"count": len(rows), "spent_cents": spent, "income_cents": income}
 
 
@@ -108,6 +108,13 @@ def _window(rows: list[dict], spend_rows: list[dict], tax, s: date, e: date, as_
     rolled = engine.rollup(leaf, tax)
     income = sum(t["amount_cents"] for t in rows if a <= t["date"][:10] <= b and engine.role_of(t, tax) == "income")
     return {"rolled": rolled, "spend_cents": _total(rolled, tax), "income_cents": income}
+
+
+def spent_between(rows: list[dict], tax, s: date, e: date, as_of: date) -> tuple[list[tuple[str, int]], int, int]:
+    """Spending by top category, all spending, and income between two days, added up as on the Spending page."""
+    w = _window(rows, [t for t in rows if engine.is_spend(t)], tax, s, e, as_of)
+    top = [(n, v) for n, v in w["rolled"].items() if v and tax.depth(n) == 0 and tax.role(n) in OUTFLOW_ROLES]
+    return sorted(top, key=lambda nv: (-nv[1], nv[0])), w["spend_cents"], w["income_cents"]
 
 
 def month_spend(txns: list[dict], tax, as_of: date, months) -> dict[str, int]:
@@ -193,7 +200,7 @@ def figures(kind: str, txns: list[dict], tax, as_of: date, n: int | None = None,
                       "category": t["category"], "category_label": tax.label(t["category"]), "amount_cents": t["amount_cents"],
                       "pending": bool(t.get("pending"))}
     freq: dict[str, list[dict]] = defaultdict(list)
-    for t in period_rows:
+    for t in engine.merge_splits(period_rows):  # a split charge is one visit, at what was paid
         if t["amount_cents"] < 0:
             freq[t.get("merchant_key") or t.get("merchant") or "?"].append(t)
     frequent = sorted(([{"merchant": v[0].get("merchant"), "merchant_key": k, "count": len(v), "total_cents": -sum(x["amount_cents"] for x in v),
@@ -202,7 +209,7 @@ def figures(kind: str, txns: list[dict], tax, as_of: date, n: int | None = None,
     out = {"kind": kind, "tiles": tiles, "spend_cents": total, "income_cents": sel["income_cents"],
            "net_cents": sel["income_cents"] - total, "buckets": buckets, "as_of": as_of.isoformat(),
            "bills_cents": sum(b["cents"] for b in buckets if b["bill"]),
-           "rows": [slim(t) for t in period_rows[:60]], "row_count": len(period_rows),
+           "rows": [slim(t) for t in (period_rows if kind == "week" else period_rows[:60])], "row_count": len(period_rows),
            "largest": _largest(period_rows, tax, slim, bills=True),
            "largest_nobills": _largest(period_rows, tax, slim, bills=False),
            "frequent": frequent[:5]}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -159,10 +160,10 @@ class Compose(unittest.TestCase):
                 self.assertTrue(port.startswith("127.0.0.1:"), f"{name} exposes {port}")
                 self.assertNotIn("0.0.0.0", port)
 
-    def test_every_service_gets_the_time_zone(self):
-        # Docker runs on UTC, so a US evening counted as the next day.
+    def test_the_time_zone_comes_from_the_same_files_as_every_setting(self):
+        """TZ under `environment` would hide the one in a person's own env_file. The demo reads no file."""
         for name, svc in COMPOSE["services"].items():
-            self.assertEqual(svc["environment"].get("TZ"), "${TZ:-}", name)
+            self.assertEqual(svc["environment"].get("TZ"), "${TZ:-}" if name == "demo" else None, name)
 
     def test_the_documented_line_finds_the_time_zone(self):
         """Runs the lines from the guide against a made-up /etc."""
@@ -194,6 +195,21 @@ class Compose(unittest.TestCase):
                 subprocess.run(["sh", "-c", "\n".join(lines[0]).replace("/etc/", f"{etc}/")], cwd=d, check=True, capture_output=True)
                 self.assertEqual(" ".join(env.read_text().split()), want)
 
+    def test_the_documented_lines_keep_env_files_private(self):
+        """Every guide block that writes .env or .env.sync, run up to that line in an empty folder."""
+        import re
+        import tempfile
+        blocks = [b for f in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+                  for b in re.findall(r"```sh\n(.*?)```", f.read_text(), re.S) if re.search(r">>? *\.env", b)]
+        self.assertGreaterEqual(len(blocks), 4)
+        for block in blocks:
+            with self.subTest(block), tempfile.TemporaryDirectory() as d:
+                stubs = "umask 022; curl() { :; }; docker() { echo MADE_UP=1; }; sudo() { :; }\n"
+                subprocess.run(["sh", "-c", stubs + block], cwd=d, capture_output=True, timeout=20)
+                made = {f.name: oct(f.stat().st_mode & 0o777) for f in Path(d).glob(".env*")}
+                self.assertTrue(made)
+                self.assertEqual(set(made.values()), {"0o600"}, made)
+
     def test_it_starts_from_the_compose_file_alone(self):
         # No secrets folder, no .env, no build: `docker compose up -d` in an empty folder.
         self.assertNotIn("secrets", COMPOSE)
@@ -202,12 +218,12 @@ class Compose(unittest.TestCase):
             self.assertNotIn("secrets", svc, name)
             self.assertEqual(svc["image"], "ghcr.io/ken-jee/plainbook:${PLAINBOOK_VERSION:-latest}", name)
             self.assertEqual(svc["build"], ".", f"{name} keeps the build fallback for a copy of the repository")
-            self.assertNotIn("MONEYHUB_NO_AUTH", svc.get("environment", {}), name)
+            self.assertIsNone(svc.get("environment", {}).get("MONEYHUB_NO_AUTH"), name)
 
-    def test_the_optional_password_file_goes_to_the_app_and_jobs_only(self):
+    def test_the_optional_password_file_goes_to_the_app_only(self):
         extra = yaml.safe_load((ROOT / "compose.password.yaml").read_text())
-        self.assertEqual(sorted(extra["services"]), ["app", "jobs"], "never the sync worker")
-        for name in ("app", "jobs"):
+        self.assertEqual(sorted(extra["services"]), ["app"], "no worker needs it")
+        for name in ("app",):
             svc = extra["services"][name]
             self.assertEqual(svc["environment"]["MONEYHUB_PASSWORD_FILE"], "/run/secrets/moneyhub_password")
             entry = svc["secrets"][0]
@@ -220,7 +236,7 @@ class Compose(unittest.TestCase):
     def test_the_sync_worker_gets_no_sign_in_password(self):
         svc = COMPOSE["services"]["sync"]
         self.assertNotIn("secrets", svc)
-        self.assertNotIn("MONEYHUB_PASSWORD_FILE", svc.get("environment", {}))
+        self.assertEqual(svc["environment"]["MONEYHUB_PASSWORD_FILE"], "", "one in .env must not reach it either")
 
     def test_the_optional_bank_key_file_goes_to_the_sync_worker_only(self):
         extra = yaml.safe_load((ROOT / "compose.bank-key.yaml").read_text())
@@ -250,21 +266,23 @@ class Compose(unittest.TestCase):
         plugins = yaml.safe_load((ROOT / "compose.plugins.yaml").read_text())
         self.assertNotIn("sync", plugins["services"])
 
-    def test_the_env_file_is_optional_so_the_demo_runs_without_one(self):
-        for name in ("app", "sync", "jobs"):
-            entries = COMPOSE["services"][name]["env_file"]
-            self.assertEqual([e["path"] for e in entries][:1], [".env"], name)
-            for entry in entries:
-                self.assertFalse(entry.get("required", True), name)
+    def test_every_service_may_read_env_and_only_sync_its_own_file(self):
+        entries = {name: svc["env_file"] for name, svc in COMPOSE["services"].items() if "env_file" in svc}
+        self.assertEqual({n: [e["path"] for e in v] for n, v in entries.items()},
+                         {"app": [".env"], "jobs": [".env"], "ocr": [".env"], "sync": [".env", ".env.sync"]}, "the last one wins")
+        self.assertFalse(any(e.get("required", True) for v in entries.values() for e in v), "the files are optional")
 
-    def test_only_the_sync_service_reads_the_sync_env_file(self):
-        app = [e["path"] for e in COMPOSE["services"]["app"]["env_file"]]
-        self.assertNotIn(".env.sync", app)
-        jobs = [e["path"] for e in COMPOSE["services"]["jobs"]["env_file"]]
-        self.assertNotIn(".env.sync", jobs, "the jobs service no longer syncs")
-        sync = [e["path"] for e in COMPOSE["services"]["sync"]["env_file"]]
-        self.assertIn(".env.sync", sync)
-        self.assertEqual(sync[-1], ".env.sync", "the sync service lets .env.sync win")
+    def test_each_service_gets_only_the_secrets_it_needs(self):
+        """A new secret in the program must be sorted into the lists of compose.yaml too."""
+        import re
+        text = "\n".join(f.read_text() for f in (ROOT / "rust/crates").glob("*/src/**/*.rs"))
+        secrets = set(re.findall(r'\bsecret\(\s*"([A-Z_]+)"', text)) | {"MONEYHUB_AGENT_TOKEN", "MONEYHUB_BANK_KEY", "PLAID_CLIENT_ID", "PLAID_SECRET"}
+        bank = {n for n in secrets if re.search("BANK_KEY|SIMPLEFIN|PLAID", n)}
+        alerts = {n for n in secrets if re.search("VAPID|PUSH|WEBHOOK", n)}
+        self.assertEqual((len(bank), len(alerts)), (5, 3))
+        for name, may in (("app", secrets - bank), ("jobs", alerts), ("ocr", set()), ("sync", bank)):
+            emptied = {n for n, v in COMPOSE["services"][name]["environment"].items() if v == ""}
+            self.assertEqual(emptied, {n + end for n in secrets - may for end in ("", "_FILE")}, name)
 
     def test_the_sync_env_file_is_ignored_by_git(self):
         ignored = [ln.strip() for ln in (ROOT / ".gitignore").read_text().splitlines()]
@@ -306,6 +324,46 @@ class ComposeValidates(unittest.TestCase):
         for name, svc in parsed["services"].items():
             for port in svc.get("ports") or []:
                 self.assertEqual(port["host_ip"], "127.0.0.1", f"{name} publishes {port}")
+
+    def test_a_full_env_file_goes_on_working(self):
+        import json
+        import tempfile
+        hashed = "scrypt$16384$8$1$c2FsdA$aGFzaA"
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "mine.yaml").write_text("services: {app: {env_file: [mine.env]}}\n")
+            Path(d, "mine.env").write_text("MONEYHUB_PASSWORD=mine-only\nMONEYHUB_ORIGINS=https://mine.example\nTZ=Asia/Tokyo\n")
+            for name in ("compose.yaml", "compose.password.yaml"):
+                (Path(d) / name).write_text((ROOT / name).read_text())
+            Path(d, ".env").write_text(f"MONEYHUB_PASSWORD_HASH='{hashed}'\nMONEYHUB_VAPID_KEY=vapid\nMONEYHUB_RECEIPTS=0\n"
+                                       "MONEYHUB_BANK_SOURCE=plaid\nPLAID_ENV=production\nMONEYHUB_PORT=9000\nTZ=America/Denver\nOTHER_APP_KEY=other\n")
+            Path(d, ".env.sync").write_text("MONEYHUB_BANK_SOURCE=simplefin\nPLAID_SECRET=bank\n")
+            clean = {k: v for k, v in os.environ.items() if not k.startswith(("MONEYHUB_", "PLAID_")) and k != "TZ"}
+
+            def config(*files, more=()):
+                argv = ["docker", "compose", *more, *[x for f in files for x in ("-f", f)], "--profile", "ocr", "config", "--format", "json"]
+                res = subprocess.run(argv, cwd=d, env=clean, capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return {n: {k: v.replace("$$", "$") for k, v in s["environment"].items() if v}
+                        for n, s in json.loads(res.stdout)["services"].items()}
+            env = config("compose.yaml")
+            with_file = config("compose.yaml", "compose.password.yaml")
+            with_mine = config("compose.yaml", "mine.yaml")
+            elsewhere = config("compose.yaml", more=("--env-file", "mine.env"))
+        self.assertEqual(env["app"]["MONEYHUB_PASSWORD_HASH"], hashed)
+        self.assertEqual({n: e.get("MONEYHUB_VAPID_KEY") for n, e in env.items()},
+                         {"app": "vapid", "jobs": "vapid", "sync": None, "ocr": None})
+        for name in ("app", "jobs", "ocr"):
+            self.assertEqual((env[name]["MONEYHUB_RECEIPTS"], env[name]["MONEYHUB_BANK_SOURCE"]), ("0", "plaid"), name)
+            self.assertNotIn("PLAID_SECRET", env[name], name)
+        self.assertEqual([with_mine["app"][k] for k in ("MONEYHUB_PASSWORD", "MONEYHUB_ORIGINS", "MONEYHUB_RECEIPTS")],
+                         ["mine-only", "https://mine.example", "0"], "a file named in someone's own override still counts")
+        self.assertEqual(elsewhere["app"]["MONEYHUB_PASSWORD_HASH"], hashed, "--env-file does not hide .env")
+        self.assertEqual({e["TZ"] for e in [*env.values(), *elsewhere.values()]}, {"America/Denver"})
+        self.assertEqual(with_mine["app"]["TZ"], "Asia/Tokyo")
+        self.assertEqual([env["sync"][k] for k in ("MONEYHUB_BANK_SOURCE", "PLAID_ENV", "PLAID_SECRET", "MONEYHUB_PORT")],
+                         ["simplefin", "production", "bank", "8151"], ".env.sync wins")
+        self.assertEqual([n for n, e in env.items() if "MONEYHUB_PASSWORD_HASH" in e], ["app"])
+        self.assertEqual([n for n, e in with_file.items() if "MONEYHUB_PASSWORD_FILE" in e], ["app"])
 
     def test_the_demo_profile_brings_in_the_demo_service(self):
         res = self.run_compose("--profile", "demo", "config", "--services")

@@ -356,9 +356,10 @@ class IngestCase(unittest.TestCase):
         with self.assertRaisesRegex(file_source.SourceError, "currency"):
             parser.parse(path)
 
+    @mock.patch.dict(os.environ, MONEYHUB_TODAY="2030-12-31")  # after the made-up charges, so totals count them
     def test_non_dollar_accounts_never_enter_dollar_totals(self):
-        from types import SimpleNamespace
         from moneyhub_oss.agents.query import AgentInputError, Query
+        from moneyhub_oss.agents.scopes import Grant, Scope
 
         for currency in ("EUR", "ZZZ", None, "USD"):
             with self.subTest(currency=currency):
@@ -381,9 +382,11 @@ class IngestCase(unittest.TestCase):
                     self.assertEqual(data["safe"]["available_cents"], 10000)
                     self.assertEqual({t["currency"] for t in data["txns"]}, {"USD"})
                     self.assertEqual(hub.meta()["currency_excluded_count"], 1)
-                    query = Query(hub, SimpleNamespace(scopes=[], allowed={("transactions", "read")}))
+                    query = Query(hub, Grant.of(Scope("transactions", "read", redaction="full")))
+                    self.assertEqual(query.transaction_summary()["count"], len(data["txns"]), "totals leave the euro account out")
+                    euro = next(a["account_id"] for a in data["accounts"] if a.get("currency_excluded"))
                     with self.assertRaisesRegex(AgentInputError, "USD"):
-                        query.transaction_summary()
+                        query.transaction_summary(euro)
                 finally:
                     hub.close()
 

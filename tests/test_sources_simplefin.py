@@ -6,9 +6,10 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -45,6 +46,7 @@ class FakeBridge:
         self.fail_get = False
         self.connections = CONNECTIONS
         self.paths = ("/bridge/demo/accounts",)
+        self.missing = 0  # how many bytes of an answer never come
 
     def start(self):
         fake = self
@@ -57,7 +59,7 @@ class FakeBridge:
                 raw = body.encode()
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Length", str(len(raw) + fake.missing))
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -101,7 +103,7 @@ class RuleBridge(FakeBridge):
         super().__init__()
         self.accounts, self.quiet, self.asked, self.fail_after, self.version_one = {}, set(), [], None, False
         self.leaves_out_empty, self.names, self.old_errors, self.bank = False, {}, [], "Bank {}".format
-        self.refuses, self.advice = False, None
+        self.refuses, self.advice, self.cut_after = False, None, None
 
     def access_url(self, path):
         self.paths = ("/bridge/demo/accounts", f"/{path}/accounts")
@@ -110,6 +112,7 @@ class RuleBridge(FakeBridge):
     def answer(self, query):
         first, last = query.get("start-date", [""])[0], query.get("end-date", [""])[0]
         self.asked.append((first, last))
+        self.missing = 100 if self.cut_after is not None and len(self.asked) > self.cut_after else 0
         if self.fail_after is not None and len(self.asked) > self.fail_after:
             return 500, "{}"
         if not first.isdigit() or not last.isdigit() or not 0 < int(last) - int(first) <= 90 * 86400:
@@ -122,7 +125,7 @@ class RuleBridge(FakeBridge):
         for (conn, ident), txns in self.accounts.items():
             account = {"id": ident, "conn_id": conn, "name": self.names.get(ident, ident), "currency": "USD", "balance": self.balance,
                        "balance-date": self.balance_date}
-            found = [t for t in txns if int(first) <= (t["posted"] or t["transacted_at"]) < int(last)]
+            found = [t for t in txns if int(first) <= (t["posted"] or t.get("transacted_at") or time.time()) < int(last)]
             if ident not in self.quiet and (found or not self.leaves_out_empty):
                 account["transactions"] = found
             accounts.append(account)
@@ -367,6 +370,25 @@ def charge(ident, ago, amount="-10.00", pending=False):
             "description": ident, "pending": pending}
 
 
+@contextmanager
+def clock(zone):
+    """The person's time zone, for both programs."""
+    with mock.patch.dict(os.environ, {"TZ": zone}):
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def evening():
+    """A time zone where it is still yesterday, just before midnight."""
+    return clock(f"EVE{datetime.now(timezone.utc).hour + 1}")
+
+
+def early():
+    """The first second of the UTC day: yesterday evening west of it."""
+    return day(0) - 12 * 3600 + 1
+
+
 class RealRules(SimpleFinCase):
     """What a person sees when the bridge follows the published rules."""
     Bridge = RuleBridge
@@ -408,6 +430,52 @@ class RealRules(SimpleFinCase):
         for _ in range(3):
             self.assertEqual(self.sync(), {"added": 0, "modified": 0, "removed": 0})
             self.assertEqual(self.bridge.days(), [(self.today - timedelta(days=7), self.today + timedelta(days=1))])
+
+    def test_an_evening_charge_gets_the_day_it_is_here_and_keeps_it(self):
+        self.one[:] = [{**charge("fuel", 0), "posted": early(), "transacted_at": early()},
+                       {**charge("market", 0, pending=True), "transacted_at": early()}, {**charge("supper", 0), "transacted_at": early()}]
+        diner = charge("diner", 0, pending=True)
+        del diner["transacted_at"]
+        self.one.append(diner)
+
+        def days():
+            return dict(self.rows("SELECT name, min(date, coalesce(authorized_date, date)) FROM transactions WHERE account_id='one'"))
+        here = dict.fromkeys(("diner", "fuel", "market", "supper"), day_text(1))
+        with evening():
+            self.sync()
+            self.assertEqual(days(), here)
+        # Saved with the UTC day, as before: the next sync corrects the same rows.
+        self.rows("UPDATE transactions SET date=?, authorized_date=NULL WHERE account_id='one'", (day_text(0),))
+        with evening():
+            self.assertEqual((self.sync()["added"], days()), (0, here))
+        # The next morning, still west of UTC, they stay where they are.
+        with clock("DAY1"):
+            self.assertEqual((self.sync()["added"], days()), (0, here))
+
+    def test_a_day_the_bank_stamps_on_the_hour_stays_that_day(self):
+        # Midnight UTC, midnight in New York, noon: each seen on an evening west of there.
+        hours = {f"at{hour}": day(0) + (hour - 12) * 3600 for hour in (0, 4, 5, 12)}
+        self.one[:] = [{**charge(name, 0), "posted": at, "transacted_at": at} for name, at in hours.items()]
+        self.one.append({**charge("held", 0, pending=True), "transacted_at": hours["at0"]})
+
+        def days():
+            return self.rows("SELECT DISTINCT date, authorized_date FROM transactions WHERE account_id='one'")
+        with evening():
+            self.sync()
+            self.assertEqual(days(), [(day_text(0), day_text(0))])
+        # A row saved a day early by a test build gets its day back.
+        self.rows("UPDATE transactions SET date=?, authorized_date=? WHERE account_id='one'", (day_text(1), day_text(1)))
+        with clock("DAY1"):
+            self.sync()
+        self.assertEqual(days(), [(day_text(0), day_text(0))])
+
+    def test_a_day_of_purchase_that_comes_later_does_not_make_a_charge_new(self):
+        self.sync()
+        self.rows("UPDATE transactions SET authorized_date=NULL, updated_at='2020-01-01T00:00:00+00:00'")
+        self.two[0]["amount"] = "-11.00"
+        self.sync()
+        self.assertEqual(self.rows("SELECT name, authorized_date, updated_at < '2021' FROM transactions WHERE name IN ('b', 'new') ORDER BY 1"),
+                         [("b", day_text(1), 0), ("new", day_text(0), 1)])
 
     def test_the_notice_about_long_ranges_is_not_an_error(self):
         self.one += [charge("tip", 1, "-30.00", pending=True), charge("cancelled", 1, "-250.00", pending=True)]
@@ -537,12 +605,49 @@ class RealRules(SimpleFinCase):
         self.assertIn("two old", self.names())
 
     def test_a_general_error_saves_what_came_and_asks_again_for_the_rest(self):
-        self.bridge.version_one, self.bridge.errlist = True, [{"msg": "Bank 2 may need attention"}]
+        self.bridge.version_one, self.bridge.errlist = True, [{"msg": "The bridge is slow today"}]
         for _ in range(2):
-            self.assertIn("Bank 2 may need attention", self.sync()["note"])
+            self.assertIn("The bridge is slow today", self.sync()["note"])
             self.assertEqual(self.names(), ["b", "new"])
             self.assertEqual(len(self.bridge.days()), 1)
         self.bridge.errlist = []
+        self.fill()
+        self.assertEqual(self.names(), ["b", "new", "old", "spring"])
+
+    def test_a_sentence_that_names_one_bank_holds_back_only_that_one(self):
+        self.bridge.old_errors = ["Connection to Bank 2 may need attention"]
+        self.assertIn("SimpleFIN: Connection to Bank 2 may need attention.", self.sync()["note"])
+        self.assertEqual(self.names(), ["b", "new", "spring"])
+        self.two.append(charge("b late", 200))
+        self.bridge.old_errors = []
+        self.another_day()
+        self.fill()
+        self.assertEqual(self.names(), ["b", "b late", "new", "old", "spring"])
+
+    def test_a_sentence_that_may_be_about_any_bank_holds_back_all(self):
+        said = "Connection to {} may need attention".format
+        for one, two, text in (("Bank", "Bank 2", said("Bank 2")), ("Bank", "My bank", said("Bank")), ("Bank", "Bank", said("Bank")),
+                               ("Bank 1", "Bank 2", "Bank 1 and Bank 2 are slow"), ("Ally", "Bank 2", "Really slow today, Allys too"),
+                               ("One", "Bank 2", "One or more connections may need attention"),
+                               ("Bank 1", "Bank 2", "The bridge is slow today")):
+            with self.subTest(one=one, two=two, text=text):
+                self.bridge.bank = {"1": one, "2": two}.get
+                self.bridge.old_errors = [text]
+                self.assertIn(text, self.sync()["note"])
+                self.assertEqual(len(self.bridge.days()), 1)
+
+    def test_an_answer_cut_off_in_the_middle_keeps_the_newer_days(self):
+        self.bridge.cut_after = 1
+        said = "SimpleFIN sent an answer that can't be read. Try again later."
+        self.assertEqual(self.sync()["note"], said + " Newer days are saved.")
+        self.assertEqual(self.names(), ["b", "new"])
+        self.bridge.cut_after = 0
+        for self.bridge.fail_after in (None, 0):
+            with self.assertRaises((net.NetError, simplefin.SourceError)) as caught:
+                self.sync()
+            self.assertIn(said, str(caught.exception))
+        self.bridge.cut_after = self.bridge.fail_after = None
+        self.another_day()
         self.fill()
         self.assertEqual(self.names(), ["b", "new", "old", "spring"])
 
@@ -870,23 +975,68 @@ class Follow(SimpleFinCase):
     def test_everything_written_on_a_hold_moves_to_the_posted_charge(self):
         self.hold("h1", 30, "-80.00", "HOTEL ASTOR 1200", "wedding")
         self.hold("h2", 3, "-60.00", "COSTCO WHSE")
+        self.hold("h3", 3, "-100.00", "TARGET STORE")
         self.sync()
         self.hub("INSERT INTO txn_splits(transaction_id,part,category,amount_cents,created_at) VALUES('one:h2',1,'groceries',2000,'x'),"
-                 "('one:h2',2,'home',4000,'x')")
+                 "('one:h2',2,'home',4000,'x'),('one:h3',1,'groceries',12000,'x'),('one:h3',2,'dining',-2000,'x')")
         for ref in ("one:h1", "one:h2~2"):
             self.hub("INSERT INTO folder_members(folder_id,kind,ref,created_at) VALUES(7,'txn',?,'x')", (ref,))
         self.hub("INSERT INTO feedback(created_at,target,target_id,action,payload,before) VALUES('x','txn','one:h1','note','{}',?)",
                  ('{"entries": [{"table": "txn_overrides", "key": "one:h1", "rows": []}]}',))
-        self.bank_says(("p1", 0, "-80.00", "HOTEL ASTOR"), ("p2", 0, "-60.00", "COSTCO WHSE #12"))
+        self.bank_says(("p1", 0, "-80.00", "HOTEL ASTOR"), ("p2", 0, "-60.00", "COSTCO WHSE #12"), ("p3", 0, "-100.00", "TARGET STORE"))
         for _ in range(3):
             self.sync()
         self.assertEqual(self.hub("SELECT transaction_id,category,merchant_label,note FROM txn_overrides"), [("one:p1", "travel", "Mine", "wedding")])
-        self.assertEqual(self.hub("SELECT transaction_id,part,amount_cents FROM txn_splits ORDER BY 2"), [("one:p2", 1, 2000), ("one:p2", 2, 4000)])
+        self.assertEqual(self.hub("SELECT transaction_id,part,amount_cents FROM txn_splits ORDER BY 1, 2"),
+                         [("one:p2", 1, 2000), ("one:p2", 2, 4000), ("one:p3", 1, 12000), ("one:p3", 2, -2000)], "a part can be a refund")
         self.assertEqual(self.hub("SELECT ref FROM folder_members WHERE folder_id=7 ORDER BY 1"), [("one:p1",), ("one:p2~2",)])
         (target, before), = self.hub("SELECT target_id, before FROM feedback")
         self.assertEqual((target, "h1" in before), ("one:p1", False), "Undo works on the posted charge")
         self.assertEqual(self.rows("SELECT transaction_id,pending_transaction_id FROM transactions ORDER BY 1"),
-                         [("one:p1", "one:h1"), ("one:p2", "one:h2")], "a later sync remembers it")
+                         [("one:p1", "one:h1"), ("one:p2", "one:h2"), ("one:p3", "one:h3")], "a later sync remembers it")
+
+    def test_a_hold_saved_with_tomorrows_day_is_corrected_and_its_note_moves_on(self):
+        self.hold("h", 0, "-60.00", "HARDWARE STORE", "keep")
+        self.one[0]["transacted_at"] = early()
+        self.sync()
+        self.rows("UPDATE transactions SET date=?", (day_text(0),))
+        with evening():
+            self.sync()
+            self.assertEqual(self.rows("SELECT date FROM transactions"), [(day_text(1),)])
+            self.one[:] = [{**charge("p", 0, "-60.00"), "posted": early() + 1, "transacted_at": early(), "description": "HARDWARE STORE"}]
+            self.sync()
+            self.assertEqual(self.rows("SELECT transaction_id, date FROM transactions"), [("one:p", day_text(1))])
+        self.assertEqual(self.notes().get("one:p"), "keep")
+
+    def fare(self, ident, bought, posted=0):
+        self.one.append({**charge(ident, 0, "-2.90", pending=not posted), "posted": posted, "transacted_at": bought, "description": "METRO FARE"})
+        if not posted:
+            self.hub("INSERT INTO txn_overrides(transaction_id,category,note,updated_at) VALUES(?,'travel',?,'x')", (f"one:{ident}", ident))
+
+    def test_two_equal_purchases_of_one_day_one_in_the_evening_keep_their_own_notes(self):
+        self.fare("h1", day(1)), self.fare("h2", early())
+        self.hub("INSERT INTO txn_splits(transaction_id,part,category,amount_cents,created_at) VALUES('one:h2',1,'groceries',100,'x'),('one:h2',2,'home',190,'x')")
+        with evening():
+            self.sync()
+            self.assertEqual(self.rows("SELECT date FROM transactions"), [(day_text(1),)] * 2)
+            self.one.clear()
+            self.fare("p1", day(1), early() + 5), self.fare("p2", early(), early() + 5)
+            self.sync()
+        self.assertEqual(self.hub("SELECT transaction_id,category,note FROM txn_overrides ORDER BY 1"), [("one:p1", "travel", "h1"), ("one:p2", "travel", "h2")])
+        self.assertEqual(self.hub("SELECT DISTINCT transaction_id FROM txn_splits"), [("one:p2",)])
+
+    def test_the_note_of_the_next_days_equal_purchase_does_not_land_on_the_evening_one(self):
+        self.fare("h1", early())
+        with evening():
+            self.sync()
+        self.fare("h2", early() + 2 * 3600)
+        with clock("DAY1"):
+            self.sync()
+            self.assertEqual(self.rows("SELECT transaction_id, date FROM transactions ORDER BY 1"), [("one:h1", day_text(1)), ("one:h2", day_text(0))])
+            self.one.clear()
+            self.fare("p1", early(), early() + 3 * 3600)
+            self.sync()
+        self.assertNotEqual(self.notes().get("one:p1"), "h2")
 
     def test_a_cancelled_hold_keeps_nothing_and_gives_nothing_away(self):
         self.hold("h", 3, "-20.00", "TARGET STORE", "mine"), self.hold("tip", 3, "-30.00", "BISTRO", "dinner")

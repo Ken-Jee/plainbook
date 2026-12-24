@@ -71,13 +71,16 @@ fn run_job(cfg: &Config, name: &str) -> Result<Value, String> {
                 workers::notify::Phase::All,
             )
             .map_err(|e| e.to_string())?;
-            Ok(Value::Object(
-                row.into_iter()
-                    .filter(|(k, _)| {
-                        ["sent", "held", "failed", "due", "status"].contains(&k.as_str())
-                    })
-                    .collect(),
-            ))
+            let (trials, trials_failed) = workers::trialpush::week_before(cfg, &hub.hub, &workers::clock::Now::system().naive())?;
+            let mut out: serde_json::Map<_, _> = row
+                .into_iter()
+                .filter(|(k, _)| ["sent", "held", "failed", "due", "status"].contains(&k.as_str()))
+                .collect();
+            out.insert("failed".into(), json!(out.get("failed").and_then(Value::as_i64).unwrap_or(0) + trials_failed));
+            if trials > 0 {
+                out.insert("trials".into(), trials.into());
+            }
+            Ok(Value::Object(out))
         }
         "audit" => {
             let hub = crate::hub::Hub::open(cfg.clone())?;

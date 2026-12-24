@@ -1,5 +1,6 @@
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -69,6 +70,10 @@ class SimpleFinError(NetError):
             else f"SimpleFIN did not accept the request ({status}). Try again later.")
 
 
+class CutOff(NetError):
+    """The connection stopped in the middle of the answer."""
+
+
 class BridgeError(NetError):
     """SimpleFIN could not be reached or read, in words for people."""
 
@@ -89,6 +94,8 @@ def _bridge(method: str, url: str, headers: dict) -> tuple[int, bytes]:
     except Refused:
         raise BridgeError("SimpleFIN pointed to another address, so Plainbook stopped. "
                           "Try again later, or connect SimpleFIN again.") from None
+    except CutOff:
+        raise BridgeError(UNREADABLE) from None
     except NetError as exc:
         raise (BridgeNotSent if isinstance(exc, NotSent) else BridgeError)(
             "SimpleFIN did not answer. Check the internet connection, or wait for the next sync.") from None
@@ -278,13 +285,17 @@ _OPENER = urllib.request.build_opener(
 def _send(method: str, url: str, data: bytes | None, headers: dict) -> tuple[int, bytes]:
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with _OPENER.open(req, timeout=TIMEOUT) as resp:
-            return resp.status, resp.read()
+        resp = _OPENER.open(req, timeout=TIMEOUT)
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+        resp = exc
     except Refused:
         raise
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         reason = getattr(exc, "reason", exc)
         # urllib wraps what goes wrong before the request is out; a missing answer comes as it is.
         raise (NotSent if isinstance(exc, urllib.error.URLError) else NetError)(redact.text(f"{method} {urllib.parse.urlsplit(url).hostname}: {reason}")) from None
+    try:
+        with resp:
+            return resp.status, resp.read()
+    except (OSError, http.client.HTTPException):
+        raise CutOff(f"{method} {urllib.parse.urlsplit(url).hostname}: the answer could not be read") from None

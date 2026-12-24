@@ -240,6 +240,18 @@ class Forecast(unittest.TestCase):
         self.assertEqual((c["start_cents"], c["bills_cents"], c["left_cents"], c["state"]), (200000, 126000, 74000, "covered"))
         self.assertTrue(all(ch["ok"] for ch in planner.checks(proj, plan, safe, [])))
 
+    def test_a_bill_of_unknown_amount_is_not_counted_as_zero(self):
+        series = [ser("gym|out", "2030-06-20", amt=3000), ser("water|out", "2030-06-19", amt=None), ser("gas|out", "2030-07-08", amt=None), ser("free|out", "2030-06-22", amt=0)]
+        proj, safe, plan = build(series, carry=True)
+        self.assertEqual((safe["complete"], safe["safe_cents"], safe["bills_cents"], safe["unknown_bills_count"]), (False, None, 3000, 1))
+        self.assertEqual((plan["current"]["state"], plan["current"]["safe_cents"], plan["current"]["unknown_bills_count"]), ("incomplete", None, 1))
+        self.assertEqual([r["key"] for r in plan["columns"][0]["bills"]], ["free|out"])  # $0 is known
+        self.assertTrue(all(ch["ok"] for ch in planner.checks(proj, plan, safe, [])))
+        _, _, plan = build(series[2:])
+        self.assertEqual([(c["complete"], c["left_cents"], c["unknown_bills_count"]) for c in plan["columns"][:2]], [(True, 200000, 0), (False, None, 1)])
+        listed = [{"id": 1, "label": "Water", "due_day": 20, "amount_cents": None}, {"id": 2, "label": "Pass", "keyed": True, "next_expected": "2030-06-20", "amount_cents": None}]
+        self.assertEqual([(s["key"], s["amount_cents"]) for s in planner.bill_series([], listed, AS_OF)], [("bill:1", None), ("bill:2", None)])
+
     def test_short_tight_carry_and_moves(self):
         series = [ser("rent|out", "2030-06-25", amt=210000), ser("car|out", "2030-07-08", amt=185000)]
         _, _, plan = build(series)

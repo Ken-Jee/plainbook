@@ -124,16 +124,19 @@ pub fn run(
     let (mut n_sent, mut failed) = (0, 0);
     if !(dry_run || quiet || pending.is_empty()) {
         let stamp = now.drop_micros().isoformat();
+        let save = |sent: &Map<String, Value>| write_state(&path, sent, today).map_err(|e| crate::PyErr("OSError", e.to_string()));
         for ev in &pending {
-            if send(ev)? {
-                sent.insert(ev.key.clone(), stamp.clone().into());
+            sent.insert(ev.key.clone(), stamp.clone().into());
+            save(&sent)?; // first, or a notice that cannot be recorded would go out again at every run
+            let ok = send(ev);
+            if matches!(ok, Ok(true)) {
                 n_sent += 1;
             } else {
+                sent.remove(&ev.key);
+                save(&sent)?;
+                ok?;
                 failed += 1;
             }
-        }
-        if n_sent > 0 {
-            write_state(&path, &sent, today).map_err(|e| crate::PyErr("OSError", e.to_string()))?;
         }
     }
     Ok(crate::obj(
@@ -147,6 +150,67 @@ pub fn cli(args: &[String]) -> i32 {
 
 pub fn cli_app(args: &[String]) -> i32 {
     cli_inner(args, true)
+}
+
+fn confirmed(conn: &rusqlite::Connection) -> Result<Vec<Value>, String> {
+    rebuild::store::rows(
+        conn,
+        "SELECT id, label, state, active, trial_state, trial_ends_on FROM bills WHERE trial_state='confirmed' AND active=1",
+        [],
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn deliver(
+    cfg: &Cfg,
+    conn: &rusqlite::Connection,
+    rows: &[Value],
+    now: &views::dt::Dt,
+    dry_run: bool,
+) -> Result<Map<String, Value>, String> {
+    let mut notifier = crate::notifier::Sender::from_config(cfg, conn).map_err(|e| format!("STOP: {e}"))?;
+    let no_notifier = notifier.name == "none";
+    let click = std::env::var("MONEYHUB_APP_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|a| format!("{}/#/recurring", a.trim_end_matches('/')));
+    let mut send = |ev: &Due| {
+        notifier.send_with(
+            &ev.title,
+            &ev.body,
+            click.as_deref(),
+            &crate::webpush::Https,
+            &crate::notify::webhook_post,
+        )
+    };
+    let mut res = run(rows, &cfg.data_dir, now, &mut send, dry_run || no_notifier).map_err(|e| e.to_string())?;
+    if no_notifier {
+        res.insert("notifier".into(), Value::from("none"));
+    }
+    Ok(res)
+}
+
+/// The background job's notice, a week before a free trial ends. The evening bill reminder covers the day before.
+/// Gives how many were sent and how many failed.
+pub fn week_before(cfg: &Cfg, conn: &rusqlite::Connection, now: &views::dt::Dt) -> Result<(i64, i64), String> {
+    let prefs = crate::notify::prefs(conn).map_err(|e| e.to_string())?;
+    if !prefs.get("bill").is_some_and(views::py::truthy) {
+        return Ok((0, 0));
+    }
+    let (_, from, to) = MILESTONES[0];
+    let today = Day::from_ordinal(now.ord as i32).expect("a clock date");
+    let mut rows = confirmed(conn)?;
+    rows.retain(|r| day(r.at("trial_ends_on")).is_some_and(|ends| (from..=to).contains(&ends.days_since(today))));
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+    if !prefs.get("names").is_some_and(views::py::truthy) {
+        for r in &mut rows {
+            r["label"] = json!("A subscription");
+        }
+    }
+    let res = deliver(cfg, conn, &rows, now, false)?;
+    Ok((res["sent"].as_i64().unwrap_or(0), res["failed"].as_i64().unwrap_or(0)))
 }
 
 fn cli_inner(args: &[String], migrate: bool) -> i32 {
@@ -173,49 +237,19 @@ fn cli_inner(args: &[String], migrate: bool) -> i32 {
         } else {
             app::open_app(&cfg.hub_db())?
         };
-        let rows = rebuild::store::rows(
-            &conn,
-            "SELECT id, label, state, active, trial_state, trial_ends_on FROM bills WHERE trial_state='confirmed' AND active=1",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
+        let rows = confirmed(&conn)?;
         let now = match &now_arg {
             Some(s) => views::dt::Dt::parse(s)
                 .ok_or_else(|| format!("ValueError: Invalid isoformat string: '{s}'"))?,
             None => crate::clock::Now::system().naive(),
         };
-        let mut notifier = match crate::notifier::Sender::from_config(&cfg, &conn) {
-            Ok(notifier) => notifier,
-            Err(message) => {
-                println!("STOP: {message}");
+        let res = match deliver(&cfg, &conn, &rows, &now, dry_run) {
+            Err(e) if e.starts_with("STOP: ") => {
+                println!("{e}");
                 return Ok(1);
             }
+            other => other?,
         };
-        let no_notifier = notifier.name == "none";
-        let click = std::env::var("MONEYHUB_APP_URL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|a| format!("{}/#/recurring", a.trim_end_matches('/')));
-        let mut send = |ev: &Due| {
-            notifier.send_with(
-                &ev.title,
-                &ev.body,
-                click.as_deref(),
-                &crate::webpush::Https,
-                &crate::notify::webhook_post,
-            )
-        };
-        let mut res = run(
-            &rows,
-            &cfg.data_dir,
-            &now,
-            &mut send,
-            dry_run || no_notifier,
-        )
-        .map_err(|e| e.to_string())?;
-        if no_notifier {
-            res.insert("notifier".into(), Value::from("none"));
-        }
 
         println!(
             "trial-push {}",

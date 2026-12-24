@@ -205,6 +205,18 @@ exit 1
             self.assertLess(len(run.stdout.encode()), 35000)
             self.assertIn("oversize tail", (Path(tmp) / "python-unittest.log").read_text())
 
+    def test_known_faults_in_libraries_are_looked_for_without_stopping_a_release(self):
+        import yaml
+        flows = {f.name: yaml.safe_load(f.read_text()) for f in (ROOT / ".github/workflows").glob("*.yml")}
+        uses = {name: [s["uses"] for j in w["jobs"].values() for s in j.get("steps", []) if "uses" in s] for name, w in flows.items()}
+        checks = [name for name, used in uses.items() if any("cargo-deny" in u for u in used)]
+        self.assertEqual(checks, ["dependencies.yml"])
+        # YAML reads the key `on` as true. No push, pull request or tag starts it, so it cannot fail one.
+        self.assertEqual(set(flows["dependencies.yml"][True]), {"schedule", "workflow_dispatch"})
+        for name, used in uses.items():
+            for action in used:
+                self.assertRegex(action, r"@[0-9a-f]{40}$", name)
+
     def test_native_test_classes_are_in_the_runner(self):
         run = subprocess.run(["bash", "tools/test-all.sh", "native-inventory"], cwd=ROOT,
                              text=True, capture_output=True, check=True)

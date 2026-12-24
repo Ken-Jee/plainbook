@@ -315,11 +315,20 @@ def _intake_cmd(cfg, a) -> int:
 
 
 def _sync_run(cfg, only: str | None = None) -> tuple[dict, bool]:
+    import sqlite3
     from . import heavylock, hubdb, sources, statements, syncer
     from .receipts import match
+    from .source import connect_ro
     conn = hubdb.open_hub(cfg.hub_db)
     try:
         everything = sources.active(cfg)
+        if not everything:
+            try:
+                bank = connect_ro(cfg.bank_db)
+                bank.execute("SELECT count(*) FROM sqlite_master")
+                bank.close()
+            except sqlite3.Error as e:
+                raise RuntimeError(f"the bank data can't be read ({e})") from None
         names = [only] if only else everything
         source = None if not names else sources.get(names[0]) if len(names) == 1 else sources.Several(names)
         syncer.publish_source(conn, "+".join(everything) or None)
@@ -355,16 +364,19 @@ def _sync_job(cfg, only: str | None = None) -> dict:
 
 
 def _push_job(cfg) -> dict:
-    from . import notify
+    from datetime import datetime
+    from . import notify, trials
     from .api import Hub
     from .secretstore import default_store
     secrets = default_store()
     hub = Hub(cfg)
     try:
         res = notify.run(hub, key=secrets.get("MONEYHUB_VAPID_KEY"), subject=secrets.get("MONEYHUB_PUSH_SUB"), phase="all")
+        told = trials.week_before(cfg, hub.hub, datetime.now())
     finally:
         hub.close()
-    return {k: res[k] for k in ("sent", "held", "failed", "due", "status") if k in res}
+    res["failed"] += told.get("failed", 0)
+    return {**{k: res[k] for k in ("sent", "held", "failed", "due", "status") if k in res}, **({"trials": told["sent"]} if told.get("sent") else {})}
 
 
 def _receipts_job(cfg) -> dict:

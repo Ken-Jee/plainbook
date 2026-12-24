@@ -3,10 +3,12 @@ Usage: PYTHONPATH=. python tests/native_file_upload.py path/to/moneyhub"""
 import argparse
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
@@ -56,6 +58,18 @@ class FileUpload(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn(f'"files": {len(ids)}', out.stdout)
         return [self.app.api('GET', f'{PATH}?id={i}', cookie=self.cookie) for i in ids]
+
+    def test_a_file_of_an_account_the_bank_sync_has_is_pointed_out(self):
+        self.worker_seen()
+        code, got = self.upload(OFX.replace(b'xxxx1234', b'9900110420'), 'twice.ofx')
+        self.assertEqual(code, 201, got)
+        self.assertEqual(self.worker(got['id'])[0]['state'], 'done')
+        with closing(sqlite3.connect(self.app.env['MONEYHUB_BANK_DB'])) as db, db:
+            db.execute("INSERT INTO items(item_id,env,token_item,institution_name) VALUES('sync','production','','Northwind (synthetic)')")
+            db.execute("INSERT INTO accounts(account_id,item_id,name,type,subtype,updated_at,mask) VALUES('sync-1','sync','Checking','depository','checking','2030-01-01','0420')")
+        got = self.app.api('GET', '/api/accounts', cookie=self.cookie)
+        self.assertEqual([s['last4'] for s in got['same_accounts']], ['0420'])
+        self.assertNotIn('00110420', json.dumps(got))
 
     def test_refusals_keep_nothing(self):
         before = self.inbox()

@@ -180,6 +180,22 @@ def notifier_sender(notifier, click: str | None):
     return send
 
 
+def week_before(cfg, conn, now: datetime) -> dict:
+    """The background job's notice, a week before a free trial ends. The evening bill reminder covers the day before."""
+    from . import hubdb, notifier, notify
+    prefs = notify.prefs(conn)
+    if not prefs["bill"]:
+        return {}
+    _, first, last = REMINDERS[0]
+    rows = [r if prefs["names"] else {**r, "label": "A subscription"} for r in hubdb.rows(conn, "SELECT id, label, state, active, trial_state, trial_ends_on FROM bills WHERE trial_state='confirmed' AND active=1")
+            if (ends := _day(r["trial_ends_on"])) and first <= (ends - now.date()).days <= last]
+    nt = notifier.from_config(cfg, conn=conn) if rows else None
+    if nt is None or nt.name == "none":
+        return {}
+    app = os.environ.get("MONEYHUB_APP_URL")
+    return run(rows, cfg.data_dir, now, notifier_sender(nt, app.rstrip("/") + "/#/recurring" if app else None))
+
+
 def run(rows: list[dict], data_dir: Path, now: datetime, send, dry_run: bool = False) -> dict:
     path = Path(data_dir) / STATE_FILE
     st = read_state(path)
@@ -190,11 +206,14 @@ def run(rows: list[dict], data_dir: Path, now: datetime, send, dry_run: bool = F
     if dry_run or out["quiet"] or not pending:
         return out
     for ev in pending:
-        if send(ev):
-            st["sent"][ev["key"]] = now.replace(microsecond=0).isoformat()
-            out["sent"] += 1
-        else:
-            out["failed"] += 1
-    if out["sent"]:
-        write_state(path, st, today)
+        st["sent"][ev["key"]] = now.replace(microsecond=0).isoformat()
+        write_state(path, st, today)  # first, or a notice that cannot be recorded would go out again at every run
+        ok = False
+        try:
+            ok = send(ev)
+        finally:
+            if not ok:
+                del st["sent"][ev["key"]]
+                write_state(path, st, today)
+        out["sent" if ok else "failed"] += 1
     return out

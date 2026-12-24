@@ -75,6 +75,17 @@ class Relay(unittest.TestCase):
     def requests(self):
         return sorted(p.name for p in self.link.glob('setup-*.json'))
 
+    def test_a_copied_env_example_starts(self):
+        """docs/install.md says to start from it. Most names in it have nothing after them."""
+        lines = (Path(__file__).resolve().parents[1]/'.env.example').read_text().splitlines()
+        with tempfile.TemporaryDirectory() as data:
+            env = {'PATH': os.environ['PATH'], **dict(line.split('=', 1) for line in lines if '=' in line), 'MONEYHUB_DATA_DIR': data}
+            for blank in ({}, {'MONEYHUB_PORT': ' ', 'MONEYHUB_BIND': '', 'MONEYHUB_AGENT_RATE': '', 'MONEYHUB_INTAKE_MAX_MB': ''}):
+                run = subprocess.run([BINARY, 'migrate'], env={**env, **blank}, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+            run = subprocess.run([BINARY, 'migrate'], env={**env, 'MONEYHUB_PORT': 'x'}, capture_output=True, text=True)
+            self.assertIn('MONEYHUB_PORT must be a whole number', run.stderr)
+
     def test_refusals_keep_nothing(self):
         sealed = setup.seal(VECTORS['public_key'], json.dumps({'source': 'simplefin', 'setup_token': 'x'}))
         body = {'source': 'simplefin', 'sealed': sealed}

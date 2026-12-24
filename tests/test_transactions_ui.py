@@ -70,7 +70,7 @@ class Api(_Server):
             s = page["shown"]
             self.assertEqual(s["count"], len(shown))
             self.assertEqual(s["spent_cents"], -sum(t["amount_cents"] for t in shown if t["spend"]))
-            self.assertEqual(s["income_cents"], sum(t["amount_cents"] for t in shown if t["role"] == "income" and t["amount_cents"] > 0))
+            self.assertEqual(s["income_cents"], sum(t["amount_cents"] for t in shown if t["role"] == "income"))
         self.assertTrue(any(t["amount_cents"] > 0 and t["role"] != "income" for t in rows))
 
     def test_category_footer_equals_its_rows_and_spendings_figure(self):

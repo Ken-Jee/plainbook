@@ -251,6 +251,9 @@ def _save_statement(st, bank, account, got, currency):
     label = account if got.get("nickname") or bank == "Imported statement" else bank
     details = _account(dest, label, currency, got.get("balance"))
     details["balances"]["observed_at"] = got.get("observed_at")
+    # Without a nickname the file itself names the account, mostly by its number: only the end of that is kept.
+    last4 = None if got.get("nickname") else re.search(r"([0-9]{4})\W*$", account)
+    details["mask"] = last4[1] if last4 else None
     st.upsert_accounts(item, [details], fetched)
     counts = st.apply_sync(item, added, modified, [], None, replace=False)
     if not existing:

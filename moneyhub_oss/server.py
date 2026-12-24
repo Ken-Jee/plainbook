@@ -217,12 +217,18 @@ class App:
     def _load_key(self, fresh: bool = False) -> bytes:
         p = self.cfg.session_key
         p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if p.exists() and not fresh:
+        # An empty file is a first start that was cut off: it never held a key. Any content stays as it is.
+        if p.exists() and p.stat().st_size and not fresh:
             return p.read_bytes()
         key = secrets.token_bytes(32)
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        new = p.with_suffix(".key.new")
+        new.unlink(missing_ok=True)  # one left by a stopped start may be open to others
+        fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fh.write(key)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(new, p)
         return key
 
     def issue(self) -> str:
@@ -800,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": f"bad body: {e}"})
             if path == "/api/views" or path.startswith("/api/views/"):
                 return self._views(path)
-            status, payload = self.app.hub.handle(self.command, path, query, body)
+            status, payload = self.app.hub.handle(self.command, path, query, body, self.headers.get("Idempotency-Key"))
             if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[1], bytes):
                 return self._send(status, payload[1], payload[0], {"Content-Disposition": "inline"})
             return self._json(status, payload)

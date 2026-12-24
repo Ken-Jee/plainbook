@@ -33,7 +33,7 @@ pub fn snapshot(hub: &mut Hub, request: &Req, grant: &Value) -> Out {
         s
     }));
     let query = match Query::new(&hub.hub, &hub.money.conn, &translated, day) {
-        Ok(query) => query,
+        Ok(query) => query.of_app(&*hub),
         Err(e) => return Out::error(e.status, &e.message),
     };
     let transactions = match query.transactions(&json!({"limit":6})) {
@@ -62,8 +62,11 @@ pub fn snapshot(hub: &mut Hub, request: &Req, grant: &Value) -> Out {
             safe = json!({"status":"unavailable","reason":"unsupported_household_currency","amount_cents":null,"currency":null,"until":null});
         } else {
         let mut rows = Vec::new();
+        let active: Vec<&Value> = data.d.at("pay").at("active").as_array().into_iter().flatten().map(|p| p.at("key")).collect();
         for row in data.d.at("projection").at("occurrences").as_array().into_iter().flatten() {
-            if row.s("date") < day.iso().as_str() { continue; }
+            // A late bill still takes money; pay you switched off never comes.
+            if row.s("date") < day.iso().as_str() && row.at("late") != true { continue; }
+            if row.s("kind") == "pay" && !active.contains(&row.at("key")) { continue; }
             rows.push(json!({"id":platform::hash(format!("{}:{}",row.s("key"),row.s("orig_date"))),"date":row.at("date"),"kind":row.at("kind"),
                 "amount_cents":row.at("amount_cents"),"currency":"USD","label":label(row.at("label"))}));
         }

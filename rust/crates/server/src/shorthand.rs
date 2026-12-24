@@ -1,4 +1,5 @@
 use hub_store::config::Config;
+use money_core::Day;
 use serde_json::{Value, json};
 use views::py::{Get, fstr};
 const COMMANDS: &[&str] = &["bal", "spent", "due", "subs", "txn", "cats", "trial"];
@@ -259,9 +260,25 @@ pub fn run(argv: &[String]) -> i32 {
             }
             "due" => {
                 let end = today.add_days(days).map_err(|e| e.to_string())?;
+                let stores = rebuild::Stores { money: &bank, hub: &hub };
+                let app = rebuild::rebuild_shared(&stores, today, false).map_err(|e| e.to_string())?;
+                let (plan, last) = (app.at("projection"), end.iso());
                 let mut items = vec![];
                 for mut bill in rows(&q.bills().map_err(|e| e.to_string())?, "bills") {
-                    if let Some(day) = rebuild::bills::occurrences(&bill, today, end, today)
+                    // A bank bill's next date already skips a charge paid today; its earlier dates are not due again.
+                    let next = Day::parse_iso(bill.s("next_date")).ok().filter(|_| bill.s("origin") == "bank");
+                    let from = next.map_or(today, |d| d.max(today));
+                    let key = bill.at("id").as_str().map_or_else(|| format!("bill:{}", bill.at("id")), str::to_string);
+                    if plan.at("series").get(&key).is_some() {
+                        // The app's own dates: a late bill, a moved one on its new day, none that you skipped.
+                        let next = plan.at("occurrences").as_array().into_iter().flatten().find(|o| o.s("key") == key);
+                        if let Some(o) = next.filter(|o| o.s("date") <= last.as_str()) {
+                            for (to, from) in [("due_on", "date"), ("amount_cents", "amount_cents"), ("late", "late")] {
+                                bill[to] = o.at(from).clone();
+                            }
+                            items.push(bill);
+                        }
+                    } else if let Some(day) = rebuild::bills::occurrences(&bill, from, end, today)
                         .map_err(|e| e.to_string())?
                         .first()
                     {

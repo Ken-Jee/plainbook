@@ -122,7 +122,7 @@ Every quick command accepts `--json`. Run them as `plainbook short <command>`, o
 | `folders [--json]` | List folders with this month's spending |
 | `spend --folder NAME \| --category ID \| --all --period P` | Show spending for one folder, category, or everything |
 | `subs-list [--json]` | List all known bills and subscriptions |
-| `entry-add --text "..."` | Add a cash expense from plain words, e.g. `"lunch $12.50 cash"` |
+| `entry-add --text "..."` | Add a cash expense in US dollars from plain words, e.g. `"lunch $12.50 cash"` |
 
 **Periods (`--period`):** `this-month`, `last-month`, `this-quarter`, `last-quarter`, `ytd`, `last-year`, `last-90d` (any number of days), `YYYY-MM`, `YYYY-Qn`, or `YYYY-MM-DD:YYYY-MM-DD`.
 

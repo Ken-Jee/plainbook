@@ -127,6 +127,7 @@ class _Server(unittest.TestCase):
         from tests.native_browser_fixture import ensure_native
         ensure_native(type(self))
         b = _launch(p, engine)
+        context.setdefault("service_workers", "block")  # in WebKit, requests of a page with a service worker pass page.route by
         ctx = b.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True, color_scheme=scheme, **context)
         page = ctx.new_page()
         errors = []

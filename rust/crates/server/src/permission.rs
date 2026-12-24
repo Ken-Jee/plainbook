@@ -157,4 +157,12 @@ impl<'a> Protected<'a> {
         }
         (self.handler)(hub, access)
     }
+
+    /// `run`, but a save that is sent again with the same key is answered from the first one.
+    pub fn run_once(self, hub: &mut Hub, access: &Access, key: &str, asked: &str) -> Out {
+        if let Err(out) = access.check(hub, self.operation) {
+            return out;
+        }
+        crate::writes::transaction::once(hub, &access.actor.actor_id, key, asked, |hub| (self.handler)(hub, access))
+    }
 }

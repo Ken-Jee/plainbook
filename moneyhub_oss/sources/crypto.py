@@ -6,6 +6,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 
 from ..secretstore import EnvSecretStore, SecretError
+from ..source import mend
 
 PREFIX = "fernet:1:"
 KEY_NAME = "MONEYHUB_BANK_KEY"
@@ -92,6 +93,7 @@ def _locked_rows(bank_db) -> bool:
     if not bank_db or not Path(bank_db).is_file():
         return False
     import sqlite3
+    mend(bank_db)
     try:
         conn = sqlite3.connect(f"file:{bank_db}?mode=ro", uri=True)
         try:

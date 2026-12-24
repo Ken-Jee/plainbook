@@ -1,0 +1,17 @@
+{
+  "saved": [
+    ["50 cents gum", -50, "gum"], ["spent 50 cents gum", -50, "gum"], ["50c gum", -50, "gum"], ["spent 50¢ gum", -50, "gum"],
+    ["gum 50 cents", -50, "gum"], ["spent 50-cent gum", -50, "gum"], ["spent 50 pennies gum", -50, "gum"], ["spent 1 cent gum", -1, "gum"],
+    ["spent 1,250 cents gum", -1250, "gum"], ["+50 cents found", 50, "found"], ["-50c gum", -50, "gum"], ["spent 50 cents at Dollar Tree", -50, "Tree"],
+    ["spent 0.50 cents gum", -50, "gum"], ["$0.50 cents gum", -50, "gum"],
+    ["$5 lunch 50 cents tip", -500, "lunch cents tip"], ["$40 50 Cent concert", -4000, "Cent concert"], ["$200 CT scan", -20000, "CT scan"],
+    ["spent 200 ct scan", -20000, "ct scan"], ["spent 10 C batteries", -1000, "C batteries"], ["$10 c battery", -1000, "c battery"],
+    ["$20 500 piece puzzle", -2000, "piece puzzle"], ["$12 K-Mart", -1200, "K-Mart"], ["$3 quarters for laundry", -300, "quarters laundry"],
+    ["$1200 rent", -120000, "rent"], ["$1,200.50 rent", -120050, "rent"], ["$12,50 lunch", -1250, "lunch"], ["$10 penny candy", -1000, "penny candy"]
+  ],
+  "refused": [
+    "$2 grand rent", "spent 2 thousand rent", "spent 2 hundred on shoes", "$2 k rent", "spent $1.5 million", "$1 200 rent", "$1'200 rent", "$10 000 car",
+    "$1 and 50 cents gum", "$1 50¢ gum", "$12 dollars 50 cents", "spent one dollar and 50 cents gum", "$50 cents gum", "spent 50.5 cents",
+    "spent 50 ct gum", "spent 50 cts gum", "spent 50 c gum", "spent 3 quarters", "spent 3 dimes gum"
+  ]
+}

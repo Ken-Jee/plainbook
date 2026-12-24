@@ -30,7 +30,8 @@ Open the info button (**ⓘ**) on **More › Net worth** and tap **Save snapshot
 
 - It records today's connected balances and latest manual values (with their dates and linked account details).
 - It does **not** run a bank sync.
-- Saved snapshots stay untouched even if you later edit or delete manual items.
+- Saved snapshots stay untouched even if you later edit or delete manual items. That includes snapshots from 0.1.2 and earlier that counted a SimpleFIN or file card or loan as money you had.
+- The change figure starts at the first snapshot in the period that left out no account counted today. An account you added or removed since then changes it too.
 - Snapshots are separate from estimated cash/card history. Plainbook does not save snapshots on a schedule and does not backfill past bank balances.
 
 ## API reference (for developers and agents)

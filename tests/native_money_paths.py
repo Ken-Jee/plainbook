@@ -12,6 +12,9 @@ import urllib.request
 
 
 def run(binary, browser=False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tests.test_shorthand import check_due_like_the_app
+    check_due_like_the_app([str(binary)])
     rng = random.Random(73191)
     with tempfile.TemporaryDirectory(prefix="money-paths-") as tmp:
         root = Path(tmp)

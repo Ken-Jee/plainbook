@@ -200,7 +200,15 @@ def figures(membership: dict[int, list[str]], rows: dict[str, dict]) -> dict[int
 def evaluate(folder_rows: list[dict], member_rows: list[dict], txns: list[dict], tax, recurring: list[dict],
              bills: list[dict], rules: list[dict]) -> dict:
     members: dict[int, list[dict]] = defaultdict(list)
+    # A charge put in a folder while it was pending stays there once it posts, unless the posted one has its own place.
+    holds = engine.posted_holds(txns)
+    own = {(m["folder_id"], m["ref"]) for m in member_rows if m["kind"] == "txn"}
     for m in sorted(member_rows, key=lambda m: (KINDS.index(m["kind"]) if m["kind"] in KINDS else 99, m["created_at"], m["ref"])):
+        hold, tilde, part = m["ref"].partition("~")
+        if m["kind"] == "txn" and hold in holds:
+            m = {**m, "ref": holds[hold] + tilde + part}
+            if (m["folder_id"], m["ref"]) in own:
+                continue
         members[m["folder_id"]].append(dict(m))
     folders = sorted((dict(f) for f in folder_rows), key=lambda f: (f["sort"], f["id"]))
     ctx = context(recurring, bills, rules)

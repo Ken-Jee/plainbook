@@ -88,6 +88,16 @@ class Widgets(unittest.TestCase):
         self.assertEqual(headers['cache-control'], 'no-store')
         OBSERVATIONS.append({'case': 'full canonical safe projection/bounded upcoming/no-store', 'safe_complete': source['complete']})
 
+    def test_upcoming_keeps_a_late_bill_and_drops_pay_that_is_switched_off(self):
+        self.app.sql("INSERT INTO bills(label, due_day, amount_cents, variable, source, created_at, updated_at, kind, cadence, next_date, state, active) "
+                     "VALUES('Late rent', 12, 90000, 0, 'manual', 'x', 'x', 'bill', 'monthly', '2030-06-12', 'confirmed', 1)")
+        self.app.sql("INSERT INTO pay_series(source, label, cadence, anchor_date, amount_cents, active, created_at, updated_at) "
+                     "VALUES('hand', 'Old job', 'weekly', '2030-06-16', 50000, 0, 'x', 'x')")
+        rows = self.snapshot(self.grant()['token'])['upcoming']['items']
+        self.assertEqual([(r['label'], r['date'], r['amount_cents']) for r in rows][0], ('Late rent', '2030-06-12', 90000))
+        self.assertNotIn('Old job', [r['label'] for r in rows])
+        OBSERVATIONS.append({'case': 'late bill kept, switched-off pay dropped', 'matched': len(rows)})
+
     def test_revoked_expired_foreign_and_restarted_authority(self):
         grant = self.grant()
         self.snapshot(grant['token'])

@@ -4,7 +4,9 @@
     "costbox-nov": {"merchant": "Costbox", "name": "COSTBOX #0482 TAMPA", "merchant_name": "Costbox", "path": "Food & drink › Groceries", "note": null, "tags": [], "account": "Everyday Checking", "date": "2025-11-03", "amount_cents": -4010},
     "cafe": {"merchant": "Café Luna", "name": "CAFE LUNA", "merchant_name": null, "path": "Food & drink › Coffee", "note": null, "tags": [], "account": "Blue Card", "date": "2026-05-12", "amount_cents": -450},
     "pay": {"merchant": "Northwind Payroll", "name": "NORTHWIND PAYROLL DEP", "merchant_name": null, "path": "Income › Paycheck", "note": null, "tags": [], "account": "Everyday Checking", "date": "2026-01-02", "amount_cents": 212750},
-    "desk": {"merchant": "Barnes & Desk", "name": "BARNES & DESK", "merchant_name": "Barnes & Desk", "path": "Shopping › Home", "note": "order 77127", "tags": ["Work", "Tax 2025"], "account": "Blue Card", "date": "2026-03-20", "amount_cents": -100000}
+    "desk": {"merchant": "Barnes & Desk", "name": "BARNES & DESK", "merchant_name": "Barnes & Desk", "path": "Shopping › Home", "note": "order 77127", "tags": ["Work", "Tax 2025"], "account": "Blue Card", "date": "2026-03-20", "amount_cents": -100000},
+    "joe": {"merchant": "Joe's Diner", "name": "JOE'S DINER", "merchant_name": null, "path": "Food & drink › Dining out", "note": "Ana’s birthday", "tags": [], "account": "Blue Card", "date": "2026-02-08", "amount_cents": -3300},
+    "marks": {"merchant": "CRÈME BRU\u0302LÉE 日本ガ", "name": "SØREN ŁÓDŹ STRAẞE", "merchant_name": null, "path": "Shopping › Other", "note": null, "tags": [], "account": "Épargne", "date": "2026-02-09", "amount_cents": -999}
   },
   "searches": [
     ["127.28", ["costbox"]],
@@ -39,6 +41,14 @@
     ["birthday costbox", ["costbox"]],
     ["blue coffee", ["cafe"]],
     ["luna café", ["cafe"]],
+    ["cafe", ["cafe"]],
+    ["CAFE LUNA coffee", ["cafe"]],
+    ["cafe\u0301", ["cafe"]],
+    ["creme brulee", ["marks"]],
+    ["brûlée crème", ["marks"]],
+    ["soren lodz strasse epargne", ["marks"]],
+    ["日本ガ", ["marks"]],
+    ["日本カ", []],
     ["barnes & desk", ["desk"]],
     ["desk & barnes", ["desk"]],
     ["groceries", ["costbox", "costbox-nov"]],
@@ -48,6 +58,9 @@
     ["nan", []],
     ["99999999999999999999999", []],
     ["$", []],
-    ["&", ["costbox", "costbox-nov", "cafe", "desk"]]
+    ["joe’s", ["joe"]],
+    ["ana's joe's", ["joe"]],
+    ["ANA’S BIRTHDAY", ["joe"]],
+    ["&", ["costbox", "costbox-nov", "cafe", "desk", "joe"]]
   ]
 }

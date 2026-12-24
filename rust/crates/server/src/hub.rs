@@ -86,6 +86,7 @@ impl Hub {
                 .map_err(|e| e.to_string())?;
             hubdb::seed_taxonomy(&hub).map_err(e)?;
             hubdb::seed_starters(&hub).map_err(e)?;
+            hub.execute(crate::writes::transaction::OLD, []).map_err(e)?;
         }
 
         let money = source::Money::open(&cfg.money_db).map_err(|error| hubdb::explain(&cfg.money_db, &error.to_string()))?;

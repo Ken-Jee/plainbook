@@ -216,6 +216,37 @@ CREATE TRIGGER IF NOT EXISTS budget_drop AFTER DELETE ON budgets BEGIN
 END;
 """
 
+# The end of Rust migration 24; `ids_once` makes the tables it needs. tests/test_migrations.py compares the two.
+IDS_LEFT = """
+-- What deleted bills and rules left behind. It is older than the one that has the id now, or no one has the id.
+-- A row dated in the future was made while the clock was wrong and says nothing about that.
+CREATE TEMP TABLE ids_now AS
+  SELECT 'bill' AS kind, id, created_at FROM bills UNION ALL SELECT 'rule', id, created_at FROM rules;
+UPDATE temp.ids_now SET created_at='' WHERE created_at>strftime('%Y-%m-%dT%H:%M:%S+00:00','now');
+CREATE TEMP TABLE ids_left AS
+  SELECT series_key AS ref FROM series_rules UNION ALL SELECT key FROM check_marks
+  UNION ALL SELECT kind||':'||ref FROM folder_members WHERE kind IN ('bill','rule')
+  UNION ALL SELECT target||':'||target_id FROM feedback WHERE target IN ('bill','rule')
+  UNION ALL SELECT json_extract(payload,'$.kind')||':'||json_extract(payload,'$.ref') FROM feedback WHERE target='folder' AND json_valid(payload)
+  UNION ALL SELECT 'bill:'||json_extract(e.value,'$.key') FROM feedback, json_each(CASE WHEN json_valid(before) THEN before END, '$.entries') e
+    WHERE json_extract(e.value,'$.table')='bills';
+UPDATE series_rules SET undone_at=strftime('%Y-%m-%dT%H:%M:%S+00:00','now') WHERE undone_at IS NULL AND series_key GLOB 'bill:[0-9]*'
+  AND NOT EXISTS(SELECT 1 FROM temp.ids_now n WHERE n.kind||':'||n.id=series_key AND n.created_at<=series_rules.created_at);
+DELETE FROM check_marks WHERE key GLOB 'bill:[0-9]*'
+  AND NOT EXISTS(SELECT 1 FROM temp.ids_now n WHERE n.kind||':'||n.id=key AND n.created_at<=check_marks.updated_at);
+-- A link to a deleted one stays: it brings nothing, and the Undo of a folder change needs the folder as it was.
+DELETE FROM folder_members WHERE kind IN ('bill','rule')
+  AND EXISTS(SELECT 1 FROM temp.ids_now n WHERE n.kind||':'||n.id=folder_members.kind||':'||ref AND n.created_at>folder_members.created_at);
+-- The next ids start after every id that was ever named, also when the last ones were deleted before this upgrade.
+DELETE FROM sqlite_sequence WHERE name IN ('bills','rules');
+INSERT INTO sqlite_sequence(name, seq) SELECT kind||'s', max(id) FROM (
+  SELECT 'bill' AS kind, 0 AS id UNION ALL SELECT 'rule', 0 UNION ALL SELECT kind, id FROM temp.ids_now UNION ALL
+  SELECT substr(ref,1,4), CAST(substr(ref,6) AS INTEGER) FROM temp.ids_left
+    WHERE (ref GLOB 'bill:[0-9]*' OR ref GLOB 'rule:[0-9]*') AND length(ref)<15) GROUP BY kind;
+DROP TABLE temp.ids_now;
+DROP TABLE temp.ids_left;
+"""
+
 HEAD = max(v for v, _, _ in MIGRATIONS)
 BY_VERSION = {v: (name, sql) for v, name, sql in MIGRATIONS}
 
@@ -293,6 +324,27 @@ def pending(conn: sqlite3.Connection, migrations_list: list[tuple[int, str, str]
     return [(v, n) for v, n, _ in (MIGRATIONS if migrations_list is None else migrations_list) if v not in done]
 
 
+def ids_once(conn: sqlite3.Connection) -> None:
+    """An id is used once: a new bill, goal or rule must never get what was saved about a deleted one."""
+    old = [(t, sql) for t in ("bills", "goals", "rules") for sql, in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=? AND sql NOT LIKE '%AUTOINCREMENT%'", (t,))]
+    if not old:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for table, sql in old:
+            conn.execute(sql.replace(table, f"{table}_new", 1).replace("id INTEGER PRIMARY KEY", "id INTEGER PRIMARY KEY AUTOINCREMENT", 1))
+            conn.execute(f"INSERT INTO {table}_new SELECT * FROM {table}")
+            conn.execute(f"DROP TABLE {table}")
+            conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+        for stmt in statements(IDS_LEFT):
+            conn.execute(stmt)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def apply(conn: sqlite3.Connection, target: int | None = None,
           migrations_list: list[tuple[int, str, str]] | None = None) -> list[int]:
     plan = MIGRATIONS if migrations_list is None else migrations_list
@@ -324,7 +376,18 @@ def apply(conn: sqlite3.Connection, target: int | None = None,
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+    if target is None and version(conn) == 15:
+        ids_once(conn)
     return ran
+
+
+class Store(sqlite3.Connection):
+    """While joined, a step's own transaction is a part of the one that is open."""
+    joined = False
+    PART = {"BEGIN IMMEDIATE": "SAVEPOINT part", "COMMIT": "RELEASE part", "ROLLBACK": "ROLLBACK TO part"}
+
+    def execute(self, sql, *args):
+        return super().execute(self.PART.get(sql, sql) if self.joined else sql, *args)
 
 
 def open_store(path: Path) -> sqlite3.Connection:
@@ -335,7 +398,7 @@ def open_store(path: Path) -> sqlite3.Connection:
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     os.close(fd)
     os.chmod(path, 0o600)
-    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False, factory=Store)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")

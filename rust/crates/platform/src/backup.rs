@@ -881,6 +881,8 @@ pub fn restore_paths(
         for name in STORES {
             let old = aside.join(name);
             if old.exists() {
+                // A write that was cut off is undone in the copy. The original stays as it is until the swap.
+                hub_store::source::mend(&old);
                 let db = Connection::open_with_flags(&old, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .map_err(|e| e.to_string())?;
                 let integrity: String = db

@@ -14,10 +14,11 @@ const BUCKET_COLOR = { bills: "var(--c-rent)", essentials: "var(--c-groceries)",
 const fmt = {
   money(cents, o = {}) {
     if (cents == null) return "—";
-    const neg = cents < 0, v = Math.abs(cents) / 100;
+    const v = Math.abs(cents) / 100;
     const showCents = o.cents === true || (o.cents !== false && v < 1000 && !o.round);
+    if (!showCents && v < 0.5) return "$0";  // a rounded zero has no sign
     const s = v.toLocaleString("en-US", { minimumFractionDigits: showCents ? 2 : 0, maximumFractionDigits: showCents ? 2 : 0 });
-    return (neg ? MINUS : o.plus && cents > 0 ? "+" : "") + "$" + s;
+    return (cents < 0 ? MINUS : o.plus && cents > 0 ? "+" : "") + "$" + s;
   },
   date(iso, o = {}) {
     if (!iso) return "";
@@ -270,18 +271,55 @@ function purgeLocal() {
 }
 
 
-async function api(method, path, body) {
+// A sign-in proxy in front of Plainbook whose own session ran out answers with its page, or sends the request to another site.
+// A page from a server that is starting, overloaded or refuses a large file is an ordinary error.
+const signInPage = (res) => res.type === "opaqueredirect" || res.status < 500 && ![413, 429].includes(res.status) && /text\/html/i.test(res.headers.get("content-type") || "")
+  || (res.status === 401 && !/json/i.test(res.headers.get("content-type") || ""));
+function proxyError() {
+  state.offline = false; renderAsOf();
+  return Object.assign(new Error("A sign-in page answered instead of Plainbook. Reload to sign in again."), { name: "ProxyError" });
+}
+async function whyNoAnswer() {
+  try {
+    const res = await fetch("/api/session", { redirect: "manual", cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000) });
+    return signInPage(res) ? "proxy" : "offline";
+  } catch { return "offline"; }
+}
+// One random key for each form that adds something, the same on every try until the server has answered: when only the
+// answer was lost, pressing Save again adds nothing twice. crypto.randomUUID is missing on a plain http address.
+const KEYS = new WeakMap();
+const keyOf = (form) => KEYS.get(form) || KEYS.set(form, [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("")).get(form);
+// `form` is the open form, or the button that saves; it can't be pressed again while it saves.
+async function api(method, path, body, form) {
+  if (!form) return send(method, path, body);
+  const save = form.matches("form") ? form.querySelector("[type=submit]") : form, held = document.activeElement === save;
+  save.disabled = true;
+  let out;
+  try {
+    out = await send(method, path, body, method === "POST" ? { "Idempotency-Key": keyOf(form) } : {});
+    return out;
+  } finally {
+    if (out && !out.error) KEYS.delete(form);
+    else { save.disabled = false; if (held) save.focus({ preventScroll: true }); }
+  }
+}
+// Only what was changed in an open form is sent: what was changed meanwhile in another tab or on the phone stays.
+// `was` is what is stored, not what the form shows, where a control may be unable to show it: a linked account that is no longer offered.
+const changes = (was, now) => Object.fromEntries(Object.entries(now).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(was[k])));
+async function send(method, path, body, headers = {}) {
   let res;
   try {
-    res = await window.mhSessionFetch(path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined, credentials: "same-origin" });
+    res = await window.mhSessionFetch(path, { method, headers: body ? { "Content-Type": "application/json", ...headers } : headers, body: body ? JSON.stringify(body) : undefined, credentials: "same-origin" });
   } catch (e) {
     if (e.name === "SessionRequestError") throw e;
+    if (await whyNoAnswer() === "proxy") throw proxyError();
     state.offline = true; renderAsOf(); throw new Error("offline");
   }
   state.offline = false;
+  if (signInPage(res)) throw proxyError();
   if (res.status === 401) { purgeLocal(); showLogin(); throw new Error("unauthorized"); }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok && res.status !== 409) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok && res.status !== 409) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 const get = (p) => api("GET", p);
@@ -396,7 +434,7 @@ function renderAsOf() {
   if (state.offline) { cls = "offline"; text = m ? `offline · as of ${fmt.time(m.as_of)}` : "offline"; }
   else if (!m) { text = "…"; }
   else if (busy) { cls = "busy"; text = sy.state === "syncing" ? "syncing…" : "sync requested"; }
-  else if (m.error || m.sync_ok === false || (sy && sy.state === "failed" && !m.as_of)) { cls = "error"; text = `sync problem · ${fmt.age(m.age_hours)}`; }
+  else if (m.error || m.sync_ok === false || m.failing_banks?.length || (sy && sy.state === "failed" && !m.as_of)) { cls = "error"; text = `sync problem · ${fmt.age(m.age_hours)}`; }
   else if (m.stale) { cls = "stale"; text = `as of ${asofShort(m.as_of)}`; }
   else { text = `as of ${asofShort(m.as_of)}`; }
   el.className = "asof " + cls; $(".asof-text", el).textContent = text;
@@ -522,8 +560,8 @@ function dateLine(points, o = {}) {
     labelFn: multiYear ? (p) => fmt.month(p.date.slice(0, 7), { short: true }) : null }));
 }
 
-async function feedback(body, returnTxn) {
-  const r = await api("POST", "/api/feedback", body);
+async function feedback(body, returnTxn, form) {
+  const r = await api("POST", "/api/feedback", body, form);
   closeSheet(); accountsCache = null; folderDirty();
   if (r.error && r.id == null) { toast(r.error); await route(); return r; }
   await route();
@@ -629,17 +667,18 @@ async function route() {
     if (e.message === "unauthorized") return;
     if (state.loading !== token) return;
     document.body.classList.remove("nw-page");
-    showFailed(e.message === "offline" ? "You're offline. Reconnect to see this page." : "Something went wrong: " + e.message, PAGE_NAMES[state.route.tab] || $(`.tabs [data-tab="${activeTab}"]`).textContent.trim());
+    showFailed(e, "this page", PAGE_NAMES[state.route.tab] || $(`.tabs [data-tab="${activeTab}"]`).textContent.trim());
   }
 }
 const PAGE_NAMES = { networth: "Net worth", checks: "Check these", connections: "Connections", receipts: "Receipts", receipt: "Receipt", categories: "Categories", category: "Category", merchant: "Merchant", account: "Account", folder: "Folder" };
 // In place of a page that did not load: say why, name the page, and put the focus on Try again.
-function showFailed(why, name) {
-  $("#view").innerHTML = `<div class="empty"><span role="alert">${esc(why)}</span><br><button class="btn" data-act="reload">Try again</button></div>`;
+function showFailed(e, what, name) {
+  const proxy = e.name === "ProxyError", why = proxy ? e.message : e.message === "offline" ? `You're offline. Reconnect to see ${what}.` : "Something went wrong: " + e.message;
+  $("#view").innerHTML = `<div class="empty"><span role="alert">${esc(why)}</span><br><button class="btn" data-act="${proxy ? "reload-page" : "reload"}">${proxy ? "Reload" : "Try again"}</button></div>`;
   state.lastRendered = "failed"; state.lastPage = null;  // the next page that loads is a new one
   document.title = `${name} · Plainbook`; $("#said").textContent = "";
   pinTitle($("#view"));
-  if (!$("#sheet-root").innerHTML) $("#view [data-act=reload]").focus({ preventScroll: true });
+  if (!$("#sheet-root").innerHTML) $("#view .btn").focus({ preventScroll: true });
 }
 const back = (href, label) => `<a class="back" href="${esc(href)}">‹ ${esc(label)}</a>`;
 
@@ -838,7 +877,9 @@ const acctOpen = (r) => r.list.length ? `<details class="db-acct" data-k="${r.k}
 function syncLine(m) {
   const sy = m.sync || {}, busy = sy.state === "syncing" || sy.state === "requested";
   const when = busy ? "Syncing now" : m.age_hours == null ? "Not synced yet" : fmt.age(m.age_hours).replace(" h ago", m.age_hours < 1.5 ? " hour ago" : " hours ago");
-  return `<div class="db-sync" data-k="sync">${icon("repeat")}<span>${esc(when)}</span></div>`;  // Resync lives in one place: Settings › Sync and checks
+  const failing = m.failing_banks || [];
+  const bad = failing.length ? ` · <a class="warn" href="#/connections">${failing.length > 1 ? `${failing.length} banks need` : `${esc(failing[0])} needs`} attention</a>` : "";
+  return `<div class="db-sync" data-k="sync">${icon("repeat")}<span>${esc(when)}${bad}</span></div>`;  // Resync lives in one place: Settings › Sync and checks
 }
 function upStrip(rec) {
   const today = state.today, days = (iso) => Math.round((new Date(iso + "T12:00:00") - new Date(today + "T12:00:00")) / 86400000);
@@ -862,6 +903,7 @@ const dbTxn = (t) => spRow({ attrs: `data-sheet="txn" data-id="${esc(t.id)}" ${t
 async function home(q = {}) {
   const since = store.get("mh-opened");
   const rl = receiptsOn() ? get("/api/receipts").catch(() => null) : null;
+  accountsCache = null;  // the balances listed below come from the same sync as the figures above
   const [d, accts, rec, tx, plan] = await Promise.all([get("/api/home" + (since ? "?since=" + encodeURIComponent(since) : "")), getAccounts(),
     get("/api/recurring"), get("/api/transactions?limit=5"), get("/api/planner").catch((e) => { if (e.message === "unauthorized") throw e; return null; })]);
   if (plan) PLAN.data = plan;
@@ -983,12 +1025,14 @@ function txnFoot() {
   return `<div class="tfoot" data-foot><span>${lead}</span><b>${esc(fmt.money(s.spent_cents, { cents: true }))} spent${s.income_cents ? ` · <span class="pos">${esc(fmt.money(s.income_cents, { cents: true, plus: true }))}</span> income` : ""}</b></div>
     ${ACT.next != null ? `<div class="more"><button type="button" class="btn outline" data-act="more">Show more</button></div>` : ""}`;
 }
-const txnState = (t) => meta(t.superseded_by ? "Replaced by posted charge · not counted" : t.pending ? "Pending" : "", !t.confirmed && t.spend ? (t.entry ? "Suggested" : "Unconfirmed") : "", t.split_of ? "Split" : "");
+// A transfer is never counted, so one dated ahead is only upcoming.
+const upcomingText = (t) => t.role !== "upcoming" ? "" : CATS.role[t.category] === "transfer" ? "Upcoming" : "Upcoming · not counted yet";
+const txnState = (t) => meta(t.superseded_by ? "Replaced by posted charge · not counted" : upcomingText(t) || (t.pending ? "Pending" : ""), !t.confirmed && t.spend ? (t.entry ? "Suggested" : "Unconfirmed") : "", t.split_of ? "Split" : "");
 const txnAmt = (t) => esc(fmt.money(t.amount_cents, { cents: true, plus: true }));
 function txnList(items, o = {}) {
   return `<div class="card list compact">${items.map((t) => lrow({ attrs: `data-sheet="txn" data-id="${esc(t.id)}" ${teachAttrs("txn", t.id)}`, lead: rowLead(t), eb: esc(CATS.label[t.category] || t.category),
     t: o.byMerchant ? esc(t.merchant) : esc(fmt.date(t.date, { year: t.date.slice(0, 4) !== state.today.slice(0, 4) })),
-    s: o.byMerchant ? meta(esc(fmt.date(t.date, { short: true })), txnState(t), t.spend === false ? "not counted" : "") : meta(o.merchant ? "" : esc(t.merchant), txnState(t), t.note ? esc(t.note) : ""), amt: txnAmt(t), amtCls: t.amount_cents > 0 && t.role === "income" ? "pos" : "" })).join("")}</div>`;
+    s: o.byMerchant ? meta(esc(fmt.date(t.date, { short: true })), txnState(t), t.spend === false && t.role !== "upcoming" ? "not counted" : "") : meta(o.merchant ? "" : esc(t.merchant), txnState(t), t.note ? esc(t.note) : ""), amt: txnAmt(t), amtCls: t.amount_cents > 0 && t.role === "income" ? "pos" : "" })).join("")}</div>`;
 }
 // Long transaction lists render a page at a time: 50 rows, then "Show more" adds 50 from what's loaded.
 const PAGE_N = 50, PAGED = {};
@@ -1204,7 +1248,7 @@ async function spend(q) {
     const byDate = weekByDate(), sorted = byDate ? weekRows : [...weekRows].sort((a, b) => a.amount_cents - b.amount_cents);
     const sum = -sorted.reduce((a, t) => a + t.amount_cents, 0);
     below = `<div class="sp-seg" role="group" aria-label="Order"><button type="button" data-act="sp-week" data-sort="amount" aria-pressed="${!byDate}">By amount</button><button type="button" data-act="sp-week" data-sort="date" aria-pressed="${byDate}">By date</button></div>
-      ${sorted.length ? `<div class="list">${sorted.slice(0, 12).map(spTxn).join("")}</div><a class="sp-foot" href="#/transactions?${esc(rq())}"><span>${nOf(sorted.length, "charge", "charges")}${sorted.length > 12 ? " · 12 shown" : ""}${p.row_count > p.rows.length ? ` of ${p.row_count}` : ""}</span><b>${esc(fmt.money(sum, { cents: true }))}</b></a>`
+      ${sorted.length ? `<div class="list">${sorted.slice(0, 12).map(spTxn).join("")}</div><a class="sp-foot" href="#/transactions?${esc(rq())}"><span>${nOf(sorted.length, "charge", "charges")}${sorted.length > 12 ? " · 12 shown" : ""}</span><b>${esc(fmt.money(sum, { cents: true }))}</b></a>`
         : `<div class="empty">No charges this week yet</div>`}`;
   } else {
     below = list.length ? `<div class="list">${list.map((b) => {
@@ -1346,7 +1390,7 @@ async function category(q) {
           ${kpi("Charges", String(stats.count), { k: "count" })}
         </div>`, !!q.open, ["chart", catColor(n.id)])}
       ${kids ? disc("Split", `${d.kids.length} subcategories${bars ? " · " + PERIOD_NOUN[bars.period] : ""}`, kids, false, ["chart", "var(--c-utilities)"]) : ""}
-      ${top ? disc("Top merchants", `${d.top_merchants.length}`, top, false, ["bag", "var(--c-shopping)"]) : ""}
+      ${top ? disc("Top merchants", `${d.top_merchants.length} · all time`, top, false, ["bag", "var(--c-shopping)"]) : ""}
       ${disc("More", "rename, move, plan", `<div class="kv"><span>Last full month</span><span>${n.last_full_cents != null ? esc(money0(n.last_full_cents)) : "—"}</span></div><div class="btn-row"><button class="btn" data-sheet="node-edit" data-id="${esc(n.id)}">Rename or move</button><button class="btn" data-sheet="category" data-cat="${esc(n.id)}" data-month="${state.today.slice(0, 7)}">Plan amount</button></div>`, false, ["tag", "var(--c-personal)"])}
     </div>`;
   return html;
@@ -1453,8 +1497,8 @@ async function folder(q) {
   const html = spHead("folders") + lens + body;
   return html;
 }
-async function folderFb(body) {
-  const r = await api("POST", "/api/feedback", { target: "folder", ...body });
+async function folderFb(body, form) {
+  const r = await api("POST", "/api/feedback", { target: "folder", ...body }, form);
   folderDirty();
   if (r.error && r.id == null) { toast(r.error); return null; }
   closeSheet();
@@ -1493,7 +1537,7 @@ async function openFolderPicker(o) {
     remember: (slug) => { FOLDER_RECENT.splice(0, FOLDER_RECENT.length, slug, ...FOLDER_RECENT.filter((x) => x !== slug).slice(0, 5)); store.set("mh-folder-recent", FOLDER_RECENT); },
     onPick: add,
     onCreate: async (name) => {
-      const r = await api("POST", "/api/feedback", { target: "folder", action: "create", name });
+      const r = await api("POST", "/api/feedback", { target: "folder", action: "create", name }, sheet);
       folderDirty();
       if (r.error && r.id == null) { toast(r.error); return; }
       FOLDER_RECENT.unshift(r.folder.slug); store.set("mh-folder-recent", FOLDER_RECENT.slice(0, 6));
@@ -1513,7 +1557,7 @@ function newFolderSheet() {
       e.preventDefault();
       const name = inp.value.trim(); if (!name) return;
       try {
-        const r = await folderFb({ action: "create", name });
+        const r = await folderFb({ action: "create", name }, e.target);
         if (!r) return;
         state.folder = null;
         location.hash = `#/folder?id=${encodeURIComponent(r.folder.slug)}`;
@@ -1555,7 +1599,7 @@ async function merchant(q) {
   const unconfirmed = !d.confirmed;
   const cadence = s ? meta(s.cadence, s.variable ? "amount varies" : "fixed amount", s.due_day ? `due around the ${ordinal(s.due_day)}` : "") : "";
   const next = s && s.next_expected && !["cancelled", "notbill"].includes(s.status) ? fmt.rel(s.next_expected) : "";
-  const pc = s && s.price_change;
+  const pc = s && s.price_change, soon = d.transactions.filter((t) => t.role === "upcoming").length;
   const html = `${band(esc(d.meta.label || d.merchant), { back: back(isSeries ? "#/recurring" : "#/transactions", isSeries ? "Bills" : "Activity"), eyebrow: esc(kindLabel) })}
     <div class="card hero-card"><div class="hero-label">${pill(d.category, { path: true })}${statusWord ? `<span>· ${esc(statusWord)}</span>` : ""}${info("About " + (d.meta.label || d.merchant), [d.meta.what ? "Most likely: " + d.meta.what + "." : "", cadence ? cadence + "." : "", pc ? `Price changed: ${fmt.money(pc.from_cents)} → ${fmt.money(pc.to_cents)}.` : "", unconfirmed ? "Its category is a guess you haven't confirmed yet." : "", st.basis])}</div>
       ${s ? `<div class="hero">${esc(fmt.money(s.kind === "income" ? s.typical_cents : -s.typical_cents, { plus: true }))}<span class="unit"> typical</span></div>` : `<div class="hero">${esc(money0(st.all_time_cents))}<span class="unit"> all time</span></div>`}
@@ -1566,7 +1610,7 @@ async function merchant(q) {
       ${kpi("This year", esc(money0(st.this_year_cents)), { k: "year" })}
       ${kpi("All time", esc(money0(st.all_time_cents)), { k: "all" })}
       ${kpi("Average", esc(fmt.money(st.avg_cents)), { k: "avg" })}
-      ${kpi("Charges", String(st.count), { k: "count" })}
+      ${kpi("Charges", String(st.count), { k: "count", sub: soon ? `${soon} upcoming` : "" })}
     </div>
     <div class="card list quiet-list">
       ${disc("Details and bank text", "min, max, bank text", `<div class="kv"><span>Min · max</span><span>${esc(fmt.money(st.min_cents))} · ${esc(fmt.money(st.max_cents))}</span></div>${cadence ? `<div class="kv"><span>Pattern</span><span>${esc(cadence)}</span></div>` : ""}${pc ? `<div class="kv"><span>Price changed</span><span>${esc(fmt.money(pc.from_cents))} → ${esc(fmt.money(pc.to_cents))}</span></div>` : ""}${b ? `<div class="kv"><span>On your list as</span><span>${esc(b.label)}</span></div>${b.amount_cents ? `<div class="kv"><span>List amount</span><span>${esc(pricedAmount(b.amount_cents))}${b.due_day ? ` · day ${b.due_day}` : ""}</span></div>` : ""}${b.note_auto ? `<p class="cap basis">${esc(b.note_auto)}</p>` : ""}` : ""}${basisLine(st.basis)}${basisLine(d.basis.monthly)}${d.raw_names && d.raw_names.length ? `<p class="cap basis">Bank text: ${d.raw_names.map(esc).join(" · ")}</p>` : ""}`, false, ["info", "var(--c-utilities)"])}
@@ -1764,8 +1808,10 @@ async function rerender() {
   await route();
   const c = $(".pcols"); if (c) c.scrollLeft = x;
 }
-async function postRule(body) {
-  const r = await api("POST", "/api/series-rules", body);
+// `holder` keeps the key of one change until its answer is here: the button pressed, or an object for a field of the edit form.
+async function postRule(body, holder = {}) {
+  const r = await send("POST", "/api/series-rules", body, { "Idempotency-Key": keyOf(holder) });
+  KEYS.delete(holder);
   return r.rule.id;
 }
 async function undoRules(ids) { for (const id of [...ids].reverse()) await api("POST", `/api/series-rules/${id}/undo`, {}); }
@@ -1839,7 +1885,7 @@ async function pickRefresh(root) {
 }
 async function savePicks() {
   const o = PICK.offer; if (!o) return;
-  await api("POST", "/api/pay-series", { match_key: o.merchant_key, picks: [...PICK.ids], ...(PICK.cad ? { cadence: PICK.cad } : {}) });
+  await api("POST", "/api/pay-series", { match_key: o.merchant_key, picks: [...PICK.ids], ...(PICK.cad ? { cadence: PICK.cad } : {}) }, $("#pick-save"));
   closeSheet(); toast("Paycheck added"); await rerender();
 }
 const amountHelp = "Enter a US dollar amount like 1234.56 or 1,234.56.";
@@ -1857,7 +1903,7 @@ async function savePay(form) {
   if (!form.date.value || !(cents > 0)) { toast("Enter a date and an amount"); return; }
   const body = { label: "Paycheck", cadence: cad, amount_cents: cents };
   if (cad === "semimonthly") body.days = [15, 31]; else body.anchor_date = form.date.value;
-  await api("POST", "/api/pay-series", body);
+  await api("POST", "/api/pay-series", body, form);
   closeSheet(); toast("Paycheck added"); await rerender();
 }
 
@@ -1928,17 +1974,22 @@ async function editSheet(t) {
     </form>`;
   openSheet(main, (root) => {
     const form = $("[data-edit-form]", root);
+    const keys = { amount: {}, cadence: {}, day: {}, skip: {} }, half = [];  // `half`: saved, but a later part was not
+    const takeBack = async () => { await undoRules(half); half.length = 0; };
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const save = $("[data-k=save]", form); if (!save || save.disabled) return;
       const scope = $("[data-scope][aria-checked=true]", form).dataset.scope;
       const from = scope === "forward" ? (form.from.value || orig) : orig;
       const v = dollarCents(form.amt.value), ids = [];
       if (v === null && (cents !== null || form.amt.value !== "")) return toast(amountHelp);
+      save.disabled = true;
       try {
-        if (v !== null && v !== cents) ids.push(await postRule({ series_key: key, field: "amount", scope, from_date: from, value: v }));
-        if (form.cad.value) ids.push(await postRule({ series_key: key, field: "cadence", scope: "forward", from_date: from, value: form.cad.value }));
-        if (form.date.value && form.date.value !== d.date) ids.push(await postRule({ series_key: key, field: "day", scope, from_date: orig, value: form.date.value }));
-      } catch (err) { if (ids.length) await undoRules(ids); toast(err.message); return; }
+        await takeBack();
+        if (v !== null && v !== cents) ids.push(await postRule({ series_key: key, field: "amount", scope, from_date: from, value: v }, keys.amount));
+        if (form.cad.value) ids.push(await postRule({ series_key: key, field: "cadence", scope: "forward", from_date: from, value: form.cad.value }, keys.cadence));
+        if (form.date.value && form.date.value !== d.date) ids.push(await postRule({ series_key: key, field: "day", scope, from_date: orig, value: form.date.value }, keys.day));
+      } catch (err) { half.push(...ids); await takeBack().catch(() => { }); save.disabled = false; save.focus(); toast(err.message); return; }
       if (!ids.length) { closeSheet(); return; }
       await saved(ids);
     });
@@ -1952,7 +2003,7 @@ async function editSheet(t) {
     form.addEventListener("click", async (e) => {
       if (e.target.closest("[data-act=e-skip]")) {
         e.target.closest("button").disabled = true;
-        try { await saved([await postRule({ series_key: key, field: "skip", scope: "one", from_date: orig })]); } catch (err) { e.target.closest("button").disabled = false; toast(err.message); }
+        try { await saved([await postRule({ series_key: key, field: "skip", scope: "one", from_date: orig }, keys.skip)]); } catch (err) { e.target.closest("button").disabled = false; toast(err.message); }
         return;
       }
       const s = e.target.closest("[data-scope]");
@@ -1963,8 +2014,8 @@ async function editSheet(t) {
     const amt = form.amt; amt.focus(); amt.select();
   });
 }
-async function movePaycheck(key, orig, value, msg) {
-  const id = await postRule({ series_key: key, field: "paycheck", scope: "one", from_date: orig, value });
+async function movePaycheck(key, orig, value, msg, button) {
+  const id = await postRule({ series_key: key, field: "paycheck", scope: "one", from_date: orig, value }, button);
   closeSheet(); ruleToast(msg, [id]); await rerender();
 }
 
@@ -2118,12 +2169,20 @@ async function accounts(q = {}) {
   });
   const cutoff = new Date(state.today + "T00:00:00Z");
   cutoff.setUTCMonth(cutoff.getUTCMonth() - ({"1m": 1, "3m": 3, "6m": 6, "1y": 12}[period] || 1200));
+  if (cutoff.getUTCDate() !== +state.today.slice(8, 10)) cutoff.setUTCDate(0);  // a month before Dec 31 is Nov 30, not Dec 1
   const saved = d.valuation_snapshots.filter(s => period === "all" || s.date >= cutoff.toISOString().slice(0, 10)).sort((a, b) => a.date.localeCompare(b.date));
   const earlier = saved.filter(s => s.date < state.today);
   const history = saved.filter(s => s.date < state.today).map(s => ({date: s.date, cents: s.valuation.net_worth[field]}));
   history.push({date: state.today, cents: nw[field]});
-  const delta = earlier.length ? nw[field] - earlier[0].valuation.net_worth[field] : null;
-  const change = delta == null ? "" : `${Math.round(Math.abs(delta) / 100) === 0 ? "No change" : `${delta < 0 ? "↓" : "↑"} ${esc(money0(Math.abs(delta)))}`} since ${esc(fmt.date(earlier[0].date, {short: true}))}`;
+  // A saved total that left out other accounts, or read a card or loan as money you had, says nothing about a change.
+  // An account that came after the save was not left out of it.
+  const left = (n, known) => (n.excluded_account_ids || []).filter(id => known.has(id)).sort().join();
+  const owed = new Set(d.accounts.filter(a => a.owed_unsigned).map(a => a.account_id));
+  const comparable = (s, known = new Set([...s.valuation.accounts.map(a => a.account_id), ...(s.valuation.net_worth.excluded_account_ids || [])])) => left(s.valuation.net_worth, known) === left(nw, known)
+    && !s.valuation.accounts.some(a => owed.has(a.account_id) && ["credit", "loan"].includes(a.type) && a.current_cents < 0);
+  const from = earlier.find(s => comparable(s)), skipped = earlier.some(s => !comparable(s));
+  const delta = from ? nw[field] - from.valuation.net_worth[field] : null;
+  const change = delta == null ? "" : `${Math.round(Math.abs(delta) / 100) === 0 ? "No change" : `${delta < 0 ? "↓" : "↑"} ${esc(money0(Math.abs(delta)))}`} since ${esc(fmt.date(from.date, {short: true}))}`;
   const estimate = nwEstimate(d.net_worth_history, period === "1m" ? 31 : 90);
   const compactMoney = c => new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 1}).format(c / 100);
   const line = (points, label) => dateLine(points, { label, format: money0, formatAxis: compactMoney, height: 100, axisLeft: true, compact: true, endpoint: true });
@@ -2151,15 +2210,17 @@ async function accounts(q = {}) {
       if (group) group[1].push({kind, ...a}); else shownGroups.push([label, [{kind, ...a}]]);
     }
   }
+  const twice = (a) => (d.same_accounts || []).filter((s) => !a.kind && s.account_ids[1] === a.account_id)
+    .map((s) => `<p class="cap nw-incomplete" data-k="same-account">Two accounts ending in ${esc(s.last4)} may be the same one: ${s.names.map((n) => `“${esc(n)}”`).join(" and ")}. Both are counted.</p>`).join("");
   const groupHtml = ([label, list]) => `${eyebrowRow(esc(label), list.every(a => !a.kind && a.valuation_bucket === "unclassified") ? "Not counted" : sumLine(esc(money0(list.reduce((t, a) => t + (a.counted === false ? 0 : a.current_cents ?? a.balance_cents ?? 0), 0))) + (list.some(a => !a.kind && a.current_cents == null) ? " known" : "")))}
-      <section class="card list mo-accts nw-manual" data-group="${esc(label)}">${list.map(groupRow).join("")}</section>`;
+      <section class="card list mo-accts nw-manual" data-group="${esc(label)}">${list.map(groupRow).join("")}</section>${list.map(twice).join("")}`;
   const section = (key, title, cents, list) => `<div class="nw-sec" data-k="${key}"><h2 class="t-headline">${title}</h2><span class="t-amount">${esc(money0(cents))}</span></div>${list.map(groupHtml).join("")}`;
   const counted = (g) => g[0] !== "Needs account type";
   const assetGroups = shownGroups.filter((g) => counted(g) && side(g) === "asset"), debtGroups = shownGroups.filter((g) => counted(g) && side(g) === "debt");
   const otherGroups = shownGroups.filter(([label]) => label === "Needs account type");
   const groupRow = a => a.kind ? valuationRow(esc(a.name), a.counted === false ? `Manual ${esc(money0(a.balance_cents))} · counted in ${esc(a.linked_account_name)}` : `Manual · ${esc(fmt.date(a.balance_as_of))}`, `data-sheet="manual-edit" data-kind="${a.kind}" data-id="${a.id}"`, esc(money0(a.counted === false ? 0 : a.balance_cents))) : row(a);
   const html = `${band("Net worth", { nav: true, left: `<a class="nav-back" href="#/more" aria-label="Back to More">${icon("chev-l")}</a>`, right: `<button class="info" data-sheet="valuation-add" aria-label="Add asset or debt">${icon("plus")}</button>` })}<div class="card hero-card nw-hero"><div class="hero-label"><span>Net worth</span><span class="nw-history-label">${change}</span>${nwInfo}</div><div class="hero">${esc(money0(nw[field]))}</div>${periods}
-      ${excludedHere.length ? '<p class="cap nw-incomplete" data-k="valuation-incomplete">Incomplete · known total</p>' : ""}${history.length > 1 ? line(history, "Saved snapshots and current total; no backfill") : estimate.length > 1 ? `<p class="cap nw-incomplete" data-k="nw-estimated">${NW_ESTIMATE}</p>${line(estimate, NW_ESTIMATE_ARIA)}` : `<div class="nw-history-empty">Not enough history yet to draw a line.</div>`}</div>
+      ${excludedHere.length ? '<p class="cap nw-incomplete" data-k="valuation-incomplete">Incomplete · known total</p>' : ""}${skipped ? '<p class="cap nw-incomplete" data-k="snapshots-differ">Some saved totals left out an account or counted a debt as money you had. They stay as saved and are not compared.</p>' : ""}${history.length > 1 ? line(history, "Saved snapshots and current total; no backfill") : estimate.length > 1 ? `<p class="cap nw-incomplete" data-k="nw-estimated">${NW_ESTIMATE}</p>${line(estimate, NW_ESTIMATE_ARIA)}` : `<div class="nw-history-empty">Not enough history yet to draw a line.</div>`}</div>
     ${shownGroups.length ? `${section("nw-assets", "Assets", nw.assets_cents, assetGroups)}${section("nw-debt", "Debt", nw.liabilities_cents, debtGroups)}
     ${d.utilization.pct != null ? `<section class="card nw-utilization">${eyebrowRow("Credit utilization", sumLine(`${d.utilization.pct}%`))}${meter(d.utilization.pct, 100, {label: "Aggregate credit utilization", ticks: [10,30]})}<p class="cap">Targets 10% / 30% · excludes cards with unknown balances or limits</p><p class="nw-paydown">Pay ${esc(fmt.money(Math.max(0, d.utilization.balance_cents - Math.floor(d.utilization.limit_cents * .3))))} to reach 30%</p></section>` : ""}
     ${otherGroups.map(groupHtml).join("")}` : `${eyebrowRow("Accounts", `<a href="#/connections">Add account</a>`)}<section class="card"><div class="empty">No accounts yet</div></section>`}
@@ -2481,7 +2542,7 @@ function fileSheet(s = { phase: "pick" }) {
   if (s.phase === "pick") {
     const nicknames = (state.conn?.institutions || []).filter(i => i.name === "Imported statement")
       .flatMap(i => i.accounts.filter(a => a.name && !a.as_of).map(a => a.name));
-    body = `${head("Upload a bank file", "CSV, OFX or QFX")}<form id="bf-form"><div class="field"><label for="bf-file">Bank file</label><input id="bf-file" type="file" accept=".csv,.ofx,.qfx,text/csv" required></div>
+    body = `${head("Upload a bank file", "CSV, OFX or QFX")}<form id="bf-form"><div class="field"><label for="bf-file">Bank file</label><input id="bf-file" type="file" required></div>
       <div class="field"><label for="bf-account">Account nickname (required for CSV)</label><input id="bf-account" list="bf-nicknames" maxlength="80" pattern=".*\\S.*" autocomplete="off" aria-describedby="bf-account-help">
       <datalist id="bf-nicknames">${nicknames.map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>
       <p class="cap" id="bf-account-help">Use the same nickname for each file from this account. Pick a different one for each account. Leave out account numbers. OFX and QFX use the account in the file when present.</p></div>
@@ -2955,7 +3016,7 @@ async function receiptPage(q) {
   if (!action && st === "duplicate" && r.duplicate_of) action = actionCard(`data-href="#/receipt?id=${esc(r.duplicate_of)}"`, "Duplicate", `Same as receipt #${esc(r.duplicate_of)}`, "receipt");
   let split = "";
   if (ch && ch.state === "linked") {
-    const parts = (ch.parts || []).length ? ch.parts.map((p) => ({ category: p.category, cents: Math.abs(p.amount_cents) }))
+    const parts = (ch.parts || []).length ? ch.parts.map((p) => ({ category: p.category, cents: ch.amount_cents < 0 ? -p.amount_cents : p.amount_cents }))
       : ch.category ? [{ category: ch.category, cents: Math.abs(ch.amount_cents || 0) }] : [];
     const sum = parts.reduce((a, p) => a + p.cents, 0);
     const used = new Set();
@@ -2964,7 +3025,7 @@ async function receiptPage(q) {
     split = `<div class="card rsplit" data-sum="${sum}"><div class="hero-label"><span>${label}</span>${info("On the bank charge", [
         ch.split_by === "user" ? "You split this charge yourself; your split stays." : (ch.parts || []).length ? "The receipt's lines by category, tax shared over the taxed lines. The parts add up to the charge." : "",
         ch.category_source && ch.category_source !== "receipt" && !(ch.parts || []).length ? "Your own category on this charge wins over the receipt's." : ""], "About the split")}</div>
-      ${parts.length ? `<div class="split" role="img" aria-label="${esc(parts.map((p) => `${CATS.label[p.category] || p.category} ${fmt.money(p.cents, { cents: true })}`).join(", "))}">${parts.map((p) => `<i style="flex:${p.cents} 1 0;background:${p.c}"></i>`).join("")}</div>
+      ${parts.length ? `<div class="split" role="img" aria-label="${esc(parts.map((p) => `${CATS.label[p.category] || p.category} ${fmt.money(p.cents, { cents: true })}`).join(", "))}">${parts.map((p) => `<i style="flex:${Math.max(0, p.cents)} 1 0;background:${p.c}"></i>`).join("")}</div>
       <div class="legend" data-legend="split">${parts.map((p) => `<span style="--c:${p.c}" data-cents="${p.cents}"><b>${esc(fmt.money(p.cents, { cents: true }))}</b> ${esc(CATS.label[p.category] || p.category)}</span>`).join("")}</div>` : ""}
       <div class="list rcands">${ch.found ? chargeRow(ch, `data-href="#/transactions?merchant=${encodeURIComponent(ch.merchant_key)}&txn=${encodeURIComponent(ch.transaction_id)}" data-charge="${esc(ch.transaction_id)}"`, { eb: "bank charge" })
         : lrow({ lead: tile("clock", "var(--ink3)"), eb: "bank charge", t: "Not in the bank's list", chev: false })}</div>
@@ -3153,7 +3214,7 @@ function createCategory(host, label, o) {
   host.querySelector(".cs").remove();
   mountCatSearch(host, { current: "", allow: (id) => parents.has(id), onPick: async (parent) => {
     try {
-      const n = await api("POST", "/api/taxonomy", { label, parent_id: parent });
+      const n = await api("POST", "/api/taxonomy", { label, parent_id: parent }, host);
       if (!n.id) { toast(n.error || "Not added"); return; }
       await refreshMeta(); CATIX.ix = null;
       await o.onPick(n.id);
@@ -3280,7 +3341,10 @@ const sheets = {
       bindCatFields(root, { category: { create: true } });
       $("#m-form", root).addEventListener("submit", async (e) => {
         e.preventDefault(); const fd = new FormData(e.target);
-        try { await api("PATCH", "/api/merchants/" + encodeURIComponent(el.dataset.key), { label: fd.get("label").trim(), category: fd.get("category") }); toast("Saved"); closeSheet(); route(); }
+        const body = changes({ label: d.meta.label || d.merchant, category: d.category }, { label: fd.get("label").trim(), category: fd.get("category") });
+        // Save also confirms the category shown. When a rule or a change to the newest charge gave it, a new name alone leaves the shop's own.
+        if (!("category" in body)) Object.assign(body, ["merchant", "model", "builtin", "plaid"].includes(d.source) ? { confirm: true } : "label" in body ? {} : { category: d.category });
+        try { await api("PATCH", "/api/merchants/" + encodeURIComponent(el.dataset.key), body, e.target); toast("Saved"); closeSheet(); route(); }
         catch (err) { toast(err.message); }
       });
     });
@@ -3317,7 +3381,8 @@ const sheets = {
         const c = fd.get("category"); if (!c) return toast("Pick a category");
         const cents = dollarCents(fd.get("amount"));
         if (cents === null) return toast(amountHelp);
-        try { await api("PUT", "/api/plan", { category: c, amount_cents: cents, rollover: !!fd.get("rollover"), month_from: month }); toast("Saved"); closeSheet(); route(); }
+        const body = changes(row && row.planned_cents != null ? { amount_cents: row.planned_cents, rollover: !!row.rollover } : {}, { amount_cents: cents, rollover: !!fd.get("rollover") });
+        try { await api("PUT", "/api/plan", { category: c, month_from: month, ...body }, e.target); toast("Saved"); closeSheet(); route(); }
         catch (err) { toast(err.message); }
       });
     });
@@ -3372,6 +3437,18 @@ const sheets = {
       // The browser can't point at a bad value it can't show: open More options first.
       $("[type=submit]", form).addEventListener("click", () => { if (moreBox.isConnected && moreBox.hidden && !form.noValidate && [...moreBox.querySelectorAll("input,select")].some((i) => !i.validity.valid)) showMore(true); });
       const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+      const read = (fd, price) => {
+        const body = { label: fd.get("label").trim(), due_day: fd.get("due_day") ? +fd.get("due_day") : null, amount_cents: trial.checked ? price : fd.get("amount") ? Math.round(+fd.get("amount") * 100) : null, paid_from: fd.get("paid_from") || null, note: fd.get("note").trim(), cancel_intent: !!fd.get("cancel_intent") };
+        const keyed = fd.get("cadence") || fd.get("next_date") || fd.get("ends_on") || fd.get("sub") || fd.get("trial") || (b && b.keyed);
+        if (keyed) Object.assign(body, { kind: fd.get("sub") ? "subscription" : "bill", cadence: fd.get("cadence") || "monthly", next_date: fd.get("next_date") || null,
+          ends_on: fd.get("ends_on") || null, tags: [] });
+        if (trial.checked) delete body.due_day;
+        if (fd.get("trial")) Object.assign(body, { kind: "subscription", trial: true, trial_ends_on: fd.get("trial_ends_on") });
+        else if (b && b.trial_state) body.trial = false;
+        return body;
+      };
+      const was = b ? read(new FormData(form), b.amount_cents) : {};
+      if (["suggested", "declined"].includes(b?.trial_state)) was.trial = null;  // shown as on, stored as undecided
       if (el.dataset.trial === "1") trial.checked = true;
       const trialMode = () => {
         form.classList.toggle("trial-form", trial.checked);
@@ -3449,14 +3526,10 @@ const sheets = {
           const rawAmt = fd.get("amount").trim();
           if (rawAmt && (Number.isNaN(+rawAmt) || +rawAmt < 0)) { formError(root, "Enter an amount of zero or more."); $("[name=amount]", form).focus(); $("[data-form-error]", root).scrollIntoView({ block: "center" }); return; }
         }
-        const body = { label: fd.get("label").trim(), due_day: fd.get("due_day") ? +fd.get("due_day") : null, amount_cents: trial.checked ? trialPriceCents : fd.get("amount") ? Math.round(+fd.get("amount") * 100) : null, paid_from: fd.get("paid_from") || null, note: fd.get("note").trim(), cancel_intent: !!fd.get("cancel_intent") };
-        const keyed = fd.get("cadence") || fd.get("next_date") || fd.get("ends_on") || fd.get("sub") || fd.get("trial") || (b && b.keyed);
-        if (keyed) Object.assign(body, { kind: fd.get("sub") ? "subscription" : "bill", cadence: fd.get("cadence") || "monthly", next_date: fd.get("next_date") || null,
-          ends_on: fd.get("ends_on") || null, tags: [] });
-        if (trial.checked) delete body.due_day;
-        if (fd.get("trial")) { if (!fd.get("trial_ends_on")) { formError(root, "Choose the day the free trial ends."); $("[data-form-error]", root).scrollIntoView({ block: "center" }); return; } Object.assign(body, { kind: "subscription", trial: true, trial_ends_on: fd.get("trial_ends_on") }); }
-        else if (b && b.trial_state) body.trial = false;
-        try { if (b) await api("PATCH", "/api/bills/" + b.id, body); else await api("POST", "/api/bills", body); const txn = $(".sheet", root).dataset.returnTxn; closeSheet(); await route(); if (txn) await teach("txn", txn); toast("Saved"); }
+        if (fd.get("trial") && !fd.get("trial_ends_on")) { formError(root, "Choose the day the free trial ends."); $("[data-form-error]", root).scrollIntoView({ block: "center" }); return; }
+        const now = read(fd, trialPriceCents), body = changes(was, now);
+        if ("next_date" in body && "due_day" in now) body.due_day = now.due_day;  // else the server takes the day from the date
+        try { if (b) await api("PATCH", "/api/bills/" + b.id, body, form); else await api("POST", "/api/bills", body, form); const txn = $(".sheet", root).dataset.returnTxn; closeSheet(); await route(); if (txn) await teach("txn", txn); toast("Saved"); }
         catch (err) { formError(form, sessionRequestRefused(err) ? "Bill not saved. Your entries are kept. Select Save to try again." : err.message); $("[type=submit]", form).scrollIntoView({ block: "center" }); }
       });
     });
@@ -3503,6 +3576,7 @@ const sheets = {
     const id = el.dataset.id;
     const goals = await get("/api/goals");
     const g = id ? goals.find((x) => String(x.id) === id) : el.dataset.kind === "emergency" ? goals.find((x) => x.suggested) || null : null;
+    accountsCache = null; // one that was added since must not show as "Nothing"
     const accts = (await getAccounts()).filter((a) => a.type === "depository");
     const isNew = !id;
     openSheet(`${head(isNew ? (g ? "Emergency fund" : "New goal") : esc(g.name), g && g.note ? esc(g.note) : "")}
@@ -3519,15 +3593,20 @@ const sheets = {
       ${g?.timing ? `<p class="cap">Suggested review: ${esc(fmt.date(g.timing.date))}. ${esc(g.timing.basis)}</p>` : '<p class="cap">No timing recommendation yet. Review your balances and upcoming bills first.</p>'}</fieldset>
       ${!isNew ? `<button class="btn danger block" type="button" data-act="goal-del" data-id="${esc(id)}">Delete goal</button>` : ""}</div>
       <footer class="goal-footer"><p class="goal-error" role="alert" tabindex="-1" hidden></p><div class="btn-row"><button class="btn primary" type="submit">${isNew ? "Create" : "Save"}</button>${!isNew ? `<button class="btn" type="button" data-act="goal-done" data-id="${esc(id)}" data-done="${g.done_at ? 0 : 1}">${g.done_at ? "Reopen" : "Mark done"}</button>` : ""}</div></footer></form>`, (root) => {
-      $("#goal-form", root).addEventListener("submit", async (e) => {
-        e.preventDefault(); const fd = new FormData(e.target);
+      const read = () => {
+        const fd = new FormData($("#goal-form", root));
         const body = { name: fd.get("name").trim(), target_cents: Math.round(+fd.get("target") * 100), account_id: fd.get("account") || null, kind: g && g.kind === "emergency" ? "emergency" : "custom" };
         Object.assign(body, { contribution_cents: Math.round(+fd.get("contribution") * 100), contribution_cadence: fd.get("contribution_cadence"), contribution_date: fd.get("contribution_date") || null });
         if (fd.has("saved")) body.saved_cents = Math.round(+fd.get("saved") * 100);
-        const save = e.target.querySelector('[type="submit"]'); save.disabled = true;
-        try { if (isNew) await api("POST", "/api/goals", body); else await api("PATCH", "/api/goals/" + id, body); toast("Saved"); closeSheet(); route(); }
-        catch (err) { const error = $(".goal-error", root); error.textContent = "Couldn't save. Your changes are kept. Try again."; error.hidden = false; error.focus({ preventScroll: true }); }
-        finally { save.disabled = false; }
+        return body;
+      };
+      const was = isNew ? {} : { ...read(), account_id: g.account_id || null }, plan = ["contribution_cents", "contribution_cadence", "contribution_date"];
+      $("#goal-form", root).addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const now = read(), body = changes(was, now);
+        if (plan.some((k) => k in body)) plan.forEach((k) => { body[k] = now[k]; });  // one plan: the date shown may not be stored yet
+        try { if (isNew) await api("POST", "/api/goals", body, e.target); else await api("PATCH", "/api/goals/" + id, body, e.target); toast("Saved"); closeSheet(); route(); }
+        catch (err) { const error = $(".goal-error", root); error.textContent = err.status === 422 ? err.message : "Couldn't save. Your changes are kept. Try again."; error.hidden = false; error.focus({ preventScroll: true }); }
       });
     });
   },
@@ -3571,13 +3650,16 @@ const sheets = {
       <div class="btn-row"><button class="btn primary" type="submit">Save</button>${item ? `<button class="btn" type="button" id="manual-delete">Delete</button>` : ""}</div></form>
       ${history.length ? `<h2 class="section">Value history</h2>${history.map(v => `<div class="kv"><span>${esc(fmt.date(v.date))}</span><span>${esc(fmt.money(v.balance_cents))}</span></div>`).join("")}` : ""}`, root => {
         const form = $("#manual-form", root), url = kind === "asset" ? "/api/manual-assets" : "/api/manual-debts";
+        const read = () => { const fd = new FormData(form); return { name: fd.get("name"), category: fd.get("category"), balance_cents: Math.round(Number(fd.get("value")) * 100), balance_as_of: fd.get("date"), linked_account_id: fd.get("link") || null }; };
+        const was = item ? { ...read(), linked_account_id: item.linked_account_id || null } : {};
         form.addEventListener("submit", async e => {
-          e.preventDefault(); const fd = new FormData(form), button = form.querySelector('[type="submit"]'); button.disabled = true;
+          e.preventDefault(); const now = read(), body = changes(was, now);
+          if ("balance_cents" in body || "balance_as_of" in body) Object.assign(body, { balance_cents: now.balance_cents, balance_as_of: now.balance_as_of });  // a value belongs to its day
           try {
-            const result = await api(item ? "PUT" : "POST", url + (item ? `/${item.id}` : ""), { name: fd.get("name"), category: fd.get("category"), balance_cents: Math.round(Number(fd.get("value")) * 100), balance_as_of: fd.get("date"), linked_account_id: fd.get("link") || null });
+            const result = await api(item ? "PATCH" : "POST", url + (item ? `/${item.id}` : ""), body, form);
             if (result.error) throw new Error(result.error);
             state.lastHome = null; closeSheet(); toast("Saved"); await route();
-          } catch (err) { toast(err.message); button.disabled = false; }
+          } catch (err) { toast(err.message); }
         });
         $("#manual-delete", root)?.addEventListener("click", async () => {
           if (!confirm("Delete this manual item and its value history? Saved snapshots will stay.")) return;
@@ -3590,8 +3672,7 @@ const sheets = {
     openSheet(`${head("Save snapshot", "Today's connected balances and latest manual values")}
       ${exclusionNote(nw)}<p class="cap">This saves the values currently on file, including their dates. It does not refresh bank balances.</p><button class="btn primary" id="save-valuation">Save snapshot</button>`, root => {
       $("#save-valuation", root).addEventListener("click", async e => {
-        e.target.disabled = true;
-        try { await api("POST", "/api/valuations/snapshots", {}); closeSheet(); toast("Snapshot saved"); await route(); } catch (err) { toast(err.message); e.target.disabled = false; }
+        try { await api("POST", "/api/valuations/snapshots", {}, e.target); closeSheet(); toast("Snapshot saved"); await route(); } catch (err) { toast(err.message); }
       });
     });
   },
@@ -3624,9 +3705,8 @@ const sheets = {
         merge_into: { title: "Merge into", allow: (x) => !n || x !== n.id } });
       form.addEventListener("submit", async (e) => {
         e.preventDefault(); const fd = new FormData(form);
-        const body = { label: fd.get("label").trim(), parent_id: fd.get("parent_id") || null };
-        if (fd.get("role")) body.role = fd.get("role");
-        try { if (n) await api("PATCH", "/api/taxonomy/" + encodeURIComponent(n.id), body); else await api("POST", "/api/taxonomy", body); toast("Saved"); closeSheet(); await refreshMeta(); route(); }
+        const body = changes(n ? { label: n.label, parent_id: n.parent_id || null, role: n.own_role } : {}, { label: fd.get("label").trim(), parent_id: fd.get("parent_id") || null, ...(fd.get("role") || n && fd.get("parent_id") ? { role: fd.get("role") || null } : {}) });
+        try { if (n) await api("PATCH", "/api/taxonomy/" + encodeURIComponent(n.id), body, form); else await api("POST", "/api/taxonomy", body, form); toast("Saved"); closeSheet(); await refreshMeta(); route(); }
         catch (err) { toast(err.message); }
       });
       const mb = root.querySelector("[data-act=node-merge]");
@@ -3726,14 +3806,17 @@ const sheets = {
       const fresh = a => a?.fetched_at && Number.isFinite(Date.parse(a.fetched_at)) && sourceTime - Date.parse(a.fetched_at) >= 0 && sourceTime - Date.parse(a.fetched_at) <= push.stale_hours * 3600000;
       const affected = [['low_balance','Low balance'],['high_credit','High credit'],['large_charge','Large charge'],['budget','Plan limits'],['safe','Safe to spend']].filter(([kind]) => {
           if (!push.prefs[kind]) return false;
-          if (!accounts || meta?.stale || meta?.sync_ok === false) return true;
+          if (!accounts || meta?.stale || meta?.sync_ok === false && ['budget','safe'].includes(kind)) return true;
           if (kind === 'low_balance' || kind === 'high_credit') return Object.entries(push.prefs.accounts || {}).some(([id, limits]) => {
             if (limits[`${kind}_cents`] == null) return false;
             const a = rows.find(a => a.account_id === id), low = kind === 'low_balance';
-            return !fresh(a) || a.type !== (low ? 'depository' : 'credit') || a[low ? 'available_cents' : 'current_cents'] == null;
+            return !fresh(a) || a.type !== (low ? 'depository' : 'credit') || ((low ? a.available_cents : null) ?? a.current_cents) == null;
           });
           if (kind === 'large_charge') return rows.some(a => a.type === 'unknown' || (['depository','credit'].includes(a.type) && !fresh(a)));
-          return !rows.length || rows.some(a => !['depository','credit','investment','loan'].includes(a.type) || a.current_cents == null || !fresh(a));
+          if (rows.some(a => !a.currency_excluded && !['depository','credit','investment','loan'].includes(a.type))) return true;
+          if (kind === 'budget') return !rows.some(a => ['depository','credit'].includes(a.type) && fresh(a));
+          const checking = rows.filter(a => a.type === 'depository' && a.subtype === 'checking');
+          return !checking.length || checking.some(a => a.current_cents == null || a.current_cents !== 0 && !fresh(a));
         }).map(([,label]) => label);
       if (affected.length) {
         const block = root.querySelector('[data-alert-source]');
@@ -3763,7 +3846,7 @@ const sheets = {
         }
         form.querySelectorAll('input, button').forEach(el => { el.disabled = true; }); status.className = 'cap'; status.textContent = "Saving…";
         try {
-          const saved = await api("PUT", "/api/push/prefs", prefs); push.prefs = saved.prefs;
+          const saved = await api("PUT", "/api/push/prefs", changes(push.prefs, prefs)); push.prefs = saved.prefs;
           form.querySelectorAll('input').forEach(el => { if (el.type === 'checkbox') el.defaultChecked = el.checked; else { if (el.value !== '' && el.dataset.alertValue !== 'budget_percent') el.value = Number(el.value).toFixed(2); el.defaultValue = el.value; } });
           status.textContent = "Notifications & alerts saved";
           save.textContent = 'Save notifications & alerts';
@@ -3919,7 +4002,7 @@ function txnNoteSheet(t) {
     $("#note-form", root).addEventListener("submit", async (e) => {
       e.preventDefault();
       formError(root);
-      try { await feedback({ target: "txn", id: t.split_of || t.id, action: "note", note: new FormData(e.target).get("note") }, t.split_of || t.id); } catch (err) { formError(root, err.message); }
+      try { await feedback({ target: "txn", id: t.split_of || t.id, action: "note", note: new FormData(e.target).get("note") }, t.split_of || t.id, e.target); } catch (err) { formError(root, err.message); }
     });
   }, true);
 }
@@ -3938,12 +4021,15 @@ function txnRuleSheet(t) {
     bindCatFields(root, { category: { create: true } });
     $("#txn-rule-form", root).addEventListener("submit", async (e) => {
       e.preventDefault(); const fd = new FormData(e.target);
-      try { await feedback({ target: "rule", action: "create", pattern: fd.get("pattern"), category: fd.get("category"), field: "any" }, t.id); } catch (err) { formError(root, err.message); }
+      try { await feedback({ target: "rule", action: "create", pattern: fd.get("pattern"), category: fd.get("category"), field: "any" }, t.id, e.target); } catch (err) { formError(root, err.message); }
     });
   });
 }
+// Paper checks, and charges with no name, share one shop name but are not one shop: an answer is for that charge only.
+// "XFER CHK 1234" and "POS CHECK CARD 12" get the same shop name as a check, so an answer for all of them would move the checks too.
+const noShop = (key) => !key || /^((paper|dda|in ?clearing|substitute|withdrawal) )?(check|chk|ck|(share )?draft)( (no|number|paid|cashed|cleared|withdrawal|image|\d+))*$/.test(key);
 function pickInto(title, sub, current, onPick, o = {}) {
-  const scope = o.scope ? `<div class="toggle"><label for="scope-this">Only this transaction</label><input id="scope-this" type="checkbox"></div>` : "";
+  const scope = o.scope ? `<div class="toggle"><label for="scope-this">Only this transaction</label><input id="scope-this" type="checkbox"${o.scope === "this" ? " checked" : ""}></div>` : "";
   openCatPicker({ title, sub, current, allow: o.spending ? notMoneyIn : null, create: true, foot: scope, onPick: async (cat) => {
     const box = $("#scope-this"), only = o.scope && box && box.checked;
     try { await onPick(cat, only ? "this" : "merchant"); } catch (err) { if (err.message !== "unauthorized") toast(err.message); }
@@ -3960,10 +4046,10 @@ function splitSheet(t, initialMode) {
     return;
   }
   const total = Math.abs(t.amount_cents);
-  const partRow = (cat, cents) => `<div class="split-part"><button type="button" class="cs-field" data-cat-field="cat" aria-label="Category" style="--c:${catColor(cat)}"><span class="cs-ft">${esc(catName(cat))}</span><span class="chev" aria-hidden="true">›</span></button><input type="hidden" name="cat" value="${esc(cat)}"><input name="amt" type="number" inputmode="decimal" step="0.01" min="0.01" aria-label="Amount" value="${(cents / 100).toFixed(2)}"></div>`;
+  const partRow = (cat, cents) => `<div class="split-part"><button type="button" class="cs-field" data-cat-field="cat" aria-label="Category" style="--c:${catColor(cat)}"><span class="cs-ft">${esc(catName(cat))}</span><span class="chev" aria-hidden="true">›</span></button><input type="hidden" name="cat" value="${esc(cat)}"><input name="amt" type="number" step="0.01" aria-label="Amount" value="${(cents / 100).toFixed(2)}"></div>`;
   const half = Math.floor(total / 2);
   openSheet(`${head("Split transaction")}<div class="txn-hero"><h2>${esc(t.merchant)}</h2><div class="big">${esc(fmt.money(t.amount_cents, { cents: true, plus: true }))}</div></div>
-    <form id="split-form"><button type="button" id="split-mode-open" class="split-mode"><span>Split this transaction</span><span id="split-mode-label"></span>${icon("chev-down")}</button><input type="hidden" id="split-mode" value="${initialMode}">${t.pending ? '<p class="pending-notice">This transaction is pending. Its final amount may change.</p>' : ""}<p class="split-hint">Choose a category for each part. The amounts must add up to the transaction.</p><div id="parts">${partRow(t.category, total - half)}${partRow(t.category, half)}</div>
+    <form id="split-form"><button type="button" id="split-mode-open" class="split-mode"><span>Split this transaction</span><span id="split-mode-label"></span>${icon("chev-down")}</button><input type="hidden" id="split-mode" value="${initialMode}">${t.pending ? '<p class="pending-notice">This transaction is pending. Its final amount may change.</p>' : ""}<p class="split-hint">Choose a category for each part. The amounts must add up to the transaction.<span data-minus> Type a minus for a refund or coupon, like -5.</span></p><div id="parts">${partRow(t.category, total - half)}${partRow(t.category, half)}</div>
     <p id="split-left" class="cap split-status" role="status"></p>${formErrorField}<button type="button" class="btn outline block" data-split-add>${icon("plus")} Add split</button>
     <div class="btn-row"><button class="btn primary block" type="submit">Save</button></div></form>`, (root) => {
     $(".sheet", root).dataset.returnTxn = t.id;
@@ -3989,10 +4075,11 @@ function splitSheet(t, initialMode) {
         input.readOnly = mode.value === "equal";
         input.setAttribute("aria-label", mode.value === "percent" ? "Percentage" : "Amount");
         input.max = mode.value === "percent" ? "100" : "";
+        input.inputMode = mode.value === "percent" ? "decimal" : "";  // iPhone's decimal keys have no minus
       });
       left();
     };
-    const modeLabel = () => { $("#split-mode-label", root).textContent = "by " + modes.find(([value]) => value === mode.value)[1].toLowerCase(); };
+    const modeLabel = () => { $("[data-minus]", root).hidden = mode.value !== "amount"; $("#split-mode-label", root).textContent = "by " + modes.find(([value]) => value === mode.value)[1].toLowerCase(); };
     $("#split-mode-open", root).addEventListener("click", () => {
       openSheet(`${head("Split this transaction")}<div class="split-modes">${modes.map(([value, label]) => `<button type="button" data-split-mode="${value}" aria-pressed="${mode.value === value}">${label}${mode.value === value ? icon("check") : ""}</button>`).join("")}</div>`, (layer) => {
         layer.querySelectorAll("[data-split-mode]").forEach((button) => button.addEventListener("click", () => { mode.value = button.dataset.splitMode; modeLabel(); distribute(); formError(root); closeLayer(); }));
@@ -4002,7 +4089,7 @@ function splitSheet(t, initialMode) {
     if (mode.value !== "amount") distribute();
     bindCatFields(root, { cat: { create: true } });
     $("[data-split-add]", root).addEventListener("click", (e) => {
-      $("#parts", root).insertAdjacentHTML("beforeend", partRow(t.category, Math.max(0, left())));
+      $("#parts", root).insertAdjacentHTML("beforeend", partRow(t.category, left()));
       if (mode.value !== "amount") distribute(); else left();
       e.target.disabled = inputs().length >= 12;
     });
@@ -4010,7 +4097,7 @@ function splitSheet(t, initialMode) {
       e.preventDefault();
       formError(root);
       if (left() !== 0) return formError(root, mode.value === "percent" ? "The percentages must add up to 100%." : "The parts must add up to the transaction.");
-      if (values().some((value) => value <= 0)) return formError(root, "Each part must be greater than zero.");
+      if (values().some((value) => mode.value === "amount" ? value === 0 : value <= 0)) return formError(root, mode.value === "amount" ? "A part can't be zero." : "Each part must be greater than zero.");
       let used = 0, cumulative = 0;
       const amounts = values().map((value) => {
         cumulative += value;
@@ -4018,7 +4105,7 @@ function splitSheet(t, initialMode) {
         const amount = boundary - used; used = boundary; return amount;
       });
       const parts = [...root.querySelectorAll(".split-part")].map((p, i) => ({ category: $("input[name=cat]", p).value, amount_cents: amounts[i] }));
-      try { await feedback({ target: "txn", id: t.id, action: "split", parts }, t.id); } catch (err) { if (err.message !== "unauthorized") formError(root, err.message); }
+      try { await feedback({ target: "txn", id: t.id, action: "split", parts }, t.id, e.target); } catch (err) { if (err.message !== "unauthorized") formError(root, err.message); }
     });
   });
 }
@@ -4038,11 +4125,11 @@ async function teach(kind, id) {
       ${!split ? action("Split", "swap", `data-act="t-split" data-id="${esc(t.id)}"`) : ""}${split ? action("Undo split", "swap", fbAttrs("txn", t.split_of, "unsplit")) : ""}
       ${action('Reviewed<span class="switch-track" aria-hidden="true"></span>', "check", `data-act="t-review" role="switch" aria-checked="${t.confirmed}" aria-label="Reviewed"`)}</div>`;
     const other = [inflow && !split ? tbtn("It's a refund", fbAttrs("txn", t.id, "refund", 'data-scope="this"')) : "",
-      t.role !== "transfer" && !split ? tbtn("It's a transfer", fbAttrs("txn", t.id, "transfer", `data-scope="${many ? "merchant" : "this"}"`)) : "",
+      t.role !== "transfer" && !split ? tbtn("It's a transfer", fbAttrs("txn", t.id, "transfer", `data-scope="${many && !noShop(t.merchant_key) ? "merchant" : "this"}"`)) : "",
       tbtn("Add to folder…", folderPick("txn", t.id, t.merchant)),
       inFolder ? tbtn(`Leave out of ${esc(state.folder.folder.name)}`, `data-act="f-out" data-slug="${esc(state.folder.folder.slug)}" data-ref="${esc(t.id)}"`) : ""].join("");
     openSheet(`${head(esc(fmt.date(t.date)))}<div class="txn-hero">
-      ${t.pending ? '<span class="pending-pill">Pending transaction</span>' : ""}<h2>${esc(t.merchant)}</h2>
+      ${t.pending ? '<span class="pending-pill">Pending transaction</span>' : upcomingText(t) ? `<span class="pending-pill">${upcomingText(t)}</span>` : ""}<h2>${esc(t.merchant)}</h2>
       <div class="big ${t.role === "income" && inflow ? "pos" : ""}">${esc(fmt.money(t.amount_cents, { cents: true, plus: true }))}</div>
       <div class="cat-line"><button type="button" class="chip" data-act="t-pick" data-id="${esc(t.id)}" data-cat="${esc(t.category)}" data-many="${many ? 1 : 0}" ${split ? "disabled" : ""}>${icon("tag")}<span>${esc(catName(t.category))}</span>${icon("chev-down")}</button>${split ? tag("split", "grey") : ""}</div>
       ${t.tags && t.tags.length ? `<div class="txn-tags" aria-label="Applied tags">${t.tags.slice(0, 2).map((name) => `<span class="txn-tag" title="${esc(name)}">${esc(name)}</span>`).join("")}${t.tags.length > 2 ? `<button type="button" class="txn-tag" data-act="t-tags" aria-label="View all ${t.tags.length} tags">+${t.tags.length - 2}</button>` : ""}</div>` : ""}
@@ -4052,7 +4139,7 @@ async function teach(kind, id) {
       <div class="list quiet-list">
         ${disc("More actions", "", `<div class="tgrid">${other}</div>`)}
       </div>
-      <div class="txn-facts"><div><h3>Account</h3><a href="#/account?id=${encodeURIComponent(t.account_id)}" data-act="close">${esc(t.account || "")}</a></div><div><h3>Statement description</h3><p class="raw-name">${esc(t.raw_name || "")}</p></div><p class="cap">${s.count} charge${s.count === 1 ? "" : "s"} · ${esc(fmt.money(s.total_cents))} total</p></div>
+      <div class="txn-facts"><div><h3>Account</h3><a href="#/account?id=${encodeURIComponent(t.account_id)}" data-act="close">${esc(t.account || "")}</a></div><div><h3>Statement description</h3><p class="raw-name">${esc(t.raw_name || "")}</p></div><p class="cap">${s.count ? `${nOf(s.count, "charge", "charges")} · ${esc(fmt.money(s.total_cents))} total` : "No earlier charges"}</p></div>
       <div class="btn-row"><a class="btn" href="#/merchant?key=${encodeURIComponent(t.merchant_key)}" data-act="close">${esc(t.merchant)} history</a></div>`, (root) => {
       $(".sheet", root).classList.add("txn-detail");
       $(".sheet", root).classList.toggle("pending", !!t.pending);
@@ -4134,7 +4221,7 @@ function insRow(i) {
     vis = meter(f.bills_cents, Math.max(f.bills_cents, f.income_cents), { thin: true, cls: f.bills_cents > f.income_cents ? "over" : "", color: "var(--c-rent)", label: `${money0(f.bills_cents)} of ${money0(f.income_cents)} a month` })
       + ends(`bills ${m(f.bills_cents)}`, `income ${m(f.income_cents)}`);
   } else if (i.kind === "subs") {
-    ic = catTile("subscriptions"); vis = `<div class="s">${f.count} ${f.count === 1 ? "subscription" : "subscriptions"} · ${esc(money0(f.yearly_cents))} a year</div>`;
+    ic = catTile("subscriptions"); vis = `<div class="s">${f.count} ${f.count === 1 ? "subscription" : "subscriptions"} · ${esc(money0(f.yearly_cents))} a year${f.unknown_count ? ` known · ${f.unknown_count} unavailable` : ""}</div>`;
   } else if (i.kind === "new") {
     ic = tile("repeat", "var(--c-subscriptions)"); vis = `<div class="s">${esc(fmt.money(f.amount_cents))} ${esc(f.cadence || "")} · since ${esc(fmt.date(f.first_seen, { short: true }))}</div>`;
   } else if (i.kind === "changed") {
@@ -4238,6 +4325,7 @@ document.addEventListener("click", async (e) => {
   const act = t.dataset.act;
   try {
     if (act === "close") { if (t.tagName === "A") { closeSheet(); location.hash = t.getAttribute("href"); } else await dismissSheet(); }
+    else if (act === "reload-page") location.reload();
     else if (act === "reload") { closeSheet(); accountsCache = null; if (!state.meta) await boot(); else if (await refreshMeta()) await route(); }
     else if (act === "view-undo") { t.disabled = true; await api("POST", "/api/views/" + encodeURIComponent(t.dataset.id) + "/undo"); toast("Custom page undone"); await route(); }
     else if (act === "view-reset") { if (!confirm("Reset this custom page to its default?")) return; t.disabled = true; await api("POST", "/api/views/" + encodeURIComponent(t.dataset.id) + "/reset"); toast("Custom page reset"); await route(); }
@@ -4353,7 +4441,7 @@ document.addEventListener("click", async (e) => {
       if (t.dataset.scope) body.scope = t.dataset.scope;
       if (t.dataset.category) body.category = t.dataset.category;
       const returnTxn = t.closest(".sheet")?.dataset.returnTxn || (t.closest(".txn-detail") && body.target === "txn" ? body.id : null);
-      t.disabled = true; await feedback(body, returnTxn);
+      await feedback(body, returnTxn, t);
     }
     else if (act === "rule-undo") {
       t.disabled = true; $("#toast").classList.remove("show");
@@ -4363,24 +4451,24 @@ document.addEventListener("click", async (e) => {
     }
     else if (act === "drift") {
       const x = driftOf(t.dataset.key); if (!x) return;
-      t.disabled = true; const id = await postRule(x.rule);
+      t.disabled = true; const id = await postRule(x.rule, t);
       if (t.closest(".sheet")) closeSheet();
       ruleToast(`${x.label}: ${fmt.money(x.charged_cents)} from now on`, [id]); await rerender();
     }
     else if (act === "psugg") {
       const sg = PLAN.data && PLAN.data.suggestion; if (!sg) return;
-      t.disabled = true; const id = await postRule(sg.rule_one);
+      t.disabled = true; const id = await postRule(sg.rule_one, t);
       ruleToast(`${sg.label} moved to ${fmt.date(sg.to_payday, { short: true })}`, [id]); await rerender();
     }
     else if (act === "e-move") { const l = $(".emove", t.closest(".sheet")); l.hidden = !l.hidden; t.setAttribute("aria-expanded", String(!l.hidden)); if (!l.hidden) $("button", l).focus(); }
     else if (act === "e-move-to" || act === "e-paid") {
       const s = $("[data-edit-form]", t.closest(".sheet")), src = state.editFrom || {};
       const v = act === "e-paid" ? "paid" : t.dataset.v;
-      await movePaycheck(src.key, src.orig, v, act === "e-paid" ? `${src.label}: paid early` : `${src.label} moved to ${fmt.date(v, { short: true })}`);
+      await movePaycheck(src.key, src.orig, v, act === "e-paid" ? `${src.label}: paid early` : `${src.label} moved to ${fmt.date(v, { short: true })}`, t);
     }
     else if (act === "pay-yes" || act === "pay-no") {
-      const yes = act === "pay-yes"; t.disabled = true;
-      await api("POST", "/api/pay-series", yes ? { match_key: t.dataset.key } : { match_key: t.dataset.key, active: false });
+      const yes = act === "pay-yes";
+      await api("POST", "/api/pay-series", yes ? { match_key: t.dataset.key } : { match_key: t.dataset.key, active: false }, t);
       toast(yes ? "Paycheck added" : "Not counted as pay"); await rerender();
     }
     else if (act === "carry") { await api("POST", "/api/planner/carry", { on: t.checked }); await rerender(); }
@@ -4392,7 +4480,7 @@ document.addEventListener("click", async (e) => {
     else if (act === "undo") { const history = t.closest(".sheet") && !t.closest(".sheet-notice"); t.disabled = true; clearToast(); await undoFeedback(t.dataset.id); if (history) sheets.taught(); }
     else if (act === "t-pick") {
       const tx = state.teachTxn;
-      pickInto("Which category?", tx ? `${tx.merchant} · ${fmt.money(tx.amount_cents, { cents: true })}` : "", t.dataset.cat, (cat, scope) => feedback({ target: "txn", id: t.dataset.id, action: "category", category: cat, scope: t.dataset.many === "1" ? scope : "this" }, t.dataset.id), { scope: t.dataset.many === "1", returnTxn: t.dataset.id });
+      pickInto("Which category?", tx ? `${tx.merchant} · ${fmt.money(tx.amount_cents, { cents: true })}` : "", t.dataset.cat, (cat, scope) => feedback({ target: "txn", id: t.dataset.id, action: "category", category: cat, scope: t.dataset.many === "1" ? scope : "this" }, t.dataset.id), { scope: t.dataset.many === "1" && (tx && noShop(tx.merchant_key) ? "this" : "merchant"), returnTxn: t.dataset.id });
     }
     else if (act === "t-split") { if (state.teachTxn) splitSheet(state.teachTxn); }
     else if (act === "t-tags") { if (state.teachTxn) await tagSheet(state.teachTxn); }
@@ -4428,12 +4516,12 @@ document.addEventListener("click", async (e) => {
     else if (act === "q-answer" || act === "q-other") {
       const key = t.dataset.key, [kind, ...rest] = key.split(":"), ident = rest.join(":");
       const target = { merchant: "merchant", series: "series", bill: "bill" }[kind] || kind;
-      const send = async (action, category, bill) => {
+      const answer = async (action, category, bill) => {
         const card = $(".qcard"); if (card) card.classList.add("gone");
-        await feedback({ target, id: ident, action, check_key: key, ...(category ? { category } : {}), ...(bill ? { bill_id: +bill } : {}) });
+        await feedback({ target, id: ident, action, check_key: key, ...(category ? { category } : {}), ...(bill ? { bill_id: +bill } : {}) }, null, act === "q-answer" ? t : null);
       };
-      if (act === "q-other") pickInto("Which category?", "your answer becomes the rule", t.dataset.cat, (cat) => send("category", cat));
-      else { t.disabled = true; await send(t.dataset.action, t.dataset.category, t.dataset.bill); }
+      if (act === "q-other") pickInto("Which category?", "your answer becomes the rule", t.dataset.cat, (cat) => answer("category", cat));
+      else { await answer(t.dataset.action, t.dataset.category, t.dataset.bill); }
     }
     else if (act === "q-skip") { QUEUE.skipped.add(t.dataset.key); await route(); }
     else if (act === "r-answer") { t.setAttribute("aria-disabled", "true"); if (t.disabled !== undefined) t.disabled = true; await feedback({ target: "receipt", id: t.dataset.id, action: t.dataset.action, ...(t.dataset.key ? { check_key: t.dataset.key } : {}) }); }
@@ -4523,7 +4611,7 @@ async function boot() {
     if (e.message === "offline") {
       $("#tabs").style.display = "none";
     }
-    if (e.message !== "unauthorized") showFailed(e.message === "offline" ? "You're offline. Reconnect to see your money." : "Something went wrong: " + e.message, PAGE_NAMES[parseHash().tab] || $(`.tabs [data-tab="${CSS.escape(parseHash().tab)}"]`)?.textContent.trim() || "Home");
+    if (e.message !== "unauthorized") showFailed(e, "your money", PAGE_NAMES[parseHash().tab] || $(`.tabs [data-tab="${CSS.escape(parseHash().tab)}"]`)?.textContent.trim() || "Home");
   }
 }
 if ("serviceWorker" in navigator) {

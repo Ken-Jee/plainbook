@@ -196,7 +196,8 @@ fn invoke(
         &hub.money.conn,
         grant.at("scopes"),
         today().map_err(Error::from)?,
-    )?;
+    )?
+    .of_app(&*hub);
     if matches!(name, "get_view" | "render_view_data" | "set_view") {
         use platform::saved_views::{self, store};
         let id = args
@@ -845,7 +846,8 @@ pub fn owner_views(hub: &Hub, r: &Req, access: &Access) -> Out {
                     &hub.money.conn,
                     &grant,
                     today().map_err(Error::from)?,
-                )?;
+                )?
+                .of_app(hub);
                 let mut data = saved_views::render(&q, view.at("layout"), None);
                 data["view"] = json!({"id":view.at("id"),"name":view.at("name"),"revision":view.at("revision")});
                 Ok(data)

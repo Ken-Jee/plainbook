@@ -140,6 +140,12 @@ fn each(v: &Value, f: fn(&Value) -> Value) -> Value {
     Value::Array(v.as_array().into_iter().flatten().map(f).collect())
 }
 
+/// The day a grant's dates are checked against for a bill the person added.
+fn listed_on(b: &Value) -> Option<&str> {
+    let next = b.at("next_date").as_str().filter(|s| !s.is_empty());
+    next.or_else(|| b.at("created_at").as_str().and_then(|s| s.get(..10)))
+}
+
 /// Date, then list bills by number, then bank bills by key.
 pub fn bill_sort_key(item: &Value, date_key: &str) -> (String, i64, String) {
     let id = item.at("id");
@@ -157,6 +163,9 @@ pub struct Query<'a> {
     pub today: Day,
     pub grant: Vec<Scope>,
     ids: std::cell::OnceCell<Vec<String>>,
+    /// The running app, which keeps its finished rows until something changes. A quick command builds its own.
+    app: Option<&'a dyn views::Source>,
+    finished: std::cell::OnceCell<std::sync::Arc<views::View>>,
 }
 
 impl<'a> Query<'a> {
@@ -173,21 +182,27 @@ impl<'a> Query<'a> {
             today,
             grant: scopes(grant)?,
             ids: std::cell::OnceCell::new(),
+            app: None,
+            finished: std::cell::OnceCell::new(),
+        })
+    }
+    pub fn of_app(mut self, app: &'a dyn views::Source) -> Self {
+        self.app = Some(app);
+        self
+    }
+    fn account_ids(&self) -> &[String] {
+        self.ids.get_or_init(|| {
+            let ids = self.bank.prepare("SELECT account_id FROM accounts")
+                .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect());
+            ids.unwrap_or_default()
         })
     }
     /// The masked id for an account: distinct for every account and the same on every call.
     pub fn masked_id(&self, account: &str) -> String {
-        let known = self.ids.get_or_init(|| {
-            let Ok(mut stmt) = self.bank.prepare("SELECT account_id FROM accounts") else {
-                return Vec::new();
-            };
-            let ids: rusqlite::Result<Vec<String>> = match stmt.query_map([], |r| r.get::<_, String>(0)) {
-                Ok(rows) => rows.collect(),
-                Err(e) => Err(e),
-            };
-            ids.unwrap_or_default()
-        });
-        alias(account, known)
+        if account == rebuild::entries::ENTRY_ACCOUNT {
+            return account.into();
+        }
+        alias(account, self.account_ids())
     }
     fn granted(&self, kind: &str, mode: &str) -> Result<Vec<&Scope>> {
         let found: Vec<_> = self
@@ -247,201 +262,67 @@ impl<'a> Query<'a> {
         }
         Ok(Some(account))
     }
-    fn category_expr(&self) -> (String, Vec<Value>) {
-        let mut parts = Vec::new();
-        let mut args = Vec::new();
-        for (prefix, node) in views::tax::PLAID_MAP {
-            parts.push("WHEN category_detailed LIKE ? OR category_primary = ? THEN ?");
-            args.extend([
-                json!(format!("{prefix}%")),
-                json!(prefix),
-                json!(if self.tax.has(node) { *node } else { "other" }),
-            ]);
+    /// The app's finished rows, newest first, and the accounts its totals leave out for their currency, with their rows.
+    fn finished(&self) -> Result<(&[Value], &BTreeSet<String>, &[Value])> {
+        let stores = rebuild::Stores { money: self.bank, hub: self.hub };
+        if self.finished.get().is_none() {
+            let view = match self.app {
+                Some(app) => app.view().map_err(|_| Error { status: 500, message: "the query failed".into() })?,
+                None => {
+                    let txns = Value::Array(rebuild::finished_rows(&stores, self.today)?);
+                    let data = [("as_of".into(), json!(self.today.iso())), ("txns".into(), txns)].into_iter().collect();
+                    views::View::from_value(Value::Object(data), self.hub)?.into()
+                }
+            };
+            let _ = self.finished.set(view);
         }
-        (format!("CASE {} ELSE 'other' END", parts.join(" ")), args)
+        let view = self.finished.get().expect("set above");
+        if view.outside.get().is_none() {
+            let _ = view.outside.set(rebuild::outside_rows(&stores, self.today)?);
+        }
+        let (accounts, others) = view.outside.get().expect("set above");
+        Ok((view.d.at("txns").as_array().map_or(&[], Vec::as_slice), accounts, others))
     }
-    fn where_clause(
-        &self,
-        kind: &str,
-        account: Option<&str>,
-        from: Option<&str>,
-        to: Option<&str>,
-        text: Option<&str>,
-        category: Option<&str>,
-    ) -> Result<(String, Vec<Value>)> {
+    /// The app's finished rows that this grant and these filters cover, newest first, without the accounts that its
+    /// totals leave out.
+    fn dollar_rows(&self, kind: &str, args: &Value) -> Result<Vec<&Value>> {
+        let (rows, outside, _) = self.finished()?;
+        let found = self.covered(rows, kind, args)?;
+        if args.at("account").as_str().is_some_and(|a| outside.contains(a.trim())) {
+            return Err("Totals need transactions in USD. Choose a USD account.".into());
+        }
+        Ok(found)
+    }
+    fn covered<'b>(&self, rows: &'b [Value], kind: &str, args: &Value) -> Result<Vec<&'b Value>> {
+        let from = date_arg(args, "from")?;
+        let to = date_arg(args, "to")?;
+        let text = text_arg(args, "query", 200)?.map(|s| views::search::plain(s.trim())).filter(|s| !s.is_empty());
+        let category = text_arg(args, "category", 80)?;
         let scopes = self.granted(kind, "read")?;
-        let account = self.account(account, &scopes)?;
+        let account = self.account(text_arg(args, "account", 120)?, &scopes)?;
         if from.zip(to).is_some_and(|(a, b)| a > b) {
             return Err("from is after to".into());
         }
-        let mut clauses = Vec::new();
-        let mut args = Vec::new();
-        for s in scopes {
-            let mut parts = Vec::new();
-            let mut params = Vec::new();
-            if let Some(account) = account {
-                if !s.accounts.is_empty() && !s.accounts.iter().any(|a| a == account) {
-                    continue;
-                }
-                parts.push("account_id=?".to_string());
-                params.push(json!(account));
-            } else if !s.accounts.is_empty() {
-                parts.push(format!(
-                    "account_id IN ({})",
-                    vec!["?"; s.accounts.len()].join(",")
-                ));
-                params.extend(s.accounts.iter().map(|a| json!(a)));
-            }
-            let start = from.into_iter().chain(s.date_from.as_deref()).max();
-            let end = to.into_iter().chain(s.date_to.as_deref()).min();
-            if start.zip(end).is_some_and(|(a, b)| a > b) {
-                continue;
-            }
-            if let Some(start) = start {
-                parts.push("date>=?".into());
-                params.push(json!(start));
-            }
-            if let Some(end) = end {
-                parts.push("date<=?".into());
-                params.push(json!(end));
-            }
-            clauses.push(format!(
-                "({})",
-                if parts.is_empty() {
-                    "1=1".into()
-                } else {
-                    parts.join(" AND ")
-                }
-            ));
-            args.extend(params);
+        if category.is_some_and(|c| c.trim().is_empty()) {
+            return Err("category must be text of at most 80 characters".into());
         }
-        if clauses.is_empty() {
-            return Ok((String::new(), Vec::new()));
-        }
-        let mut statement = format!("({})", clauses.join(" OR "));
-        if let Some(category) = category {
-            if category.trim().is_empty() || category.chars().count() > 80 {
-                return Err("category must be text of at most 80 characters".into());
-            }
-            let wanted = self.tax.normalise(Some(category));
-            let mut nodes = if self.tax.has(&wanted) {
-                self.tax.descendants(&wanted)
-            } else {
-                vec![wanted]
-            };
-            nodes.sort();
-            nodes.dedup();
-            let (expr, params) = self.category_expr();
-            statement.push_str(&format!(
-                " AND {expr} IN ({})",
-                vec!["?"; nodes.len()].join(",")
-            ));
-            args.extend(params);
-            args.extend(nodes.into_iter().map(Value::String));
-        }
-        if let Some(text) = text {
-            let pattern = format!(
-                "%{}%",
-                text.replace('\\', "\\\\")
-                    .replace('%', "\\%")
-                    .replace('_', "\\_")
-            );
-            statement
-                .push_str(" AND (name LIKE ? ESCAPE '\\' OR merchant_name LIKE ? ESCAPE '\\')");
-            args.extend([json!(pattern), json!(pattern)]);
-        }
-        Ok((statement, args))
-    }
-    fn raw(&self, kind: &str, args: &Value) -> Result<Vec<Value>> {
-        let from = date_arg(args, "from")?;
-        let to = date_arg(args, "to")?;
-        let account = text_arg(args, "account", 120)?;
-        let text = text_arg(args, "query", 200)?
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let category = text_arg(args, "category", 80)?;
-        let (clause, params) = self.where_clause(kind, account, from, to, text, category)?;
-        if clause.is_empty() {
-            return Ok(Vec::new());
-        }
-        sql(
-            self.bank,
-            &format!(
-                "SELECT transaction_id,account_id,date,-amount_cents AS amount_cents,currency,name,merchant_name,pending,category_primary,category_detailed,payment_channel,updated_at FROM transactions WHERE ({clause}) AND {} ORDER BY date DESC,transaction_id", rebuild::store::USABLE
-            ),
-            &params,
-        )
-    }
-    fn dollar_rows(&self, kind: &str, args: &Value) -> Result<Vec<Value>> {
-        let rows = self.raw(kind, args)?;
-        if rows.iter().any(|r| r.at("currency") != "USD") {
-            return Err("Totals need transactions in USD. Choose a USD account.".into());
-        }
-        Ok(rows)
-    }
-    fn overlays(&self, raw: Vec<Value>) -> Result<Vec<Value>> {
-        if raw.is_empty() {
-            return Ok(raw);
-        }
-        let merchants = keyed(
-            sql(self.hub, "SELECT * FROM merchants", &[])?,
-            "merchant_key",
-        );
-        let overrides = keyed(
-            sql(self.hub, "SELECT * FROM txn_overrides", &[])?,
-            "transaction_id",
-        );
-        let rules = sql(self.hub, "SELECT * FROM rules ORDER BY id", &[])?;
-        let mut receipts = sql(self.hub, "SELECT * FROM receipts", &[])?
-            .into_iter()
-            .map(|r| (fstr(r.at("id")), r))
-            .collect::<FastIndexMap<_, _>>();
-        for r in receipts.values_mut() {
-            if let Some(checks) = r
-                .at("checks")
-                .as_str()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            {
-                r.as_object_mut()
-                    .unwrap()
-                    .insert("kept".into(), json!(truthy(checks.at("match").at("kept"))));
-            }
-        }
-        let mut cats = foldhash::HashMap::default();
-        for link in sql(
-            self.hub,
-            "SELECT * FROM receipt_links WHERE state='linked' AND category IS NOT NULL",
-            &[],
-        )? {
-            if receipts
-                .get(&fstr(link.at("receipt_id")))
-                .is_some_and(rebuild::engine::receipt_counts)
-            {
-                cats.insert(
-                    link.s("transaction_id").to_string(),
-                    link.s("category").to_string(),
-                );
-            }
-        }
-        let tax = rebuild::taxonomy::Taxonomy::new(sql(
-            self.hub,
-            "SELECT * FROM taxonomy ORDER BY sort,label",
-            &[],
-        )?);
-        let txns =
-            rebuild::engine::apply_overlays(raw, &merchants, &overrides, &rules, &tax, &cats);
-        let mut splits: FastIndexMap<String, Vec<Value>> = FastIndexMap::default();
-        for row in sql(
-            self.hub,
-            "SELECT * FROM txn_splits ORDER BY transaction_id,part",
-            &[],
-        )? {
-            splits
-                .entry(row.s("transaction_id").to_string())
-                .or_default()
-                .push(row);
-        }
-        Ok(rebuild::engine::apply_splits(txns, &splits, &tax)?)
+        let nodes = category.map(|c| {
+            let wanted = self.tax.normalise(Some(c));
+            if self.tax.has(&wanted) { self.tax.descendants(&wanted) } else { vec![wanted] }
+        });
+        // Newest first, so the days asked for are one stretch.
+        let start = to.map_or(0, |d| rows.partition_point(|r| r.s("date") > d));
+        let end = from.map_or(rows.len(), |d| rows.partition_point(|r| r.s("date") >= d));
+        Ok(rows[start..end]
+            .iter()
+            .filter(|r| {
+                let (id, date) = (r.s("account_id"), r.s("date"));
+                account.is_none_or(|a| id == a)
+                    && nodes.as_ref().is_none_or(|n| n.iter().any(|c| c == r.s("category")))
+                    && text.as_ref().is_none_or(|t| ["name", "merchant_name"].iter().any(|k| views::search::plain(r.s(k)).contains(t)))
+                    && scopes.iter().any(|s| s.matches(kind, "read", Some(id), Some(date)))
+            })
+            .collect())
     }
     pub fn assert_transaction(&self, id: &str) -> Result<()> {
         if id.is_empty() || id.chars().count() > 200 {
@@ -538,6 +419,22 @@ impl<'a> Query<'a> {
         Ok(json!({"count":items.len(),"balances":items,"net_worth_cents":total.at("total_cents"),"net_worth":total}))
     }
     pub fn transactions(&self, args: &Value) -> Result<Value> {
+        let (rows, _, others) = self.finished()?;
+        let mut found = self.covered(rows, "transactions", args)?;
+        found.extend(self.covered(others, "transactions", args)?);
+        found.sort_by(|a, b| b.s("date").cmp(a.s("date")));
+        self.listed(found, args)
+    }
+    /// The charges a page card lists: the ones its total counts.
+    pub fn card_transactions(&self, args: &Value) -> Result<Value> {
+        self.listed(self.card_rows(args)?, args)
+    }
+    fn card_rows(&self, args: &Value) -> Result<Vec<&Value>> {
+        let mut rows = self.dollar_rows("transactions", args)?;
+        rows.retain(|r| !rebuild::engine::NOT_COUNTED.contains(&r.s("role")));
+        Ok(rows)
+    }
+    fn listed(&self, mut rows: Vec<&Value>, args: &Value) -> Result<Value> {
         let limit = if args.at("limit").is_null() {
             100
         } else {
@@ -546,10 +443,8 @@ impl<'a> Query<'a> {
                 .filter(|n| (1..=500).contains(n))
                 .ok_or("limit must be a whole number from 1 to 500")?
         } as usize;
-        let mut raw = self.raw("transactions", args)?;
-        let total = raw.len();
-        raw.truncate(limit);
-        let rows = self.overlays(raw)?;
+        let total = rows.len();
+        rows.truncate(limit);
         let scopes = self.granted("transactions", "read")?;
         let mut items = Vec::new();
         for row in rows {
@@ -561,7 +456,7 @@ impl<'a> Query<'a> {
             let category = row.s("category");
             items.push(json!({"id":row.at("transaction_id"),"account_id":if redaction=="full"{row.at("account_id").clone()}else{json!(self.masked_id(row.s("account_id")))},
                 "date":row.at("date"),"amount_cents":row.at("amount_cents"),"currency":row.at("currency"),"category":row.at("category"),"category_path":if self.tax.has(category){json!(self.tax.path(category))}else{row.at("category").clone()},
-                "role":row.at("role"),"pending":truthy(row.at("pending")),"confirmed":truthy(row.at("confirmed")),"spend":rebuild::engine::is_spend(&row),"split_of":row.at("split_of"),"redaction":redaction,"untrusted":untrusted(&row,&["merchant","name","merchant_name","note"])}));
+                "role":row.at("role"),"pending":truthy(row.at("pending")),"confirmed":truthy(row.at("confirmed")),"spend":rebuild::engine::is_spend(row),"split_of":row.at("split_of"),"redaction":redaction,"untrusted":untrusted(row,&["merchant","name","merchant_name","note"])}));
         }
         let mut answer =
             json!({"count":items.len(),"total":total,"truncated":total>items.len(),"items":items});
@@ -593,8 +488,8 @@ impl<'a> Query<'a> {
         if group.is_some_and(|s| !["day", "week", "month", "category"].contains(&s)) {
             return Err("group must be day, week, month or category".into());
         }
-        let rows = self.dollar_rows("transactions", args)?;
-        let total = sum(&rows, |r| r.i("amount_cents"))?;
+        let rows = self.card_rows(args)?;
+        let total = sum(rows.iter().copied(), |r| r.i("amount_cents"))?;
         let mut groups = BTreeMap::<String, (Cents, i64)>::new();
         if let Some(group) = group {
             for row in &rows {
@@ -606,10 +501,7 @@ impl<'a> Query<'a> {
                         .map_err(|_| Error::from("bad date"))?
                         .iso(),
                     "month" => date.month(),
-                    _ => self.tax.leaf_for_plaid(
-                        row.at("category_primary").as_str(),
-                        row.at("category_detailed").as_str(),
-                    ),
+                    _ => row.s("category").to_string(),
                 };
                 let entry = groups.entry(key).or_insert((Cents::ZERO, 0));
                 entry.0 = entry.0.checked_add(Cents(row.i("amount_cents")))?;
@@ -620,37 +512,15 @@ impl<'a> Query<'a> {
             json!({"count":rows.len(),"value":if metric=="sum"{total}else{rows.len()as i64},"groups":groups.into_iter().map(|(k,(total,count))|json!({"key":k,"value":if metric=="sum"{total.0}else{count},"count":count})).collect::<Vec<_>>()}),
         )
     }
-    /// The bills the app counts: bills and debt payments seen in the bank, plus bills on your list the
-    /// bank doesn't show. A bill on your list that the bank shows appears once, as the bank's.
-    pub fn bills(&self) -> Result<Value> {
-        let scopes = self.granted("bills", "read")?;
-        let floor = self
-            .today
-            .add_days(-800)
-            .map_err(|_| Error::from("date overflow"))?
-            .iso();
-        let today = self.today.iso();
-        let start = scopes
-            .iter()
-            .map(|s| s.date_from.as_deref().unwrap_or(&floor))
-            .max()
-            .unwrap_or(&floor);
-        let end = scopes
-            .iter()
-            .map(|s| s.date_to.as_deref().unwrap_or(&today))
-            .min()
-            .unwrap_or(&today);
-        // A grant that starts after today sees no history (the Python twin's _merge_window returns no rows).
-        let raw = if start > end { Vec::new() } else { self.dollar_rows("bills", &json!({"from":start,"to":end}))? };
-        let rows: Vec<Value> = self
-            .overlays(raw)?
-            .into_iter()
-            .filter(|r| {
-                self.redaction(&scopes, r.at("account_id").as_str(), r.at("date").as_str())
-                    .is_ok()
-            })
-            .collect();
-        let detected = rebuild::engine::detect_recurring(&rows, self.today)?;
+    /// The app's recurring charges and bill list, with the person's answers, over the rows this grant covers.
+    fn projected(&self, scopes: &[&Scope]) -> Result<(Vec<Value>, rebuild::bills::BillsRecon)> {
+        let start = scopes.iter().filter_map(|s| s.date_from.as_deref()).max();
+        let end = scopes.iter().filter_map(|s| s.date_to.as_deref()).min();
+        let apart = start.zip(end).is_some_and(|(a, b)| a > b);
+        let rows = if apart { Vec::new() } else { self.dollar_rows("bills", &json!({"from":start,"to":end}))? };
+        // A bill the bank dates ahead stays due until its day, as in the app.
+        let rows = rows.into_iter().filter(|r| r.s("role") != rebuild::engine::UPCOMING);
+        let detected = rebuild::engine::detect_recurring(rows.clone(), self.today)?;
         let marks = keyed(
             sql(self.hub, "SELECT * FROM recurring_marks", &[])?,
             "series_key",
@@ -662,11 +532,19 @@ impl<'a> Query<'a> {
         )?;
         let (recurring, recon) = rebuild::project_bills(
             detected,
-            &rebuild::tx::view(&rows),
+            &rebuild::tx::view(rows),
             &marks,
             &bill_rows,
             self.today,
         )?;
+        Ok((recurring, recon))
+    }
+    /// The bills the app counts: bills and debt payments seen in the bank, plus bills on your list the
+    /// bank doesn't show. A bill on your list that the bank shows appears once, as the bank's.
+    pub fn bills(&self) -> Result<Value> {
+        let scopes = self.granted("bills", "read")?;
+        let today = self.today.iso();
+        let (recurring, recon) = self.projected(&scopes)?;
         let mut items = Vec::new();
         let (mut bank, mut added) = (Vec::new(), Vec::new());
         for r in &recurring {
@@ -699,12 +577,7 @@ impl<'a> Query<'a> {
             if !rebuild::bills::added_bill(b, today.as_str()) {
                 continue;
             }
-            let date = b
-                .at("next_date")
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| b.at("created_at").as_str().and_then(|s| s.get(..10)));
-            let Ok(redaction) = self.redaction(&scopes, None, date) else {
+            let Ok(redaction) = self.redaction(&scopes, None, listed_on(b)) else {
                 continue;
             };
             let next_date = if truthy(b.at("next_date")) {
@@ -795,35 +668,26 @@ impl<'a> Query<'a> {
         include_counts: bool,
     ) -> Result<Value> {
         let (key, start, end) = self.period(period)?;
-        let rows = self.overlays(self.dollar_rows("transactions", &json!({"from":start,"to":end}))?)?;
-        let mut buckets = BTreeMap::<String, Cents>::new();
+        let day = |s: &str| Day::parse_iso(s).map_err(|_| Error::from("bad period"));
+        let mut rows = self.dollar_rows("transactions", &json!({"from":start,"to":end}))?;
+        let today = self.today.iso();
+        rows.retain(|r| r.s("date") <= today.as_str());
+        let (categories, total, income) = views::spent_between(&rows, &self.tax, day(&start)?, day(&end)?, self.today);
+        let low = rows.iter().map(|r| r.s("date")).min();
+        let high = rows.iter().map(|r| r.s("date")).max();
         let mut category_counts = BTreeMap::<String, i64>::new();
-        let (mut total, mut income) = (Cents::ZERO, Cents::ZERO);
-        let (mut count, mut low, mut high) = (0, None::<String>, None::<String>);
-        for row in rows {
-            let d = row.s("date");
-            low = Some(low.map_or_else(|| d.to_string(), |old| old.min(d.to_string())));
-            high = Some(high.map_or_else(|| d.to_string(), |old| old.max(d.to_string())));
-            let amount = Cents(row.i("amount_cents"));
-            if amount.0 > 0 {
-                income = income.checked_add(amount)?;
-                continue;
-            }
-            if !rebuild::engine::is_spend(&row) {
-                continue;
-            }
-            let cat = self.tax.normalise(Some(row.s("category")));
-            let root = self.tax.ancestors(&cat).into_iter().next().unwrap_or(cat);
-            *category_counts.entry(root.clone()).or_default() += 1;
-            let entry = buckets.entry(root).or_default();
-            *entry = entry.checked_sub(amount)?;
-            total = total.checked_sub(amount)?;
-            count += 1;
+        for row in rows.iter().filter(|r| rebuild::engine::is_spend(r)) {
+            let cat = row.s("category");
+            *category_counts.entry(self.tax.ancestors(cat).into_iter().next().unwrap_or_else(|| cat.into())).or_default() += 1;
         }
-        let mut categories: Vec<_> = buckets.into_iter().collect();
-        categories.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+        let count: i64 = category_counts.values().sum();
+        let (_, outside, _) = self.finished()?;
+        let scopes = self.granted("transactions", "read")?;
+        let left_out = self.account_ids().iter()
+            .filter(|a| outside.contains(*a) && scopes.iter().any(|s| s.accounts.is_empty() || s.accounts.contains(a)))
+            .count();
         Ok(
-            json!({"period":key,"from":start,"to":end,"total_cents":total.0,"income_cents":income.0,"transaction_count":count,"by_category":categories.into_iter().map(|(k,v)|{let mut row=json!({"category":k,"path":self.tax.path(&k),"label":self.tax.label(&k),"amount_cents":v.0});if include_counts{row["transaction_count"]=json!(category_counts[&k]);}row}).collect::<Vec<_>>(),"observed_from":low,"observed_to":high}),
+            json!({"period":key,"from":start,"to":end,"total_cents":total,"income_cents":income,"transaction_count":count,"accounts_left_out":left_out,"by_category":categories.into_iter().map(|(k,v)|{let mut row=json!({"category":k,"path":self.tax.path(&k),"label":self.tax.label(&k),"amount_cents":v});if include_counts{row["transaction_count"]=json!(category_counts.get(&k));}row}).collect::<Vec<_>>(),"observed_from":low,"observed_to":high}),
         )
     }
     pub fn subscriptions(&self) -> Result<Value> {
@@ -831,26 +695,10 @@ impl<'a> Query<'a> {
         if scopes.iter().all(|s| !s.accounts.is_empty()) {
             return Err(Error::denied("subscriptions are detected across accounts"));
         }
-        let floor = self
-            .today
-            .add_days(-800)
-            .map_err(|_| Error::from("date overflow"))?
-            .iso();
-        let today = self.today.iso();
-        let start = scopes
-            .iter()
-            .map(|s| s.date_from.as_deref().unwrap_or(&floor))
-            .max()
-            .unwrap_or(&floor);
-        let end = scopes
-            .iter()
-            .map(|s| s.date_to.as_deref().unwrap_or(&today))
-            .min()
-            .unwrap_or(&today);
-        let rows = self.overlays(self.dollar_rows("bills", &json!({"from":start,"to":end}))?)?;
+        let (recurring, recon) = self.projected(&scopes)?;
         let mut items = Vec::new();
-        for row in rebuild::engine::detect_recurring(&rows, self.today)? {
-            if !views::engine::is_subscription(&row)
+        for row in &recurring {
+            if !views::engine::is_subscription(row)
                 || !truthy(row.at("active"))
                 || row.at("counted").as_bool() == Some(false)
             {
@@ -890,9 +738,28 @@ impl<'a> Query<'a> {
             out.insert("redaction".into(), json!(redaction));
             out.insert(
                 "untrusted".into(),
-                untrusted(&row, &["merchant", "merchant_key"]),
+                untrusted(row, &["merchant", "merchant_key"]),
             );
             items.push(Value::Object(out));
+        }
+        // Subscriptions the person added that the bank doesn't show, as on the Bills page.
+        for b in &recon.bills {
+            if !truthy(b.at("keyed")) || truthy(b.at("matched")) || truthy(b.at("ended")) || b.s("kind") != "subscription" {
+                continue;
+            }
+            let Ok(redaction) = self.redaction(&scopes, None, listed_on(b)) else {
+                continue;
+            };
+            let known = !b.at("amount_cents").is_null();
+            let yearly = if known { rebuild::bills::bills_total(&[], &[b])["yearly_cents"].clone() } else { Value::Null };
+            let category = b.s("category");
+            items.push(json!({
+                "series_key": format!("bill:{}", fstr(b.at("id"))), "cadence": rebuild::bills::cadence_of(b),
+                "typical_cents": b.at("amount_cents"), "yearly_cents": yearly, "next_expected": b.at("next_expected"),
+                "last_seen": b.at("last_charge"), "first_seen": null, "occurrences": 0, "category": b.at("category"),
+                "active": true, "category_path": if self.tax.has(category) { json!(self.tax.path(category)) } else { b.at("category").clone() },
+                "redaction": redaction, "untrusted": if truthy(b.at("label")) { json!({"merchant": b.at("label")}) } else { json!({}) },
+            }));
         }
         items.sort_by(|a, b| {
             b.i("yearly_cents")

@@ -373,8 +373,8 @@ class QueryTests(ViewsCase):
         self.assertEqual(counted["value"], summary["transaction_count"])
         self.assertNotEqual(counted["value"], summary["total_cents"])
         category = summary["by_category"][0]["category"]
-        rows = q._rows(None, summary["from"], summary["to"], None, None, "transactions")
-        expected = sum(1 for row in rows if row["amount_cents"] <= 0 and query_mod.engine.is_spend(row)
+        rows = q._rows("transactions", None, summary["from"], summary["to"])
+        expected = sum(1 for row in rows if query_mod.engine.is_spend(row)
                        and q.tax.ancestors(q.tax.normalise(row.get("category") or "other"))[0] == category)
         self.assertGreater(expected, 1)
         filtered = queries.run(q, {"source": "spending", "metric": "count", "filter": {"category": category}})

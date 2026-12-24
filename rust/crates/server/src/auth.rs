@@ -188,17 +188,23 @@ pub fn load_key(p: &Path) -> std::io::Result<Vec<u8>> {
         hub_store::hubdb::private_dir(dir)?;
     }
     let _held = hub_store::heavylock::hold_file(&p.with_extension("key.lock"), true)?;
-    if p.exists() {
+    // An empty file is a first start that was cut off: it never held a key. Any content stays as it is.
+    if p.exists() && std::fs::metadata(p)?.len() > 0 {
         return std::fs::read(p);
     }
     let key = random_bytes::<32>().to_vec();
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(p)?;
+    let new = p.with_extension("key.new");
+    // One left by a stopped start may be open to others.
+    if let Err(e) = std::fs::remove_file(&new) && e.kind() != std::io::ErrorKind::NotFound {
+        return Err(e);
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
     f.write_all(&key)?;
     f.sync_all()?;
+    std::fs::rename(&new, p)?;
+    if let Some(dir) = p.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(key)
 }
 
@@ -588,6 +594,23 @@ pub fn secret_word(mode: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_session_key_heals_and_a_key_with_content_stays() {
+        let dir = std::env::temp_dir().join(format!("plainbook-key-{}", random_hex(8)));
+        let path = dir.join("session.key");
+        let first = load_key(&path).unwrap();
+        assert_eq!((first.len(), load_key(&path).unwrap()), (32, first.clone()));
+        std::fs::write(&path, b"").unwrap();
+        let healed = load_key(&path).unwrap();
+        assert!(healed.len() == 32 && healed != first);
+        assert_eq!(std::fs::read(&path).unwrap(), healed);
+        std::fs::write(&path, b"short").unwrap();
+        assert_eq!(load_key(&path).unwrap(), b"short");
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use axum::http::{HeaderMap, HeaderValue};
 
     #[test]

@@ -266,8 +266,10 @@ pub(super) fn feedback_folder(hub: &mut Hub, body: &Body, viewer: i64, access: &
                 let Some(m) = have(&kind, &r) else { return api(404, "not in this folder") };
                 member_mode = Some(m.at("mode").clone());
                 let (k, rr) = (kind.clone(), r.clone());
+                let (whole, part) = r.split_at(r.find('~').unwrap_or(r.len()));
+                let hold = super::hold_of(&d0, whole).filter(|_| kind == "txn").map(|h| h + part);
                 apply = Box::new(move |hub| {
-                    hub.hub.execute("DELETE FROM folder_members WHERE folder_id=? AND kind=? AND ref=?", params![id, k, rr])?;
+                    hub.hub.execute("DELETE FROM folder_members WHERE folder_id=? AND kind=? AND ref IN (?,?)", params![id, k, rr, hold])?;
                     Ok(vec![])
                 });
             } else {

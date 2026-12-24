@@ -295,12 +295,12 @@ impl Identity {
         let hash = platform::hash(raw);
         let ok:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM access_sessions WHERE token_hash=? AND instance_id=? AND household_id=? AND actor_id=? AND membership_id=? AND auth_version=? AND membership_version=? AND issued_at<=? AND issued_at>? AND expires_at>? AND revoked_at IS NULL)",params![hash,o.instance_id,o.household_id,o.actor_id,o.membership_id,o.auth_version,o.membership_version,at,at-LIFETIME,at],|r|r.get(0)).map_err(|e|e.to_string())?;
         if ok {
-            c.execute(
+            // A full disk or a busy store must not sign anyone out: the session is good, only its new limit isn't saved.
+            let _ = c.execute(
                 "UPDATE access_sessions SET expires_at=min(issued_at+?1,?2+?3) WHERE token_hash=?4 AND revoked_at IS NULL
                  AND (expires_at<min(issued_at+?1,?2+?3)-3600 OR expires_at>min(issued_at+?1,?2+?3))",
                 params![LIFETIME, at, IDLE, hash],
-            )
-            .map_err(|e| e.to_string())?;
+            );
             Ok(o)
         } else {
             Err("invalid session".into())
@@ -364,6 +364,17 @@ mod tests {
         }
         assert!(id.resolve_at(&busy, t + 89 * DAY).is_ok());
         assert!(id.resolve_at(&busy, t + 90 * DAY).is_err(), "the hard limit holds even with daily use");
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_renewed_still_reads() {
+        let (_dir, id, _) = installation();
+        let t = 1_900_000_000;
+        let raw = id.issue_at(t).unwrap();
+        let c = id.connection().unwrap();
+        c.execute_batch("CREATE TRIGGER disk_full BEFORE UPDATE ON access_sessions BEGIN SELECT RAISE(ABORT,'database or disk is full'); END").unwrap();
+        assert!(id.resolve_at(&raw, t + 7200).is_ok());
+        assert!(id.resolve_at(&raw, t + 31 * DAY).is_err(), "it still ends");
     }
 
     #[test]

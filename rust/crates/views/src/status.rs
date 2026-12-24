@@ -121,6 +121,7 @@ pub fn meta(ctx: &Ctx) -> Res {
         "stale": stale_h.is_none_or(|h| h > ctx.cfg.stale_hours), "sync_ok": s.at("last_sync_ok"),
         "error": s.at("error_code"), "institution": s.at("institution"), "transactions": s.at("transactions"),
         "currency_excluded_count": rebuild::currency_exclusions(ctx.money)?.len(),
+        "failing_banks": failing_banks(ctx)?,
         "unusable_count": rebuild::store::unusable(ctx.money)?,
         "today": ctx.today.iso(),
         "categories": tax.as_list(), "roles": roles(),
@@ -130,6 +131,12 @@ pub fn meta(ctx: &Ctx) -> Res {
 
 pub fn roles() -> Value {
     Value::Array(ROLES.iter().map(|r| json!({"id": r, "label": role_label(r)})).collect())
+}
+
+/// Banks whose own last sync failed. `sync_ok` tells only about the bank that synced last.
+fn failing_banks(ctx: &Ctx) -> Res {
+    Ok(rows(ctx.money, "SELECT coalesce(institution_name, 'Your bank') AS name FROM items \
+                        WHERE last_sync_ok=0 OR item_error_code IS NOT NULL ORDER BY name", [])?.iter().map(|r| r.at("name").clone()).collect())
 }
 
 pub fn rules(ctx: &Ctx) -> Res {

@@ -131,11 +131,12 @@ Docker is optional. You need Docker Engine with Compose v2, or Docker Desktop. I
 ```sh
 curl -fsSLO https://github.com/Ken-Jee/plainbook/releases/latest/download/compose.yaml
 tz=$(readlink /etc/localtime | sed -n 's|.*zoneinfo/||p'); tz=${tz:-$(cat /etc/timezone 2>/dev/null)}
+touch .env && chmod 600 .env
 [ -n "$tz" ] && printf '\nTZ=%s\n' "$tz" >> .env || echo "Time zone not found. Add yours to .env, such as TZ=America/New_York"
 docker compose up -d
 ```
 
-The two middle lines save this computer's time zone. Docker uses UTC on its own, so a US evening would count as the next day.
+The three middle lines save this computer's time zone in `.env`, a settings file only you can read. Docker uses UTC on its own, so a US evening would count as the next day.
 
 It pulls the image `ghcr.io/ken-jee/plainbook` (for amd64 and arm64) and starts the app, sync and jobs.
 Open http://127.0.0.1:8151 and create your password. The app asks for a setup code first, so nobody
@@ -175,7 +176,7 @@ the app, or see [Connect a bank](bank-and-files.md#connect-a-bank).
 
 | File | Read by | Holds |
 |---|---|---|
-| `.env` | the app and its workers | app settings (optional; start from `.env.example`) |
+| `.env` | the app and its workers; each gets only the secrets it needs | app settings (optional; start from `.env.example`) |
 | `.env.sync` | the sync worker only | bank keys, if you'd rather not enter them in the app (optional) |
 
 The app never reads `.env.sync`, so a leaked `.env` can't leak a bank key. Keys in `.env.sync` win over
@@ -202,7 +203,7 @@ docker compose -f compose.yaml -f compose.password.yaml up -d
 To skip the `-f` flags next time, put `COMPOSE_FILE=compose.yaml:compose.password.yaml` in `.env`. The
 app runs as user 10001 inside the container, so the file must belong to that user. No sudo?
 `docker run --rm -v "$PWD/secrets:/s" alpine chown 10001:10001 /s/moneyhub_password` does the same. Only
-the app and jobs services get the file; the sync worker never does.
+the app gets the file; the workers never do.
 
 Upgrading from a version before 0.1.0 with a password in `secrets/moneyhub_password`? `compose.yaml` no
 longer reads that file by itself: add `compose.password.yaml` as above, or the app asks for a setup code.
@@ -467,6 +468,8 @@ Check the server settings too. Turn off `MONEYHUB_NO_AUTH` and replace any old p
 
 Allow free space for the expanded backup, another copy at the destination and a copy of the files you are replacing. Docker uses the data volume for the temporary copy. On other systems, set `TMPDIR` to a folder with enough space outside the folders being restored.
 
+Don't copy an older `bank.sqlite` back by hand: use `plainbook restore`, or remove `bank.sqlite-journal` with the old file. A journal left there damages the file you put back.
+
 Check the backup first. Replace `backup.tar.gz` with your file name. `--force` replaces the data that is there now; leave it out on a new, empty data folder.
 
 With the one-line install, `plainbook stop` and `plainbook start` cover the app, sync and jobs:
@@ -544,6 +547,7 @@ With Docker:
 docker compose exec app ls /data/backups
 docker compose stop app sync jobs
 docker compose run --rm app plainbook restore /data/backups/moneyhub-before-v0.1.3-20270115T080000Z.tar.gz --force
+touch .env && chmod 600 .env
 printf '\nPLAINBOOK_VERSION=0.1.1\n' >> .env
 docker compose up -d
 ```
@@ -558,7 +562,7 @@ mv hub.sqlite* bank.sqlite* passkeys.sqlite* before-going-back/
 cp backups/moneyhub-before-v0.1.3-20270115T080000Z/*.sqlite .
 ```
 
-If you set `MONEYHUB_BANK_DB`, move and replace the bank file at that path instead. Under Docker, open a shell in the data
+If you set `MONEYHUB_BANK_DB`, move and replace the bank file at that path instead, and move any `-journal` file beside it too. Under Docker, open a shell in the data
 folder first: `docker compose run --rm -w /data app sh`. Then install the older version as above, and check your balances
 before you delete `before-going-back`.
 

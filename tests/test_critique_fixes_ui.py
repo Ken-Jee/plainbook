@@ -260,6 +260,7 @@ class CritiqueFixesChromium(_Server):
             page.goto(self.base + "/#/dashboard")
             page.wait_for_function("() => document.querySelector('#checks-badge').className.includes(%s)" % json.dumps("ok" if ok else "bad"))
             self.assertEqual(page.is_visible("#checks-badge"), shown, ok)
+            ctx.unroute_all(behavior="ignoreErrors")  # the page may still be asking when the browser closes
 
     def test_what_youve_taught_it_names_the_merchant(self):
         txn = self.api("GET", "/api/transactions", query={"limit": "1"})["items"][0]

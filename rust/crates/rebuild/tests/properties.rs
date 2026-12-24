@@ -271,7 +271,10 @@ fn check_totals(v: &Value) -> usize {
         let mut own: BTreeMap<&str, i64> = BTreeMap::new();
         for t in txns.iter().filter(|t| s(&t["date"]).starts_with(m)) {
             let c = i(&t["amount_cents"]);
+            let later = s(&t["date"])[..10] > s(&v["as_of"])[..10];
+            assert_eq!(s(&t["role"]) == "upcoming", later, "{}: only money dated after today is upcoming", t["transaction_id"]);
             match s(&t["role"]) {
+                "upcoming" => {}
                 "income" => income += c,
                 "transfer" => transfers += c,
                 _ => {

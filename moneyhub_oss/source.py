@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
+from contextlib import closing
 from pathlib import Path
 
 
@@ -29,7 +31,29 @@ def _ro_authorizer(action, table, column, *_):
     return sqlite3.SQLITE_DENY
 
 
+def mend(path: Path) -> None:
+    """A program stopped in the middle of a bank write leaves a journal beside the file, and SQLite then refuses every
+    read-only reader until something that may write undoes the half write. This undoes it, and nothing else: only when
+    that journal is what stops a reader, never waiting for a running import, which holds the locks SQLite checks."""
+    if not Path(f"{Path(path).resolve()}-journal").exists():
+        return
+
+    def look(mode: str) -> None:
+        with closing(sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=0)) as conn:
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    try:
+        look("ro")
+    except sqlite3.Error as stopped:
+        if getattr(stopped, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
+            return
+        try:
+            look("rw")
+        except sqlite3.Error as e:
+            sys.stderr.write(f"bank data: a bank write was cut off and could not be undone yet ({e})\n")
+
+
 def connect_ro(path: Path) -> sqlite3.Connection:
+    mend(path)
     if Path(path).exists():
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
     else:
@@ -68,7 +92,7 @@ class MoneySource:
 
     def accounts(self) -> list[dict]:
         mask = "a.mask" if self._has_col("accounts", "mask") else "NULL AS mask"
-        sql = f"""SELECT a.account_id, a.item_id, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask},
+        sql = f"""SELECT a.account_id, a.item_id, i.env, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask},
                         b.current_cents, b.available_cents, b.limit_cents, b.currency, b.fetched_at
                  FROM accounts a
                  LEFT JOIN items i ON i.item_id = a.item_id
@@ -80,6 +104,11 @@ class MoneySource:
         for account in accounts:
             if account["account_id"] in excluded:
                 account.update(currency_excluded=True, current_cents=None, available_cents=None, limit_cents=None)
+            # SimpleFIN and bank files send money owed as a negative number, and some banks as a positive one. Plaid's sign is defined.
+            if account.pop("env") in ("simplefin", "file") and account["type"] in ("credit", "loan"):
+                account["owed_unsigned"] = True
+                if account["current_cents"] is not None:
+                    account["current_cents"] = abs(account["current_cents"])
         return accounts
 
     def balance_history(self, account_id: str) -> list[dict]:
@@ -106,6 +135,12 @@ class MoneySource:
             args = (since,)
         sql += " ORDER BY date DESC, transaction_id"
         return [dict(r) for r in self.conn.execute(sql, args)]
+
+    def failing_banks(self) -> list[str]:
+        """Banks whose own last sync failed. `last_sync_ok` tells only about the bank that synced last."""
+        return [r[0] for r in self.conn.execute(
+            "SELECT coalesce(institution_name, 'Your bank') AS name FROM items "
+            "WHERE last_sync_ok=0 OR item_error_code IS NOT NULL ORDER BY name")]
 
     def unusable_count(self) -> int:
         return self.conn.execute(f"SELECT count(*) FROM transactions WHERE NOT {USABLE}").fetchone()[0]

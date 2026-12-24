@@ -12,7 +12,28 @@ WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", 
 IN_WORDS = re.compile(r"\b(got|received|receive|income|paid me|refund|refunded|earned|deposit|deposited|sold)\b", re.I)
 VERBS = re.compile(r"^(?:money|m|spent|spend|paid|pay|bought|buy|cash|got|received)\b", re.I)
 _NUM = r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d{1,6}(?:[.,]\d{1,2})?"
-_AMOUNT = re.compile(rf"(?<![\w/.])([-+])?\$\s?({_NUM})(?!\.?\d|,\d|\w|/\d)|(?<![\w/.$])(?<!\d,)([-+])?({_NUM})(?!\.?\d|,\d|[\w/%:])")
+_AMOUNT = re.compile(rf"(?<![\w/.])([-+])?\$\s?({_NUM})(?!\.?\d|,\d|\w|[/:]\d)|(?<![\w/.$])(?<!\d[,:])([-+])?({_NUM})(?!\.?\d|,\d|[\w/%:])")
+# "50 cents", "50¢" and "50c" are cents.
+_CENT_SIGN = re.compile(r"(?<=\d)\s?[¢￠]")
+_JOINED_CENTS = re.compile(r"(?<=\d)c(?:ents?)?\b", re.I)
+_CENTS = re.compile(r"[\s-]?(?:cents?|pennies)\b", re.I)
+# The number alone is not the amount: "$2 grand", "$1 200", "$1 and 50 cents", "one dollar 50 cents", "50 ct", "3 quarters".
+_TIMES = re.compile(r"[\s-]?(?:k(?!-)|hundred|thousand|grand|mil|million|bn|billion|lakhs?|crores?)\b", re.I)
+_SPLIT_DOLLARS = re.compile(r"[-+]?\$\s?(?:(?:[1-9]['’ ]\d{3}|10['’ ]000)(?![\w%/:])|[\d,]+(?:\s?(?:dollars?|bucks))?,?\s(?:(?:and|&)\s)?\d{1,2}\s?(?:c|cents)\b)", re.I)
+_DOLLARS_BEFORE = re.compile(r"\b(?:dollars?|bucks?)[\s,]*(?:(?:and|&)\s)?$", re.I)
+_COINS = re.compile(r"[\s-]?(?:c(?![#+-]|\s?(?:batter|cell))|cts?(?!\s?scan)|dimes|nickels|quarters)\b", re.I)
+# Money in another currency: a sign or code beside the number, or a currency word after it.
+_SIGN = "[¢-¥֏؋৲৳฿៛₠-⃀﷼￠￡￥￦]"
+_CODE = "(?:eur|gbp|jpy|cad|aud|nzd|chf|cny|rmb|hkd|sgd|inr|krw|mxn|brl|sek|nok|dkk|pln|czk|huf|ils|zar|thb|idr|myr|twd|vnd|aed|kr)"
+_OTHER_DOLLARS = r"(?:canadian|australian|new zealand|hong kong|singapore)\s(?:dollars?|bucks)"
+_COIN = (r"(?:euros?|pounds?|quid|pence|yen|yuan|won(?!\s?ton)|rupees?|pesos?|francs?|kron[aeo]r?|zloty|forint|rou?bles?|lira|shekels?|baht|"
+         r"ringgit|rupiah|dirhams?|riyals?|rand|reais|centavos?|centimes?|円|元|원)")
+_FOREIGN = re.compile(rf"{_SIGN}\s?\d|\d\s?{_SIGN}|\b{_CODE}\s?\d|\d\s?(?:{_CODE}|{_COIN}|{_OTHER_DOLLARS})\b"
+                      r"|(?<!\w)(?:ca?|cad|au?|aud|nz|hk|s|r|mx|nt)\$\s?\d", re.I)
+# After $: "$40 CAD" and "$40 CAD for lunch" are Canadian dollars, "$40 CAD drawing course" is a course.
+_FOREIGN_AFTER = re.compile(rf"\s?(?:{_CODE}\b(?!\s+(?!(?:for|on|at|in|to|from|and|today|yesterday)\b)\w)|{_OTHER_DOLLARS}\b)", re.I)
+_LETTER = r"A-Za-zÀ-ÖØ-öø-\u1fff\u2c00-\u2dff\u3040-\ud7ff\uf900-\ufdff"
+_WORD = re.compile(rf"[{_LETTER}][{_LETTER}'’&.-]*")
 _MD = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2}|\d{4}))?\b")
 _FILLER = {"money", "m", "spent", "spend", "paid", "pay", "bought", "buy", "on", "for", "at", "the", "a", "an", "to", "of", "in", "and",
            "today", "yesterday", "dollars", "dollar", "bucks", "usd", "got", "received", "from", "was", "i", "my", "me", "just", "last"}
@@ -64,22 +85,33 @@ def parse(text: str, today: date) -> dict:
                 break
     if day > today or (today - day).days > MAX_BACK_DAYS:
         raise NotAnEntry("date out of range")
+    body = _CENT_SIGN.sub(" cents ", body)
+    if not _AMOUNT.search(body):
+        body = _JOINED_CENTS.sub(" cents", body)
     hits = list(_AMOUNT.finditer(body))
     dollars = [h for h in hits if h.group(2)]
+    if _FOREIGN_AFTER.match(body, dollars[0].end()) if dollars else _FOREIGN.search(body):
+        raise NotAnEntry("only US dollars can be added, like $12.50")
     pick = dollars[0] if dollars else (hits[0] if len(hits) == 1 else None)
     if pick is None:
         raise NotAnEntry("no single amount")
-    if not dollars and not VERBS.match(raw) and not pick.group(3):
+    unit = _CENTS.match(body, pick.end())
+    if not dollars and not VERBS.match(raw) and not pick.group(3) and not unit:
         raise NotAnEntry("a bare number needs $, a sign or a money word")
     sign, num = (pick.group(1), pick.group(2)) if pick.group(2) else (pick.group(3), pick.group(4))
     if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?", num):
         num = num.replace(",", "")
-    cents = int(round(float(num.replace(",", ".")) * 100))
+    value = float(num.replace(",", "."))
+    whole_cents = unit and value >= 1  # "0.50 cents" is half a dollar
+    if (_TIMES.match(body, pick.end()) or (_SPLIT_DOLLARS.match(body, pick.start()) if dollars else _COINS.match(body, pick.end()))
+            or unit and _DOLLARS_BEFORE.search(body[:pick.start()]) or whole_cents and (dollars or value % 1)):
+        raise NotAnEntry("write the amount in digits, like $0.50 or $1200")
+    cents = int(value) if whole_cents else int(round(value * 100))
     if not 1 <= cents <= MAX_CENTS:
         raise NotAnEntry("amount out of range")
     incoming = sign == "+" or (sign != "-" and bool(IN_WORDS.search(raw)))
-    rest = (body[:pick.start()] + " " + body[pick.end():])
-    words = [w for w in re.findall(r"[A-Za-z][A-Za-z'&.-]*", rest) if w.lower() not in _FILLER and w.lower() not in WEEKDAYS]
+    rest = (body[:pick.start()] + " " + body[(unit or pick).end():])
+    words = [w for w in _WORD.findall(rest) if w.lower() not in _FILLER and w.lower() not in WEEKDAYS]
     note = " ".join(words)[:80] or ("Money in" if incoming else "Cash")
     return {"amount_cents": cents if incoming else -cents, "date": day.isoformat(), "note": note}
 

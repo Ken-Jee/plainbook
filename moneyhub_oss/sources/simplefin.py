@@ -67,6 +67,24 @@ def _day(epoch) -> date | None:
         return None
 
 
+def _own_day(epoch) -> str:
+    """The day it was here, when that time has passed and the UTC day is a later one; else empty. A time on the
+    exact hour is a whole day, stamped at midnight or noon somewhere, so its UTC day stands."""
+    day = _day(epoch)
+    if day is None or float(epoch) % 3600 == 0 or float(epoch) > datetime.now(timezone.utc).timestamp():
+        return ""
+    own = datetime.fromtimestamp(float(epoch)).date()
+    return own.isoformat() if own < day else ""
+
+
+def stored_day(t: dict, before: str | None, today: str) -> str:
+    """The day to save: never one after today here for a time that has passed. A charge saved with the day it was
+    here keeps it, and one the bank gives no day keeps the day it was first seen, so neither moves later."""
+    if t["own_day"] is None:
+        return min(before if _saved_day(before) else today, today)
+    return t["own_day"] if t["own_day"] and (t["date"] > today or before == t["own_day"]) else t["date"]
+
+
 def _rows(obj, key):
     rows = obj.get(key) if isinstance(obj, dict) else None
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
@@ -92,18 +110,25 @@ def _check_id(row):
 def parse_transaction(account: dict, t: dict, item_id: str) -> dict:
     _check_id(t)
     amount = _amount(t.get("amount"))
-    day = _day(t.get("posted")) or _day(t.get("transacted_at"))
+    at = "posted" if _day(t.get("posted")) else "transacted_at"
+    day, own, bought = _day(t.get(at)), _own_day(t.get(at)), _day(t.get("transacted_at"))
     if day is None:
         if t.get("posted") != 0 and t.get("pending") is not True:
             raise SourceError("SimpleFIN sent an invalid date. Try syncing again.")
-        day = datetime.now(timezone.utc).date()
+        day, own = datetime.now(timezone.utc).date(), None
+    pending = bool(t.get("pending")) or not t.get("posted")
+    purchase = (_own_day(t["transacted_at"]) or bought.isoformat()) if bought and bought <= day else None
+    if pending and own:
+        # A hold keeps its UTC day here: the charge it becomes is found by that day.
+        purchase = day.isoformat()
     return {"transaction_id": f"{account['id']}:{t['id']}", "account_id": account["id"], "item_id": item_id,
-            "date": day.isoformat(), "authorized_date": None, "amount_cents": -amount,
+            "date": day.isoformat(), "amount_cents": -amount, "own_day": own,
+            "authorized_date": purchase,
             "currency": _text(account.get("currency"), 12), "name": _text(t.get("description")),
-            "merchant_name": None, "pending": int(bool(t.get("pending")) or not t.get("posted")),
+            "merchant_name": None, "pending": int(pending),
             "pending_transaction_id": None, "category_primary": None, "category_detailed": None,
             "payment_channel": None, "logo_url": None, "website": None,
-            "bought": str(_day(t.get("transacted_at")) or "")}
+            "bought": str(bought or "")}
 
 
 def _account(a, item_id: str) -> tuple[dict, list[dict]]:
@@ -196,6 +221,17 @@ def _range_notice(error) -> bool:
     return not re.search(r"(was|were|been) (capped|cut|limited|shortened|truncated)", msg) and (limit is None or "recommend" in msg)
 
 
+def _only_bank(said: str, payload: dict):
+    """The connection a plain sentence is about: the only one it names after "connection to". None when a name is part
+    of another one, or two connections may be at the same bank."""
+    rows = [c for c in payload.get("connections") or [] if isinstance(c, dict)]
+    names = [(c.get("conn_id"), _text(c.get("name") or c.get("org_name"), 80) or "", _text(c.get("org_name"), 80) or "") for c in rows]
+    found = [(conn, name.lower()) for conn, name, _ in names if name and re.search(rf"\b[Cc]onnection to {re.escape(name)}(\W|$)", said)]
+    if len(found) == 1 and sum(found[0][1] in name.lower() or found[0][1] in org.lower() for _, name, org in names) == 1:
+        return found[0][0]
+    return None
+
+
 def reported(payload: dict, accounts: list[dict], unread=()) -> tuple[str | None, bool, set]:
     """What SimpleFIN reported: a line to show, whether it can touch every account, and the accounts it names."""
     accounts = [*accounts, *unread]
@@ -214,7 +250,7 @@ def reported(payload: dict, accounts: list[dict], unread=()) -> tuple[str | None
              for c in payload.get("connections") or [] if isinstance(c, dict)}
     lines, general, named, login = [], False, set(), False
     for e in errors:
-        e = e if isinstance(e, dict) else {"msg": e}
+        e = e if isinstance(e, dict) else {"msg": e, "conn_id": _only_bank(str(e), payload)}
         name = None
         login = login or str(e.get("code") or "").endswith(".auth")
         if e.get("account_id"):
@@ -491,7 +527,8 @@ class SimpleFinSource:
             ours = f"item_id IN (SELECT item_id FROM items WHERE env='{ENV}')"
             cols = ("transaction_id", "account_id", "date", "amount_cents", "name", "updated_at")
             holds = [dict(zip(cols, h)) for h in st.db.execute(
-                f"SELECT {', '.join(cols)} FROM transactions WHERE {ours} AND pending=1 ORDER BY date DESC, transaction_id")
+                f"""SELECT transaction_id, account_id, max(date, coalesce(authorized_date, date)) AS date, amount_cents, name, updated_at
+                    FROM transactions WHERE {ours} AND pending=1 ORDER BY 3 DESC, transaction_id""")
                 if _saved_day(h[2])]
             went = [dict(zip((*cols[:-1], "went"), h)) for h in st.db.execute(
                 f"SELECT {', '.join(cols[:-1])}, went FROM simplefin_holds ORDER BY date DESC, transaction_id")]
@@ -530,14 +567,15 @@ class SimpleFinSource:
                     (item_id, ENV, self.cipher().encrypt(access), store.now()))
                 st.record_run(item_id, started, False, None, "SIMPLEFIN_ERROR")
                 raise
-            cols = ("transaction_id", "account_id", "amount_cents", "name", "updated_at", "pending_transaction_id")
+            cols = ("transaction_id", "account_id", "amount_cents", "name", "updated_at", "pending_transaction_id", "date")
             known = {row[0]: dict(zip(cols, row)) for row in st.db.execute(f"SELECT {', '.join(cols)} FROM transactions WHERE {ours}")}
             became = followed(holds, went, got["transactions"], known, saved, got["covered"], today)
+            removed = gone_holds(holds, got["transactions"], known, got["covered"], became)
             for t in got["transactions"]:
                 t["pending_transaction_id"] = became.get(t["transaction_id"]) or known.get(t["transaction_id"], {}).get("pending_transaction_id")
+                t["date"] = stored_day(t, known.get(t["transaction_id"], {}).get("date"), date.today().isoformat())
             added = [t for t in got["transactions"] if t["transaction_id"] not in known]
             modified = [t for t in got["transactions"] if t["transaction_id"] in known]
-            removed = gone_holds(holds, got["transactions"], known, got["covered"], became)
             fetched, note = store.now(), got["note"]
             balance_days = dict(st.db.execute("SELECT account_id, date(max(fetched_at)) FROM balances GROUP BY account_id"))
             for a in got["accounts"]:

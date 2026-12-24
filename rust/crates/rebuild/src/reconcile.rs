@@ -91,13 +91,13 @@ pub fn reconcile(x: &Inputs) -> Result<Value, Error> {
     let empty_own: HashMap<&str, Cents> = HashMap::new();
     for &m in &months {
         let in_month = by_month_txns.get(m).unwrap_or(&empty_vec);
-        let total = py::sum(in_month.iter().filter(|t|t.role_with(tax)!="superseded").map(|t| t.amount))?;
+        let total = py::sum(in_month.iter().filter(|t| !engine::NOT_COUNTED.contains(&t.role_with(tax))).map(|t| t.amount))?;
         let bm = py::obj(ts.at("by_month").at(m));
         let spend = py::sum(bm.iter().filter(|(n, _)| tax.depth(n) == 0).map(|(_, v)| Cents(py::int_of(v))))?;
         let recon = py::sub(py::add(ts.at("income_by_month").c(m), ts.at("transfers_by_month").c(m))?, spend)?;
         let n_roles = in_month.iter().filter(|t| t.role_with(tax) == "income").count()
             + in_month.iter().filter(|t| t.role_with(tax) == "transfer").count()
-            + in_month.iter().filter(|t| t.role_with(tax) == "superseded").count()
+            + in_month.iter().filter(|t| engine::NOT_COUNTED.contains(&t.role_with(tax))).count()
             + in_month.iter().filter(|t| t.spend).count();
         if recon != total || n_roles != in_month.len() {
             bad_months += 1;
@@ -114,7 +114,7 @@ pub fn reconcile(x: &Inputs) -> Result<Value, Error> {
     }
     checks.push(check("partition", "Every transaction counted once", bad_months == 0 && bad_nodes == 0,
         format!("{} months checked, {bad_months} off; {bad_nodes} nodes not equal to own rows + children", months.len()),
-        "income + transfers − spend equals active transaction amounts; replaced pending rows remain in their own non-counting bucket; every category equals its own rows plus subcategories"));
+        "income + transfers − spend equals active transaction amounts; replaced pending rows and charges dated after today remain in their own non-counting bucket; every category equals its own rows plus subcategories"));
 
     let ids: Vec<&str> = txns.iter().map(|t| t.id).collect();
     let mut pend_ids: HashSet<&str> = txns.iter().filter(|t| t.pending && t.role_with(tax)!="superseded").map(|t| t.id).collect();
@@ -210,8 +210,15 @@ pub fn reconcile(x: &Inputs) -> Result<Value, Error> {
                 (*t, up)
             })
             .collect();
+        // Investments and loans change value without a transaction, so their past balances cannot be walked back.
+        // Nor can a card's whose bank gave both signs: which of the two was debt is not known.
+        let snaps = x.history.get(a.s("account_id")).map(Vec::as_slice).unwrap_or(&[]);
+        let unsigned = a.t("owed_unsigned");
+        let gave = |sign: i64| snaps.iter().any(|s| s.i("current_cents").signum() == sign);
+        let walks = a.s("type") == "depository" || credit && !(unsigned && gave(1) && gave(-1));
         let judge = |snap: &Value, sd: Day| -> Result<&'static str, Error> {
             let cur = Cents(py::int_of(snap.at("current_cents")));
+            let cur = if unsigned { Cents(cur.0.abs()) } else { cur };
             let late = late_rows(&posted, snap.at("fetched_at"));
             let mut cands = Vec::new();
             for day in [sd, add_days(sd, -1)?] {
@@ -234,8 +241,7 @@ pub fn reconcile(x: &Inputs) -> Result<Value, Error> {
             }
             Ok("off")
         };
-        let snaps = x.history.get(a.s("account_id")).map(Vec::as_slice).unwrap_or(&[]);
-        for snap in snaps {
+        for snap in snaps.iter().filter(|_| walks) {
             let Some(sd) = snapshot_day(snap.at("fetched_at")) else { continue };
             if snap.at("current_cents").is_null() || sd < first || sd >= as_of {
                 continue;
@@ -251,7 +257,7 @@ pub fn reconcile(x: &Inputs) -> Result<Value, Error> {
     checks.push(check("balances", "Balances match the bank", off == 0 && inconsistent == 0,
         format!("{} accounts, {compared} past snapshots compared, {off} off, {inconsistent} accounts with an inconsistent walk-back; notes: {lagged} snapshots on {} accounts matched {}-{} days behind the rows (bank lag)",
                 x.accounts.len(), lag_accts.len(), SNAPSHOT_LAG_DAYS[0], SNAPSHOT_LAG_DAYS[1]),
-        "the balance shown is the bank's latest figure; walking it back through the posted transactions reproduces the bank's earlier snapshots (on the fetch's day or the day before, leaving out rows the bank posted, back-dated, after that fetch). A snapshot that matches only 2-3 days earlier is the bank's balance trailing rows the feed already had: a note, not a failure"));
+        "the balance shown is the bank's latest figure; for cash accounts and cards, walking it back through the posted transactions reproduces the bank's earlier snapshots (on the fetch's day or the day before, leaving out rows the bank posted, back-dated, after that fetch). A snapshot that matches only 2-3 days earlier is the bank's balance trailing rows the feed already had: a note, not a failure"));
 
     let (mut sign_bad, mut holds) = (0, 0);
     for a in x.accounts {
@@ -308,8 +314,12 @@ pub fn reconcile(x: &Inputs) -> Result<Value, Error> {
                 .and_then(|c| CADENCES.iter().find(|x| x.0 == c))
                 .map_or(5, |x| x.2);
             let due = py::day_of(b.at("date"))?;
-            let typ = ser.map_or(Cents::ZERO, |s| s.c("typical_cents"));
-            let band = ser.is_some_and(|s| s.t("band"));
+            let right_size = |amount: Cents| {
+                ser.is_none_or(|s| {
+                    let typ = s.c("typical_cents").0;
+                    if s.t("band") { (amount.0.abs() - typ).abs() as f64 <= 0.12 * typ as f64 + 100.0 } else { crate::engine::pays_bill(s, -amount) }
+                })
+            };
             let mut hit = false;
             for t in by_mk.get(mk).unwrap_or(&empty_vec) {
                 if t.amount >= Cents::ZERO {
@@ -317,7 +327,7 @@ pub fn reconcile(x: &Inputs) -> Result<Value, Error> {
                 }
                 let td = t.day()?;
                 if td.days_since(due).abs() <= tol && (t.pending || td <= as_of)
-                    && (!band || ((t.amount.0.abs() - typ.0).abs() as f64) <= 0.12 * typ.0 as f64 + 100.0)
+                    && right_size(t.amount)
                 {
                     hit = true;
                     break;

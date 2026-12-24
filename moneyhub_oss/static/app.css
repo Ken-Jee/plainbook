@@ -1183,6 +1183,7 @@ body.dragging { -webkit-user-select: none; user-select: none; -webkit-touch-call
 .nw-page .mo-accts .nw-needs-balance .chev { display: block; }
 .nw-needs-balance .t, .nw-needs-balance .s { white-space: normal; overflow: visible; }
 .nw-incomplete { margin: 0 8px 8px; }
+.mo-accts + .nw-incomplete { margin-top: var(--sp-2); }
 .account-review { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-3); }
 .account-review .cap, .connection-help { margin: 0; }
 .conn-missing .t, .conn-missing .s { white-space: normal; overflow: visible; }

@@ -118,6 +118,35 @@ the installer again with --force to replace it."
 }
 
 # --- Downloads -------------------------------------------------------------------------------------
+# curl refuses a redirect to plain http. GNU Wget 1 has no option for that (its --https-only is only for
+# recursive downloads), so this follows the redirects itself and stops at one that is not https.
+# BusyBox wget (Alpine) CANNOT insist on https: it follows every redirect by itself, and may not check
+# certificates either. There only the SHA-256 check in install() is left. It catches a damaged download, but
+# not someone on the way who replaces SHA256SUMS as well. With curl installed, this path is not used.
+fetch_wget() {  # fetch_wget URL FILE
+  if [ -n "${PLAINBOOK_DOWNLOAD_BASE:-}" ] || ! wget --help 2>&1 | grep -q max-redirect; then
+    wget -q -O "$2" "$1"
+    return
+  fi
+  # Wget2 (Fedora) can insist, but reports success when it refuses a redirect: then there is no file.
+  if wget --version 2>&1 | grep -q Wget2; then
+    wget -q --https-only -O "$2" "$1" && [ -s "$2" ]
+    return
+  fi
+  url=$1 hops=0
+  while [ $hops -lt 10 ]; do
+    case $url in
+      https://*) ;;
+      *) say "Plainbook: the download was sent on to an address that is not https: $url" >&2; return 1 ;;
+    esac
+    if said=$(LC_ALL=C wget -S --max-redirect=0 -O "$2" "$url" 2>&1); then return 0; fi
+    url=$(printf '%s\n' "$said" | tr -d '\r' | sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*/\1/p' | tail -n 1)
+    [ -n "$url" ] || { printf '%s\n' "$said" | tail -n 3 >&2; return 1; }
+    hops=$((hops + 1))
+  done
+  return 1
+}
+
 fetch() {  # fetch URL FILE
   if have curl; then
     if [ -n "${PLAINBOOK_DOWNLOAD_BASE:-}" ]; then
@@ -125,7 +154,7 @@ fetch() {  # fetch URL FILE
     else
       curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$2" "$1"
     fi
-  elif have wget; then wget -q -O "$2" "$1"
+  elif have wget; then fetch_wget "$1" "$2"
   else die "this needs curl or wget to download Plainbook"
   fi
 }

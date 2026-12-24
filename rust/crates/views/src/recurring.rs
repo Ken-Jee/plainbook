@@ -19,7 +19,7 @@ pub(crate) fn transaction_series<'a>(d: &'a Value, t: &Value) -> Option<&'a Valu
 
 /// Of the series that hold this transaction, the one for its merchant and direction nearest its amount.
 fn closest_series<'a>(holding: impl Iterator<Item = &'a Value>, t: &Value) -> Option<&'a Value> {
-    let key = format!("{}|{}", t.s("merchant_key"), if t.i("amount_cents") > 0 { "in" } else { "out" });
+    let key = format!("{}|{}", t.s("merchant_key"), if crate::folders::whole_cents(t) > 0 { "in" } else { "out" });
     let prefix = format!("{key}@");
     holding.filter(|r| r.s("series_key") == key || r.s("series_key").starts_with(&prefix))
         .min_by_key(|r| ((crate::folders::whole_cents(t).abs() - r.i("typical_cents")).abs(), r.s("series_key")))
@@ -109,6 +109,25 @@ fn keyed_views(v: &View, notes: &[(Value, Value)]) -> Vec<Value> {
             "rules": if b.is("rules") { b.at("rules").clone() } else { json!([]) }}));
     }
     out
+}
+
+/// The subscriptions Bills adds up, found in the bank or added by hand: how many, their yearly cost, and how many have no amount.
+/// A free trial counts once it ends.
+pub(crate) fn counted_subs(v: &View) -> (usize, i64, usize) {
+    let today = v.as_of.iso();
+    let running: Vec<&Value> = arr(v.d.at("bills"), "bills")
+        .iter()
+        .filter(|b| b.s("trial_state") == "confirmed" && b.s("trial_ends_on") > today.as_str())
+        .map(|b| b.at("id"))
+        .collect();
+    let keyed = keyed_views(v, &[]);
+    let bank = arr(&v.d, "recurring")
+        .iter()
+        .filter(|r| engine::is_subscription(r) && r.is("active") && engine::counts_as_due(r) && !running.contains(&r.at("keyed_bill_id")));
+    let added = keyed.iter().filter(|k| k.s("kind") == "subscription" && !k.is("ended") && !running.contains(&k.at("bill_id")));
+    bank.chain(added).fold((0, 0, 0), |(n, yearly, unknown), r| {
+        (n + 1, yearly + r.i("yearly_cents"), unknown + usize::from(r.at("yearly_cents").is_null()))
+    })
 }
 
 pub fn suggested(ctx: &Ctx, tax: &Taxonomy) -> Result<Vec<Value>, Fail> {

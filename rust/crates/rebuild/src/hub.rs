@@ -17,7 +17,8 @@ fn keyed(rows: Vec<Value>, key: &str) -> FastIndexMap<String, Value> {
     rows.into_iter().map(|r| (value_str(r.at(key)), r)).collect()
 }
 
-fn transactions(money: &Connection) -> Result<Vec<Value>, Error> {
+/// The bank's charges, newest first; with `only`, those of these accounts (a JSON list).
+fn transactions(money: &Connection, only: Option<&str>) -> Result<Vec<Value>, Error> {
     let mut logo = Vec::new();
     for c in ["logo_url", "website"] {
         logo.push(if has_col(money, "transactions", c)? { c.to_string() } else { format!("NULL AS {c}") });
@@ -25,10 +26,10 @@ fn transactions(money: &Connection) -> Result<Vec<Value>, Error> {
     let sql = format!(
         "SELECT transaction_id, account_id, date, authorized_date, -amount_cents AS amount_cents, currency, name, merchant_name, pending, \
          pending_transaction_id, category_primary, category_detailed, payment_channel, updated_at, {} FROM transactions \
-         WHERE {} ORDER BY date DESC, transaction_id",
-        logo.join(", "), crate::store::USABLE
+         WHERE {} {} ORDER BY date DESC, transaction_id",
+        logo.join(", "), crate::store::USABLE, if only.is_some() { "AND account_id IN (SELECT value FROM json_each(?))" } else { "" }
     );
-    rows_then(money, &sql, [], &engine::OVERLAY_KEYS)
+    rows_then(money, &sql, rusqlite::params_from_iter(only), &engine::OVERLAY_KEYS)
 }
 
 pub fn bank_view(money: &Connection, hub: &Connection) -> Result<Vec<Value>, Error> {
@@ -36,7 +37,7 @@ pub fn bank_view(money: &Connection, hub: &Connection) -> Result<Vec<Value>, Err
     let merchants = keyed(rows(hub, "SELECT * FROM merchants", [])?, "merchant_key");
     let overrides = keyed(rows(hub, "SELECT * FROM txn_overrides", [])?, "transaction_id");
     let rules = rows(hub, "SELECT * FROM rules ORDER BY id", [])?;
-    Ok(engine::apply_overlays(transactions(money)?, &merchants, &overrides, &rules, &tax, &HashMap::new()))
+    Ok(engine::apply_overlays(transactions(money, None)?, &merchants, &overrides, &rules, &tax, &HashMap::new()))
 }
 
 // Older file imports could label a foreign balance USD. Check both sides of the ledger.
@@ -68,6 +69,14 @@ pub fn classified_accounts(money: &Connection, hub: &Connection) -> Result<Vec<V
             a["classification_source"] = json!("user_override");
             a["classification_updated_at"] = c.at("updated_at").clone();
         }
+        // SimpleFIN and bank files send money owed as a negative number, and some banks as a positive one. Plaid's sign is defined.
+        let env = py::obj_mut(a).shift_remove("env");
+        if matches!(env.as_ref().and_then(Value::as_str), Some("simplefin" | "file")) && matches!(a.s("type"), "credit" | "loan") {
+            a["owed_unsigned"] = json!(true);
+            if let Some(cents) = a.at("current_cents").as_i64() {
+                a["current_cents"] = json!(cents.abs());
+            }
+        }
     }
     Ok(accounts)
 }
@@ -76,7 +85,7 @@ fn accounts(money: &Connection) -> Result<Vec<Value>, Error> {
     let order = crate::store::balance_order(money)?;
     let mask = if has_col(money, "accounts", "mask")? { "a.mask" } else { "NULL AS mask" };
     let sql = format!(
-        "SELECT a.account_id, a.item_id, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask}, \
+        "SELECT a.account_id, a.item_id, i.env, i.institution_id, a.name, a.official_name, a.type, a.subtype, a.updated_at, {mask}, \
          b.current_cents, b.available_cents, b.limit_cents, b.currency, b.fetched_at FROM accounts a \
          LEFT JOIN items i ON i.item_id = a.item_id LEFT JOIN balances b ON b.account_id = a.account_id \
          AND b.fetched_at = (SELECT fetched_at FROM balances WHERE account_id = a.account_id ORDER BY {order} LIMIT 1) ORDER BY a.type, a.subtype, a.name"
@@ -270,7 +279,36 @@ pub fn project_bills(
     Ok((recurring, recon_bills))
 }
 
-pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Result<Value, Error> {
+/// Give charges dated after today the role that no total counts.
+fn mark_upcoming(txns: &mut [Value], as_of: Day) {
+    let today = as_of.iso();
+    for t in txns.iter_mut().filter(|t| engine::is_upcoming(t.s("date"), t.s("role"), &today)) {
+        py::obj_mut(t).insert("role".into(), json!(engine::UPCOMING));
+    }
+}
+
+fn without_upcoming<'a, 'b>(rows: &'a [Tx<'b>]) -> Cow<'a, [Tx<'b>]> {
+    let later = |t: &Tx| t.role_of() == engine::UPCOMING;
+    if rows.iter().any(later) { Cow::Owned(rows.iter().filter(|t| !later(t)).cloned().collect()) } else { Cow::Borrowed(rows) }
+}
+
+struct Ledger {
+    tax: Taxonomy,
+    merchants: FastIndexMap<String, Value>,
+    overrides: FastIndexMap<String, Value>,
+    rules: Vec<Value>,
+    accounts: Vec<Value>,
+    bank_amounts: FastIndexMap<String, Cents>,
+    entry_rows: Vec<Value>,
+    entry_match: IndexMap<i64, String>,
+    splits: FastIndexMap<String, Vec<Value>>,
+    rside: ReceiptSide,
+    txns: Vec<Value>,
+}
+
+/// The finished rows every figure is added up from: the bank's dollar charges and cash entries, with the person's
+/// sorting, splits and receipts applied. With `outside`, the same for the accounts that the totals leave out.
+fn ledger(stores: &Stores, as_of: Day, outside: Option<&BTreeSet<String>>) -> Result<Ledger, Error> {
     let (hub, money) = (stores.hub, stores.money);
     let tax = Taxonomy::new(rows(hub, "SELECT * FROM taxonomy ORDER BY sort, label", [])?);
     let merchants = keyed(rows(hub, "SELECT * FROM merchants", [])?, "merchant_key");
@@ -278,14 +316,17 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
     let rules = rows(hub, "SELECT * FROM rules ORDER BY id", [])?;
     let accounts = classified_accounts(money, hub)?;
     let excluded: HashSet<_> = accounts.iter().filter(|a| a.t("currency_excluded")).map(|a| a.s("account_id")).collect();
-    let mut raw = transactions(money)?;
-    raw.retain(|t| t.s("currency") == "USD" && !excluded.contains(t.s("account_id")));
+    let mut raw = transactions(money, outside.map(|ids| json!(ids).to_string()).as_deref())?;
+    if outside.is_none() {
+        raw.retain(|t| t.s("currency") == "USD" && !excluded.contains(t.s("account_id")));
+    }
     let bank = entries::Bank::view(&raw);
     let bank_amounts: FastIndexMap<String, Cents> = bank.iter().map(|b| (value_str(b.id), Cents(py::int_of(b.amount)))).collect();
-    let entry_rows = rows(hub, "SELECT * FROM entries ORDER BY id", [])?;
+    let entry_rows = if outside.is_some() { Vec::new() } else { rows(hub, "SELECT * FROM entries ORDER BY id", [])? };
     let entry_match = entries::match_bank(&entry_rows, &bank)?;
     let extra = entries::raw_rows(&entry_rows, &entry_match, as_of);
-    if !extra.is_empty() {
+    let moved = engine::settle_days(&mut raw, &entry_match.values().map(String::as_str).collect(), &as_of.iso());
+    if moved || !extra.is_empty() {
         raw.extend(extra);
         let order = py::order(&raw.iter().map(|t| std::cmp::Reverse(t.s("date"))).collect::<Vec<_>>());
         raw = py::permute(raw, order);
@@ -304,7 +345,26 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
             receipt_cats.insert(value_str(ln.at("transaction_id")), ln.s("category").to_string());
         }
     }
-    let txns = engine::apply_splits(engine::apply_overlays(raw, &merchants, &overrides, &rules, &tax, &receipt_cats), &splits, &tax)?;
+    let mut txns = engine::apply_splits(engine::apply_overlays(raw, &merchants, &overrides, &rules, &tax, &receipt_cats), &splits, &overrides, &tax)?;
+    mark_upcoming(&mut txns, as_of);
+    Ok(Ledger { tax, merchants, overrides, rules, accounts, bank_amounts, entry_rows, entry_match, splits, rside, txns })
+}
+
+/// The `txns` of `data` alone, for a quick command that needs nothing else.
+pub fn finished_rows(stores: &Stores, as_of: Day) -> Result<Vec<Value>, Error> {
+    Ok(ledger(stores, as_of, None)?.txns)
+}
+
+/// The accounts that no total counts because they are not in US dollars, and their finished rows, newest first.
+pub fn outside_rows(stores: &Stores, as_of: Day) -> Result<(BTreeSet<String>, Vec<Value>), Error> {
+    let accounts = currency_exclusions(stores.money)?;
+    let txns = if accounts.is_empty() { Vec::new() } else { ledger(stores, as_of, Some(&accounts))?.txns };
+    Ok((accounts, txns))
+}
+
+pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Result<Value, Error> {
+    let (hub, money) = (stores.hub, stores.money);
+    let Ledger { tax, merchants, overrides, rules, accounts, bank_amounts, entry_rows, entry_match, splits, rside, txns } = ledger(stores, as_of, None)?;
     let tv = tx::view(&txns);
     let merged = engine::merge_splits(&txns)?;
     let base = txns.as_ptr() as usize;
@@ -315,10 +375,12 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
             Cow::Owned(v) => Tx::new(v),
         })
         .collect();
+    // A bill the bank dates ahead stays due until its day.
+    let (by_today, mv) = (without_upcoming(&tv), without_upcoming(&mv));
     let (recurring, recurring_members) = engine::detect_with_members(&mv, as_of)?;
     let marks = keyed(rows(hub, "SELECT * FROM recurring_marks", [])?, "series_key");
     let bill_rows = rows(hub, "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id", [])?;
-    let (mut recurring, mut recon_bills) = project_bills(recurring, &tv, &marks, &bill_rows, as_of)?;
+    let (mut recurring, mut recon_bills) = project_bills(recurring, &by_today, &marks, &bill_rows, as_of)?;
     let stmt_rows = statements::load(hub)?;
     statements::attach(&mut recon_bills.bills, &stmt_rows)?;
     let stmt_nt = statements::not_tracked(hub)?;
@@ -326,7 +388,7 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
     let payday_hint = setting_json(hub, "paydays")?;
     let mut paydays = bills::confirm_paydays(&recurring, &payday_hint, as_of)?;
     let hint_date = if paydays.t("next") && paydays.at("source").as_str() == Some("calendar") { Some(py::day_of(paydays.at("next"))?) } else { None };
-    let p = project(hub, &mut recurring, &mut recon_bills.bills, &tv, &mv, &payday_hint, as_of)?;
+    let p = project(hub, &mut recurring, &mut recon_bills.bills, &by_today, &mv, &payday_hint, as_of)?;
     let src = p.days.first().and_then(|d0| {
         let in_first = py::arr(d0.at("series"));
         py::arr(p.pay.at("active")).iter().find(|pp| in_first.contains(pp.at("key"))).map(|pp| pp.at("source").clone())

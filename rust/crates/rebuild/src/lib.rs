@@ -4,7 +4,7 @@ pub mod engine;
 pub mod entries;
 pub mod folders;
 mod hub;
-pub use hub::{classified_accounts, currency_exclusions};
+pub use hub::{classified_accounts, currency_exclusions, finished_rows, outside_rows};
 pub mod paysuggest;
 pub mod planner;
 pub mod py;

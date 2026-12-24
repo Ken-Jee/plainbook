@@ -216,8 +216,11 @@ class Store:
         stamp = now()
         counts = {"added": 0, "modified": 0, "removed": 0}
         placeholders = ",".join("?" * (len(TXN_COLS) + 1))
-        updates = ", ".join(f"{c}=excluded.{c}" for c in TXN_COLS[1:]) + ", updated_at=excluded.updated_at"
-        changed = " OR ".join(f"transactions.{c} IS NOT excluded.{c}" for c in TXN_COLS[1:])
+        differs = [f"transactions.{c} IS NOT excluded.{c}" for c in TXN_COLS[1:]]
+        changed = " OR ".join(differs)
+        # A day of purchase that was not known before does not make an old charge new.
+        news = " OR ".join(d for d in differs if "authorized_date" not in d) + " OR transactions.authorized_date IS NOT NULL"
+        updates = ", ".join(f"{c}=excluded.{c}" for c in TXN_COLS[1:]) + f", updated_at=CASE WHEN {news} THEN excluded.updated_at ELSE transactions.updated_at END"
         with self.transaction():
             for kind, rows in (("added", added), ("modified", modified)):
                 for t in rows:

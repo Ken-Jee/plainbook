@@ -132,7 +132,7 @@ def run(binary):
                 with request('GET','/api/transactions.csv?'+tagq+'&limit=1&offset=9999') as response:
                     assert response.headers['Content-Type'] == 'text/csv; charset=utf-8'
                     assert 'attachment' in response.headers['Content-Disposition']
-                    rows = list(csv.DictReader(io.StringIO(response.read().decode('utf-8'))))
+                    rows = list(csv.DictReader(io.StringIO(response.read().decode('utf-8-sig'))))
                 assert [r['id'] for r in rows] == [t['id'] for t in listed['items']]
                 assert len(rows) == listed['total'] == 1
                 assert sum(int(r['amount_cents']) for r in rows) == listed['sum_cents'] == target['amount_cents']
@@ -236,8 +236,8 @@ def run(binary):
             bulk=api('GET','/api/transactions?q=Bulk%20export&limit=500')
             assert bulk['total']==601 and len(bulk['items'])==500 and bulk['next_offset']==500
             with request('GET','/api/transactions.csv?q=Bulk%20export&limit=1') as response:
-                rows=list(csv.DictReader(io.StringIO(response.read().decode())))
-            assert len(rows)==601 and len({r['id'] for r in rows})==601
+                rows=list(csv.DictReader(io.StringIO(response.read().decode('utf-8-sig'))))
+            assert list(rows[0])[0]=='id' and len(rows)==601 and len({r['id'] for r in rows})==601
             assert sum(int(r['amount_cents']) for r in rows)==-180901
             # Words in any order, a month and whole dollars: the list, its pages, its totals and the export agree.
             words='/api/transactions?q=june%20%241%20export%20bulk'
@@ -250,7 +250,7 @@ def run(binary):
                 paged+=part['items']; offset=part['next_offset']
             assert [t['id'] for t in paged]==[t['id'] for t in whole['items']]
             with request('GET',words.replace('?','.csv?')) as response:
-                assert [r['id'] for r in csv.DictReader(io.StringIO(response.read().decode()))]==[t['id'] for t in paged]
+                assert [r['id'] for r in csv.DictReader(io.StringIO(response.read().decode("utf-8-sig")))]==[t['id'] for t in paged]
             assert api('GET','/api/transactions?q=inf')['total']==0
             # One folder, the same money on every screen and on the command line.
             key=bulk['items'][0]['merchant_key']

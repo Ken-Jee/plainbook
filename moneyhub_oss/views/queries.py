@@ -5,6 +5,7 @@ import re
 from datetime import date, timedelta
 
 from ..agents import audit as audit_mod
+from ..taxonomy import OUTFLOW_ROLES
 
 SOURCES = ("transactions", "balances", "bills", "subscriptions", "spending")
 GROUPS = ("day", "week", "month", "category")
@@ -184,7 +185,7 @@ def _transactions(q, spec: dict) -> dict:
     filt = spec.get("filter") or {}
     limit = spec.get("limit", 100)
     category = filt.get("category")
-    found = q.search_transactions(None, filt.get("account"), filt.get("from"), filt.get("to"), limit, category)
+    found = q.search_transactions(None, filt.get("account"), filt.get("from"), filt.get("to"), limit, category, card=True)
     summary = q.transaction_summary(filt.get("account"), filt.get("from"), filt.get("to"), category,
                                     spec.get("group"), spec["metric"])
     return _out("transactions", spec, found["items"], summary["value"], summary["count"], summary["groups"],
@@ -233,6 +234,13 @@ def _spending(q, spec: dict) -> dict:
     counted = spec["metric"] == "count"
     found = q.spending_summary(period, include_counts=counted)
     rows = _category(found["by_category"], filt.get("category"))
+    part = filt.get("category")
+    # The summary names top-level groups only, so a subcategory is added up from its own transactions.
+    if part in q.tax.nodes and q.tax.depth(part) > 0 and q.tax.role(part) in OUTFLOW_ROLES:
+        own = q.transaction_summary(None, found["from"], found["to"], part)
+        if own["count"]:
+            rows.append({"category": part, "path": q.tax.path(part), "label": q.tax.label(part), "amount_cents": -own["value"],
+                         "transaction_count": own["count"]})
     group = spec.get("group")
     groups = []
     if group == "category":

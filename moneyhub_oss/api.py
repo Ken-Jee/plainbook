@@ -7,17 +7,21 @@ import os
 import re
 import secrets
 import threading
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import backup, bills as billsmod, catbars, connections as conns, engine, entries as entriesmod, folders as foldersmod, hubdb, notify, paysuggest, periods as periodsmod, planner as plannermod, plugins as pluginmod, search as searchmod, statements, syncer, trials as trialsmod, webpush
+from . import backup, bills as billsmod, catbars, connections as conns, engine, entries as entriesmod, folders as foldersmod, hubdb, ledger, notify, paysuggest, periods as periodsmod, planner as plannermod, plugins as pluginmod, search as searchmod, statements, syncer, trials as trialsmod, webpush
 from .agents import audit as agent_audit, scopes as agent_scopes, tokens as agent_tokens
 from .config import Config
 from .receipts import categorize as rcat, match as rmatch, store as rstore, upload as rupload
-from .source import MoneySource
+from .source import MoneySource, mend
 from .taxonomy import OUTFLOW_ROLES, PLAID_MAP, ROLES, ROLE_LABEL, slug
 
 SERIES_KINDS = billsmod.SERIES_KINDS
+KEPT = 200  # the answers of the newest saves that came with a key, one row each in settings
+# They repeat what the person typed, also what was deleted since, so none stays longer than a day.
+OLD = "DELETE FROM settings WHERE key LIKE 'once:%' AND value < strftime('%Y-%m-%dT%H:%M:%S','now','-1 day')"
 FOLDER_KEYS = {"name", "slug", "kind", "ref", "mode", "slugs"}
 FB_KEYS = {"target", "id", "action", "scope", "category", "parts", "check_key", "bill_id", "note", "pattern", "field"} | FOLDER_KEYS
 FB_ACTIONS = {
@@ -141,6 +145,9 @@ def _tags(raw: str | None) -> list[str]:
 
 
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}")
+# An Undo puts back old values, so it stops when they were changed after what it undoes.
+CHANGED = "it was changed again since, so this can't be undone"
+CONFIRMS = ("state", "amount_cents", "trial_state", "trial_ends_on")
 _TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
 
 
@@ -209,6 +216,7 @@ class Hub:
         self.hub = hubdb.open_hub(cfg.hub_db)
         hubdb.seed_taxonomy(self.hub)
         foldersmod.seed_starters(self.hub, hubdb.load_taxonomy(self.hub))
+        self.hub.execute(OLD)
         self.plugins = pluginmod.load(cfg.plugins)
         self.lock = threading.RLock()
         self._version = 0
@@ -219,6 +227,23 @@ class Hub:
         self.money.close()
         self.hub.close()
 
+    @contextmanager
+    def _tx(self):
+        """All of it or nothing, also when the program is stopped half way."""
+        if self.hub.in_transaction:
+            yield
+            return
+        self.hub.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.hub.execute("COMMIT")
+        except BaseException:
+            if self.hub.in_transaction:  # a full disk ends it by itself
+                self.hub.execute("ROLLBACK")
+            raise
+        finally:
+            self._bump()
+
     def _fresh_money(self, ino: int | None = None) -> None:
         if ino is None:
             try:
@@ -226,6 +251,7 @@ class Hub:
             except OSError:
                 ino = 0
         with self.lock:
+            mend(self.cfg.bank_db)
             if self.money.ino != ino:
                 self.money.close()
                 self.money = MoneySource(self.cfg.bank_db)
@@ -252,36 +278,21 @@ class Hub:
         except OSError:
             mtime, ino = 0, 0
         with self.lock:
+            self._fresh_money(ino)
             dv = self.hub.execute("PRAGMA data_version").fetchone()[0]
             key = (mtime, ino, self._version, _today().isoformat(), dv)
             if self._cache and self._cache[0] == key:
                 return self._cache[1]
-            self._fresh_money(ino)
-            tax = hubdb.load_taxonomy(self.hub)
-            merchants = {r["merchant_key"]: r for r in hubdb.rows(self.hub, "SELECT * FROM merchants")}
-            overrides = {r["transaction_id"]: r for r in hubdb.rows(self.hub, "SELECT * FROM txn_overrides")}
-            rules = hubdb.rows(self.hub, "SELECT * FROM rules ORDER BY id")
-            accounts = self.money.accounts()
-            excluded = {a["account_id"] for a in accounts if a.get("currency_excluded")}
-            raw = [t for t in self.money.transactions() if t["currency"] == "USD" and t["account_id"] not in excluded]
-            bank_amounts = {t["transaction_id"]: t["amount_cents"] for t in raw}
-            entry_rows = hubdb.rows(self.hub, "SELECT * FROM entries ORDER BY id")
-            entry_match = entriesmod.match_bank(entry_rows, raw)
-            extra = entriesmod.raw_rows(entry_rows, entry_match, _today())
-            if extra:
-                raw = sorted(raw + extra, key=lambda t: t["date"], reverse=True)
-            splits: dict[str, list[dict]] = {}
-            for p in hubdb.rows(self.hub, "SELECT * FROM txn_splits ORDER BY transaction_id, part"):
-                splits.setdefault(p["transaction_id"], []).append(p)
-            rside = self._receipt_side()
-            receipt_cats = {ln["transaction_id"]: ln["category"] for ln in rside["links"] if ln["state"] == "linked" and ln["category"]
-                            and engine.receipt_counts(rside["receipts"].get(ln["receipt_id"]) or {})}
-            txns = engine.apply_splits(engine.apply_overlays(raw, merchants, overrides, rules, tax, receipt_cats), splits, tax)
-            del raw
             as_of = _today()
+            led = ledger.build(self.money, self.hub, as_of)
+            tax, merchants, overrides, rules, accounts = led["tax"], led["merchants"], led["overrides"], led["rules"], led["accounts"]
+            bank_amounts, entry_rows, entry_match = led["bank_amounts"], led["entries"], led["entry_match"]
+            splits, rside, txns = led["splits"], led["receipts"], led["txns"]
+            # A bill the bank dates ahead stays due until its day.
+            by_today = [t for t in txns if t["role"] != engine.UPCOMING]
             marks = {r["series_key"]: r for r in hubdb.rows(self.hub, "SELECT * FROM recurring_marks")}
             bill_rows = hubdb.rows(self.hub, "SELECT * FROM bills WHERE active=1 AND state='confirmed' ORDER BY due_day, id")
-            recurring, recon_bills = billsmod.project(txns, marks, bill_rows, as_of)
+            recurring, recon_bills = billsmod.project(by_today, marks, bill_rows, as_of)
             stmt_rows = statements.load(self.hub)
             statements.attach(recon_bills["bills"], stmt_rows)
             stmt_nt = statements.not_tracked(self.hub)
@@ -289,7 +300,7 @@ class Hub:
             payday_hint = self._setting_json("paydays")
             paydays = billsmod.confirm_paydays(recurring, payday_hint, as_of)
             hint_date = date.fromisoformat(paydays["next"]) if paydays.get("next") and paydays["source"] == "calendar" else None
-            proj, pay, days, plan_n, drifts, rule_rows = self._project(recurring, recon_bills["bills"], txns, payday_hint, as_of)
+            proj, pay, days, plan_n, drifts, rule_rows = self._project(recurring, recon_bills["bills"], by_today, payday_hint, as_of)
             src = next((p["source"] for p in pay["active"] if days and p["key"] in days[0]["series"]), None)
             if paydays.get("source") is None and src == "hand":
                 paydays.update(source="hand", next=days[0]["date"], basis="your paycheck, entered by hand")
@@ -367,6 +378,7 @@ class Hub:
                 "stale": stale_h is None or stale_h > self.cfg.stale_hours, "sync_ok": s.get("last_sync_ok"),
                 "error": s.get("error_code"), "institution": s.get("institution"), "transactions": s.get("transactions"),
                 "currency_excluded_count": len(self.money.currency_exclusions()),
+                "failing_banks": self.money.failing_banks(),
                 "unusable_count": self.money.unusable_count(),
                 "today": _today().isoformat(),
                 "categories": tax.as_list(), "roles": [{"id": r, "label": ROLE_LABEL[r]} for r in ROLES],
@@ -388,7 +400,7 @@ class Hub:
         if plan and not plan["rows"]:
             plan = None
         upcoming = _upcoming(rec)
-        ins = engine.insights(txns, rec, accounts, as_of, tax, d["ts"], sts)
+        ins = engine.insights(txns, rec, accounts, as_of, tax, d["ts"], sts, self._counted_subs(d))
         checks = self.checks()
         changed = self._changed(d, q.get("since"))
         action = self._action(d, checks, sts)
@@ -478,7 +490,7 @@ class Hub:
         labels = None
         for a in accounts:
             own = [t for t in txns if t["account_id"] == a["account_id"]]
-            credit_acct = a["type"] == "credit"
+            credit_acct = a["type"] in ("credit", "loan")
             hist = engine.daily_balances(a.get("current_cents") or 0, own, as_of, days, credit=credit_acct)
             labels = [h[0] for h in hist]
             for i, h in enumerate(hist):
@@ -495,7 +507,7 @@ class Hub:
             allowed = set(tax.descendants(cat))
             items = [t for t in items if t["category"] in allowed]
         if q.get("role"):
-            items = [t for t in items if t.get("role") == q["role"]]
+            items = [t for t in items if q["role"] in (t.get("role"), t.get("role") == engine.UPCOMING and tax.role(t["category"]))]
         if q.get("account"):
             items = [t for t in items if t["account_id"] == q["account"]]
         if q.get("month"):
@@ -520,8 +532,8 @@ class Hub:
 
             def hit(t):
                 account = names.get(t["account_id"]) or ("Your entries" if t["account_id"] == entriesmod.ENTRY_ACCOUNT else "")
-                hay = f"{t['merchant']} {t.get('name') or ''} {t.get('merchant_name') or ''} {tax.path(t['category'])} {t.get('note') or ''} {' '.join(t.get('tags') or [])}\n{account}".lower()
-                return find.hit(t["date"], t["amount_cents"], hay)
+                hay = f"{t['merchant']} {t.get('name') or ''} {t.get('merchant_name') or ''} {tax.path(t['category'])} {t.get('note') or ''} {' '.join(t.get('tags') or [])}\n{account}"
+                return find.hit(t["date"], t["amount_cents"], searchmod.plain(hay))
             items = [t for t in items if hit(t)]
         return items
 
@@ -561,15 +573,15 @@ class Hub:
     def transaction(self, tid: str) -> dict:
         d = self.data()
         t = next((x for x in d["txns"] if x["transaction_id"] == tid), None)
-        if not t and tid in d["splits"]:
+        if not t:
             t = next((x for x in d["txns"] if x.get("split_of") == tid), None)
         if not t:
             raise ApiError(404, "no such transaction")
         names = {a["account_id"]: a["name"] for a in d["accounts"]}
-        same = [x for x in d["txns"] if x["merchant_key"] == t["merchant_key"]]
+        same = engine.counting([x for x in d["txns"] if x["merchant_key"] == t["merchant_key"]])
         v = _txn_view(t, names, d["tax"])
         v["merchant_stats"] = {"count": len(same), "total_cents": sum(x["amount_cents"] for x in same),
-                               "first": min(x["date"] for x in same), "last": max(x["date"] for x in same)}
+                               "first": min((x["date"] for x in same), default=None), "last": max((x["date"] for x in same), default=None)}
         v["raw_name"] = t.get("name")
         v["plaid_category"] = t.get("category_detailed") or t.get("category_primary")
         m = d["merchants"].get(t["merchant_key"])
@@ -727,6 +739,28 @@ class Hub:
         self._bump()
         return {"id": nid, "parent_id": parent, "label": label}
 
+    def _merge_plans(self, moved: list[str], target: str) -> None:
+        """The merged category plans what all of them planned, month by month. A month in which none has a plan has none."""
+        months: dict[str, list[dict]] = {}
+        for cat in [*moved, target]:
+            for b in hubdb.rows(self.hub, "SELECT * FROM budget_versions WHERE category=?", (cat,)):
+                months.setdefault(b["month_from"], []).append(b)
+            if cat != target:
+                self.hub.execute("DELETE FROM budgets WHERE category=?", (cat,))
+        now: dict[str, dict] = {}
+        for month in sorted(months):
+            for b in months[month]:
+                now.pop(b["category"], None)
+                if not b["removed"]:
+                    now[b["category"]] = b
+            if not now:
+                self.hub.execute("INSERT OR IGNORE INTO budget_stops(category, month_from) VALUES(?,?)", (target, month))
+                continue
+            rollover = now[target]["rollover"] if target in now else max(b["rollover"] for b in now.values())
+            self.hub.execute("INSERT INTO budgets(category, month_from, amount_cents, rollover) VALUES(?,?,?,?) "
+                             "ON CONFLICT(category, month_from) DO UPDATE SET amount_cents=excluded.amount_cents, rollover=excluded.rollover",
+                             (target, month, sum(b["amount_cents"] for b in now.values()), rollover))
+
     def patch_node(self, nid: str, body: dict) -> dict:
         tax = hubdb.load_taxonomy(self.hub)
         if nid not in tax.nodes:
@@ -752,26 +786,27 @@ class Hub:
             if role is not None and role not in ROLES:
                 raise ApiError(400, "unknown role")
             n["role"] = role
+        if n.get("parent_id") and ("parent_id" in body or "role" in body):
+            n["role"] = None  # only a top-level group has a role of its own
         merged = None
-        if body.get("merge_into"):
-            target = _str(body, "merge_into")
-            if target not in tax.nodes or target == nid or target in tax.descendants(nid):
-                raise ApiError(400, "bad merge target")
-            merged = target
-            n["archived"], n["merged_into"] = 1, target
-            for old in tax.descendants(nid):
-                for table, col in (("merchants", "category"), ("txn_overrides", "category"), ("rules", "category"), ("bills", "category"), ("txn_splits", "category"),
-                                   ("item_rules", "category"), ("receipt_items", "category"), ("receipt_links", "category")):
-                    self.hub.execute(f"UPDATE {table} SET {col}=? WHERE {col}=?", (target, old))
-                self.hub.execute("UPDATE budgets SET category=? WHERE category=? AND NOT EXISTS (SELECT 1 FROM budgets b2 WHERE b2.category=? AND b2.month_from=budgets.month_from)", (target, old, target))
-                self.hub.execute("DELETE FROM budgets WHERE category=?", (old,))
-                if old != nid:
-                    self.hub.execute("UPDATE taxonomy SET archived=1, merged_into=?, updated_at=? WHERE id=?", (target, hubdb.now(), old))
-        if "archived" in body and not merged:
-            n["archived"] = 1 if body["archived"] else 0
-        self.hub.execute("UPDATE taxonomy SET label=?, parent_id=?, role=?, archived=?, merged_into=?, updated_at=? WHERE id=?",
-                         (n["label"], n.get("parent_id"), n.get("role"), int(n.get("archived") or 0), n.get("merged_into"), hubdb.now(), nid))
-        self._bump()
+        with self._tx():
+            if body.get("merge_into"):
+                target = _str(body, "merge_into")
+                if target not in tax.nodes or target == nid or target in tax.descendants(nid):
+                    raise ApiError(400, "bad merge target")
+                merged = target
+                n["archived"], n["merged_into"] = 1, target
+                self._merge_plans(tax.descendants(nid), target)
+                for old in tax.descendants(nid):
+                    for table, col in (("merchants", "category"), ("txn_overrides", "category"), ("rules", "category"), ("bills", "category"), ("txn_splits", "category"),
+                                       ("item_rules", "category"), ("receipt_items", "category"), ("receipt_links", "category")):
+                        self.hub.execute(f"UPDATE {table} SET {col}=? WHERE {col}=?", (target, old))
+                    if old != nid:
+                        self.hub.execute("UPDATE taxonomy SET archived=1, merged_into=?, updated_at=? WHERE id=?", (target, hubdb.now(), old))
+            if "archived" in body and not merged:
+                n["archived"] = 1 if body["archived"] else 0
+            self.hub.execute("UPDATE taxonomy SET label=?, parent_id=?, role=?, archived=?, merged_into=?, updated_at=? WHERE id=?",
+                             (n["label"], n.get("parent_id"), n.get("role"), int(n.get("archived") or 0), n.get("merged_into"), hubdb.now(), nid))
         return {"id": nid, "label": n["label"], "parent_id": n.get("parent_id"), "role": n.get("role"), "archived": bool(n.get("archived")), "merged_into": n.get("merged_into")}
 
     def spend(self, q: dict) -> dict:
@@ -842,10 +877,10 @@ class Hub:
             month = _month(month, ts["current"])
         shown_month = month or ts["current"]
         kids = [{**ts["nodes"][c], "month_cents": ts["by_month"].get(shown_month, {}).get(c, 0)} for c in tax.kids(nid)]
-        kids = [k for k in kids if k["all_time_cents"]]
+        kids = [k for k in kids if k["all_time_cents"] or k["month_cents"]]
         own_cents = ts["own_by_month"].get(shown_month, {}).get(nid, 0)
         merchants: dict[str, dict] = {}
-        for t in items:
+        for t in engine.counting(items):
             m = merchants.setdefault(t["merchant_key"], {"merchant_key": t["merchant_key"], "merchant": t["merchant"], "count": 0, "cents": 0, "last": t["date"], "category": t["category"]})
             m["count"] += 1
             m["cents"] += -t["amount_cents"]
@@ -909,7 +944,7 @@ class Hub:
             "confirmed": items[0]["confirmed"], "source": items[0]["category_source"],
             "meta": {k: m.get(k) for k in ("what", "reason", "confidence", "kind", "label")},
             "series": s, "bill": bill, "raw_names": sorted({t.get("name") or "" for t in items})[:3],
-            "monthly": engine.monthly_series(items, months),
+            "monthly": engine.monthly_series(engine.counting(items), months),
             "charges": [{"date": t["date"], "amount_cents": t["amount_cents"], "pending": bool(t["pending"]), "id": t["transaction_id"]} for t in sorted(whole, key=lambda t: t["date"])],
             "on_time": engine.on_time(whole, due_day) if s and s["kind"] in ("bill", "subscription", "debt_payment") else [],
             "stats": stats, "typical_month_cents": typical,
@@ -1119,10 +1154,14 @@ class Hub:
         cat = _str(body, "category")
         if cat not in tax.nodes or tax.plan_role(cat) in ("excluded", "income"):
             raise ApiError(400, "not a spending category")
+        month_from = _month(_str(body, "month_from"), _today().isoformat()[:7])
+        planned = self.hub.execute("SELECT amount_cents, rollover, removed FROM budget_versions WHERE category=? AND month_from<=? "
+                                   "ORDER BY month_from DESC LIMIT 1", (cat, month_from)).fetchone()
+        if planned and not planned["removed"]:  # what is left out stays as it is in that month's plan
+            body = {"amount_cents": planned["amount_cents"], "rollover": planned["rollover"], **body}
         amount = _int(body, "amount_cents", required=True)
         if amount < 0:
             raise ApiError(400, "amount must be >= 0")
-        month_from = _month(_str(body, "month_from"), _today().isoformat()[:7])
         rollover = 1 if body.get("rollover", True) else 0
         self.hub.execute("INSERT INTO budgets(category, month_from, amount_cents, rollover) VALUES(?,?,?,?) "
                          "ON CONFLICT(category, month_from) DO UPDATE SET amount_cents=excluded.amount_cents, rollover=excluded.rollover",
@@ -1148,9 +1187,10 @@ class Hub:
         d = self.data()
         month = d["as_of"].isoformat()[:7]
         n = 0
-        for s in engine.suggest_budgets(d["txns"], d["as_of"], d["tax"]):
-            self.set_budget({**s, "month_from": month})
-            n += 1
+        with self._tx():
+            for s in engine.suggest_budgets(d["txns"], d["as_of"], d["tax"]):
+                self.set_budget({**s, "month_from": month})
+                n += 1
         return {"created": n}
 
     def recurring(self) -> dict:
@@ -1358,6 +1398,12 @@ class Hub:
                         "next_cents": b.get("next_cents"), "orig_date": b.get("next_orig_date"), "rules": b.get("rules") or []})
         return out
 
+    def _counted_subs(self, d: dict) -> list[dict]:
+        """The subscriptions Bills adds up, found in the bank or added by hand. A free trial counts once it ends."""
+        running = {k for k, t in self._trial_notes().items() if t["trial_ends_on"] > d["as_of"].isoformat()}
+        return [r for r in d["recurring"] if engine.is_subscription(r) and r["active"] and r["counted"] and r.get("keyed_bill_id") not in running] \
+            + [k for k in self._keyed_views(d) if k["kind"] == "subscription" and not k["ended"] and k["bill_id"] not in running]
+
     def _trial_notes(self) -> dict:
         today = _today()
         return {r["id"]: {"note": v["note"], "trial_ends_on": v["trial_ends_on"], "trial_state": r["trial_state"], "phase": v["phase"]}
@@ -1386,6 +1432,8 @@ class Hub:
             row = self.hub.execute("SELECT * FROM bills WHERE id=?", (bid,)).fetchone() if bid else None
             if not row or not (row["kind"] or row["next_date"] or row["cadence"]):
                 raise ApiError(404, "no such subscription")
+            if isinstance(it.get("after"), dict) and any(row[k] != it["after"][k] for k in CONFIRMS if k in it["after"]):
+                raise ApiError(409, CHANGED)
             amt = _int(it, "amount_cents") if "amount_cents" in it else row["amount_cents"]
             if amt is not None and not 1 <= amt <= 10_000_000:
                 raise ApiError(400, "amount out of range")
@@ -1418,13 +1466,12 @@ class Hub:
                 continue
             nxt = tend if tst and tend != row["trial_ends_on"] and row["next_date"] == row["trial_ends_on"] else row["next_date"]
             plan.append((bid, st, amt, tst, tend, nxt))
-            before.append({"id": bid, "state": row["state"], "amount_cents": row["amount_cents"], "trial_state": row["trial_state"],
-                           "trial_ends_on": row["trial_ends_on"]})
+            before.append({"id": bid, **{k: row[k] for k in CONFIRMS}, "after": dict(zip(CONFIRMS, (st, amt, tst, tend)))})
         stamp = hubdb.now()
-        for bid, st, amt, tst, tend, nxt in plan:
-            self.hub.execute("UPDATE bills SET state=?, amount_cents=?, trial_state=?, trial_ends_on=?, next_date=?, confirmed_at=?, updated_at=? WHERE id=?",
-                             (st, amt, tst, tend, nxt, stamp if st == "confirmed" else None, stamp, bid))
-        self._bump()
+        with self._tx():
+            for bid, st, amt, tst, tend, nxt in plan:
+                self.hub.execute("UPDATE bills SET state=?, amount_cents=?, trial_state=?, trial_ends_on=?, next_date=?, confirmed_at=?, updated_at=? WHERE id=?",
+                                 (st, amt, tst, tend, nxt, stamp if st == "confirmed" else None, stamp, bid))
         return {"confirmed": sum(1 for p in plan if p[1] == "confirmed"), "declined": sum(1 for p in plan if p[1] == "declined"),
                 "trials": sum(1 for p in plan if p[1] == "confirmed" and p[3] == "confirmed"), "changed": len(plan), "before": before}
 
@@ -1449,11 +1496,11 @@ class Hub:
             raise ApiError(404, "no such trial")
         if row["state"] != "confirmed" or row["trial_state"] != "confirmed":
             raise ApiError(409, "only a confirmed trial has these buttons")
-        snap = {"trial_state": row["trial_state"], "ends_on": row["ends_on"]}
         if action == "cancelled":
             ts, ends = "cancelled", trialsmod.cancel_end(dict(row), _today())
         else:
             ts, ends = "converted", row["ends_on"]
+        snap = {"trial_state": row["trial_state"], "ends_on": row["ends_on"], "after": {"ends_on": ends}}
         self.hub.execute("UPDATE bills SET trial_state=?, ends_on=?, trial_undo=?, updated_at=? WHERE id=?",
                          (ts, ends, json.dumps(snap), hubdb.now(), bid))
         self._bump()
@@ -1467,6 +1514,8 @@ class Hub:
         snap = _loads(row["trial_undo"])
         if not isinstance(snap, dict) or row["trial_state"] not in ("cancelled", "converted"):
             raise ApiError(409, "nothing to undo")
+        if "after" in snap and snap["after"]["ends_on"] != row["ends_on"]:
+            raise ApiError(409, CHANGED)
         self.hub.execute("UPDATE bills SET trial_state=?, ends_on=?, trial_undo=NULL, updated_at=? WHERE id=?",
                          (snap.get("trial_state"), snap.get("ends_on"), hubdb.now(), bid))
         self._bump()
@@ -1830,11 +1879,16 @@ class Hub:
         self._bump()
         return row
 
+    def _forget_bill(self, bid: int) -> None:
+        """What was saved about a bill that is gone: its planner changes and answers. Folder links stay for the Undo of the folder."""
+        self.hub.execute("UPDATE series_rules SET undone_at=? WHERE series_key=? AND undone_at IS NULL", (hubdb.now(), f"bill:{bid}"))
+        self.hub.execute("DELETE FROM check_marks WHERE key=?", (f"bill:{bid}",))
+
     def delete_bill(self, bid: int) -> dict:
-        n = self.hub.execute("DELETE FROM bills WHERE id=?", (bid,)).rowcount
-        if not n:
-            raise ApiError(404, "no such bill")
-        self._bump()
+        with self._tx():
+            if not self.hub.execute("DELETE FROM bills WHERE id=?", (bid,)).rowcount:
+                raise ApiError(404, "no such bill")
+            self._forget_bill(bid)
         return {"deleted": bid}
 
     def checks(self) -> dict:
@@ -2036,16 +2090,22 @@ class Hub:
             for row in e["rows"]:
                 cols = list(row)
                 self.hub.execute(f"INSERT INTO {table}({', '.join(cols)}) VALUES({', '.join('?' * len(cols))})", tuple(row[c] for c in cols))
+            if table == "bills" and not e["rows"]:
+                self._forget_bill(e["key"])
 
     def _fb_txn(self, d: dict, ident: str) -> tuple[dict, str]:
-        if ident in d["splits"]:
-            part = next((x for x in d["txns"] if x.get("split_of") == ident), None)
-            if part:
-                return part, ident
+        part = next((x for x in d["txns"] if x.get("split_of") == ident), None)
+        if part:
+            return part, ident
         t = next((x for x in d["txns"] if x["transaction_id"] == ident), None)
         if not t:
             raise ApiError(404, "no such transaction")
         return t, t.get("split_of") or ident
+
+    @staticmethod
+    def _hold_of(d: dict, tid: str) -> str | None:
+        """The hold a posted charge came from. Its split and folder places count for the charge, so a change clears both."""
+        return next((x.get("pending_transaction_id") for x in d["txns"] if tid in (x["transaction_id"], x.get("split_of"))), None) or None
 
     @staticmethod
     def _shown(d: dict, mkey: str, inflow: bool) -> str | None:
@@ -2075,8 +2135,8 @@ class Hub:
                 raise ApiError(400, "each part is {category, amount_cents}")
             cat = self._fb_category(tax, p)
             amt = _int(p, "amount_cents", required=True)
-            if amt <= 0:
-                raise ApiError(400, "each part must be more than zero")
+            if amt == 0:
+                raise ApiError(400, "a part can't be zero")
             out.append({"category": cat, "amount_cents": amt})
         if sum(p["amount_cents"] for p in out) != abs(total):
             raise ApiError(400, "the parts must add up to the charge")
@@ -2202,12 +2262,13 @@ class Hub:
                 if action == "split":
                     parts = self._fb_parts(tax, body, amount)
                     payload["parts"] = parts
-                elif orig not in d0["splits"]:
+                elif orig not in d0["splits"] and not is_split:
                     raise ApiError(409, "not split")
-                touch = [("txn_splits", orig)]
+                touch = [("txn_splits", i) for i in (orig, self._hold_of(d0, orig)) if i]
 
                 def apply():
-                    self.hub.execute("DELETE FROM txn_splits WHERE transaction_id=?", (orig,))
+                    for _, i in [k for k in touch if k[0] == "txn_splits"]:
+                        self.hub.execute("DELETE FROM txn_splits WHERE transaction_id=?", (i,))
                     if action == "split":
                         stamp = hubdb.now()
                         for k, p in enumerate(parts, 1):
@@ -2494,8 +2555,11 @@ class Hub:
                     if not member:
                         raise ApiError(404, "not in this folder")
 
+                    whole, tilde, part = ref.partition("~")
+                    hold = self._hold_of(d0, whole) if kind == "txn" else None
+
                     def apply():
-                        self.hub.execute("DELETE FROM folder_members WHERE folder_id=? AND kind=? AND ref=?", (fid, kind, ref))
+                        self.hub.execute("DELETE FROM folder_members WHERE folder_id=? AND kind=? AND ref IN (?,?)", (fid, kind, ref, hold and hold + tilde + part))
                 else:
                     mode = _str(body, "mode", 10) or "in"
                     if mode not in foldersmod.MODES:
@@ -3050,9 +3114,9 @@ class Hub:
         out = []
         for a in d["accounts"]:
             own = [t for t in txns if t["account_id"] == a["account_id"]]
-            hist = [] if a.get("currency_excluded") else engine.daily_balances(a.get("current_cents") or 0, own, as_of, 90, credit=a["type"] == "credit")
+            hist = [] if a.get("currency_excluded") else engine.daily_balances(a.get("current_cents") or 0, own, as_of, 90, credit=a["type"] == "credit" or "owed_unsigned" in a)
             out.append({**a, "history": [{"date": h[0], "cents": h[1]} for h in hist], "txn_count": len(own)})
-        return {"accounts": out, "utilization": engine.utilization(d["accounts"]),
+        return {"accounts": out, "same_accounts": conns.same_accounts(d["accounts"], self.money.items()), "utilization": engine.utilization(d["accounts"]),
                 "net_worth": engine.net_worth(d["accounts"]), "net_worth_history": self._net_worth_history(d["accounts"], txns, as_of, 90),
                 "manual_assets": [], "manual_debts": [],
                 "manual_history": [], "valuation_snapshots": [], "reconcile": {"ok": d["reconcile"]["ok"]}}
@@ -3063,7 +3127,7 @@ class Hub:
         if not a:
             raise ApiError(404, "no such account")
         own = [t for t in d["txns"] if t["account_id"] == aid]
-        hist = [] if a.get("currency_excluded") else engine.daily_balances(a.get("current_cents") or 0, own, d["as_of"], 365, credit=a["type"] == "credit")
+        hist = [] if a.get("currency_excluded") else engine.daily_balances(a.get("current_cents") or 0, own, d["as_of"], 365, credit=a["type"] == "credit" or "owed_unsigned" in a)
         names = {x["account_id"]: x["name"] for x in d["accounts"]}
         months = engine.month_range(own, d["as_of"])[-24:]
         return {**a, "history": [{"date": h[0], "cents": h[1]} for h in hist],
@@ -3088,6 +3152,8 @@ class Hub:
         ts = d["ts"]
         ess = sum((ts["nodes"][b]["typical_cents"] or 0) for b in d["tax"].buckets() if d["tax"].role(b) in ("fixed", "essential", "debt"))
         savings = [a for a in d["accounts"] if a["type"] == "depository" and (a.get("subtype") or "") == "savings"]
+        # The largest, not the first by name: that one may be closed.
+        savings.sort(key=lambda a: (a.get("current_cents") is None, -(a.get("current_cents") or 0)))
         cur = savings[0].get("current_cents") or 0 if savings else 0
         return {"id": None, "name": "Emergency fund", "kind": "emergency", "target_cents": ess, "suggested": True,
                 "account_id": savings[0]["account_id"] if savings else None, "current_cents": cur,
@@ -3138,7 +3204,7 @@ class Hub:
 
     def insights(self) -> list[dict]:
         d = self.data()
-        return engine.insights(d["txns"], d["recurring"], d["accounts"], d["as_of"], d["tax"], d["ts"], d["safe"])
+        return engine.insights(d["txns"], d["recurring"], d["accounts"], d["as_of"], d["tax"], d["ts"], d["safe"], self._counted_subs(d))
 
     def push_status(self) -> dict:
         return notify.status(self.hub, self.cfg.data_dir)
@@ -3451,9 +3517,37 @@ class Hub:
         page["verify_chain"] = agent_audit.verify_chain(self.hub)
         return page
 
-    def handle(self, method: str, path: str, query: dict, body: dict | None) -> tuple[int, object]:
+    def handle(self, method: str, path: str, query: dict, body: dict | None, key: str | None = None) -> tuple[int, object]:
         with self.lock:
+            if key and method.upper() == "POST" and not path.startswith(("/api/receipts", "/api/agents/", "/api/connections/")):
+                return self._once(key, path, query, body)
             return self._handle(method, path, query, body)
+
+    def _once(self, key: str, path: str, query: dict, body: dict | None) -> tuple[int, object]:
+        """A form sends one random key with every try of the same save. The first answer is kept in the same transaction as
+        what was saved, so a second try gets that answer and adds nothing. A refused try keeps nothing."""
+        name, asked = (hashlib.sha256(x.encode()).hexdigest() for x in (key, f"{path}\n{json.dumps(body)}"))
+        self.hub.execute("BEGIN IMMEDIATE")
+        self.hub.joined = True
+        try:
+            kept = _loads((hubdb.get_setting(self.hub, f"once:{name}") or "").partition("\n")[2])
+            if kept:
+                return (kept["status"], kept["answer"]) if kept["asked"] == asked else (422, {
+                    "error": "Your first try was already saved, before this change. Close this and open it from the list to change it."})
+            status, answer = self._handle("POST", path, query, body)
+            if 200 <= status < 300:
+                hubdb.set_setting(self.hub, f"once:{name}", f"{hubdb.now()}\n" + json.dumps({"asked": asked, "status": status, "answer": answer}))
+                self.hub.execute(OLD)
+                self.hub.execute("DELETE FROM settings WHERE key LIKE 'once:%' AND rowid NOT IN "
+                                 "(SELECT rowid FROM settings WHERE key LIKE 'once:%' ORDER BY rowid DESC LIMIT ?)", (KEPT,))
+                self.hub.joined = False
+                self.hub.execute("COMMIT")
+            return status, answer
+        finally:
+            self.hub.joined = False
+            if self.hub.in_transaction:
+                self.hub.execute("ROLLBACK")
+            self._bump()
 
     def _handle(self, method: str, path: str, query: dict, body: dict | None) -> tuple[int, object]:
         body = body or {}

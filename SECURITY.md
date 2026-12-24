@@ -160,9 +160,9 @@ If neither `MONEYHUB_BANK_KEY` nor `MONEYHUB_BANK_KEY_FILE` is set, `plainbook s
 Separation is enforced in code:
 - `serve` and `demo` refuse to start if `MONEYHUB_BANK_KEY`, `PLAID_CLIENT_ID`, `PLAID_SECRET`, `MONEYHUB_SIMPLEFIN_ACCESS_URL`, `MONEYHUB_SIMPLEFIN_SETUP_TOKEN`, or any `_FILE` variant is in their environment.
 - `bank-key --out` and `MONEYHUB_BANK_KEY_FILE` reject any path inside the data folder (after resolving symlinks).
-- The web app opens `bank.sqlite` read-only with a SQLite authorizer that blocks writes and denies reading the encrypted token column and saved bank keys.
+- The web app opens `bank.sqlite` read-only with a SQLite authorizer that blocks writes and denies reading the encrypted token column and saved bank keys. One exception: when a sync or import was cut off in the middle of a write, the app opens the file once to let SQLite undo that half write.
 
-Under Docker, put bank settings in `.env.sync` (read only by `sync`), never `.env`, which every service reads. Better, give the key as a file: mount `secrets/moneyhub_bank_key` using `compose.bank-key.yaml` (see [docs/bank-and-files.md](docs/bank-and-files.md)). `bank-token` reads from stdin without echoing.
+Under Docker, put bank settings in `.env.sync` (read only by `sync`), never `.env`, which holds the app's settings. Better, give the key as a file: mount `secrets/moneyhub_bank_key` using `compose.bank-key.yaml` (see [docs/bank-and-files.md](docs/bank-and-files.md)). `bank-token` reads from stdin without echoing.
 
 ### Copies of the bank key
 

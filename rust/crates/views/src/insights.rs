@@ -1,4 +1,4 @@
-use crate::engine::{counts_as_due, fmt, is_subscription};
+use crate::engine::fmt;
 use crate::py::{round_half_even, Get};
 use crate::tax::Taxonomy;
 use crate::{Ctx, Res, View};
@@ -108,13 +108,14 @@ pub fn insights(v: &View) -> Vec<Value> {
         }
     }
     let rec = arr(d, "recurring");
-    let subs: Vec<&Value> = rec.iter().filter(|r| is_subscription(r) && r.is("active") && counts_as_due(r)).collect();
-    if !subs.is_empty() {
-        let monthly = subs.iter().map(|r| r.i("yearly_cents")).sum::<i64>().div_euclid(12);
+    let (subs, yearly, unknown) = crate::recurring::counted_subs(v);
+    if subs > unknown {
+        let monthly = yearly.div_euclid(12);
         out.push(json!({"kind": "subs", "title": format!("Subscriptions: {} a month", fmt(monthly)),
-            "text": format!("{} subscription{} up to {} a month ({} a year).", subs.len(), if subs.len() > 1 { "s add" } else { " adds" }, fmt(monthly), fmt(monthly * 12)),
-            "figures": {"count": subs.len(), "monthly_cents": monthly, "yearly_cents": monthly * 12},
-            "link": "#/bills?view=subs", "basis": "active recurring charges with a steady amount", "estimate": false}));
+            "text": format!("{subs} subscription{} up to {} a month ({} a year){}.", if subs > 1 { "s add" } else { " adds" }, fmt(monthly), fmt(yearly),
+                if unknown > 0 { format!(", with {unknown} amount{} unavailable", if unknown > 1 { "s" } else { "" }) } else { String::new() }),
+            "figures": {"count": subs, "monthly_cents": monthly, "yearly_cents": yearly, "unknown_count": unknown},
+            "link": "#/bills?view=subs", "basis": "active subscriptions seen in the bank or added by you; a free trial counts once it ends", "estimate": false}));
     }
     let since60 = as_of.add_days(-75).expect("a date").iso();
     let fresh = rec.iter().find(|r| r.is("active") && r.s("kind") != "income" && r.s("first_seen") >= since60.as_str());

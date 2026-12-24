@@ -37,6 +37,11 @@ pub fn sources(cfg: &Config) -> Vec<String> {
 pub fn sync(cfg: &Config, only: Option<&str>) -> Result<(Value, bool), String> {
     let conn = platform::backup::open_hub(cfg)?;
     let all = sources(cfg);
+    if all.is_empty() {
+        hub_store::source::connect_ro(&cfg.money_db)
+            .and_then(|bank| bank.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())))
+            .map_err(|e| format!("the bank data can't be read ({e})"))?;
+    }
     hubdb::set_setting(&conn, "sync.source", &all.join("+")).map_err(|e| e.to_string())?;
     let names = match only {
         Some(name) => vec![name.to_string()],

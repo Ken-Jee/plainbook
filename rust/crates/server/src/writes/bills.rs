@@ -288,11 +288,19 @@ pub fn patch_bill(hub: &mut Hub, bid: i64, body: &Body) -> R<Value> {
     Ok(Value::Object(row))
 }
 
+/// What was saved about a bill that is gone: its planner changes and answers. Folder links stay for the Undo of the folder.
+pub(super) fn forget_bill(conn: &rusqlite::Connection, bid: i64) -> R<()> {
+    conn.execute("UPDATE series_rules SET undone_at=? WHERE series_key='bill:'||? AND undone_at IS NULL", rusqlite::params![super::now(), bid])?;
+    conn.execute("DELETE FROM check_marks WHERE key='bill:'||?", [bid])?;
+    Ok(())
+}
+
 pub fn delete_bill(hub: &mut Hub, bid: i64) -> R<Value> {
-    let n = hub.hub.execute("DELETE FROM bills WHERE id=?", [bid])?;
-    if n == 0 {
-        return api(404, "no such bill");
-    }
-    hub.bump();
-    Ok(json!({"deleted": bid}))
+    super::transaction::tx(hub, true, || {
+        if hub.hub.execute("DELETE FROM bills WHERE id=?", [bid])? == 0 {
+            return api(404, "no such bill");
+        }
+        forget_bill(&hub.hub, bid)?;
+        Ok(json!({"deleted": bid}))
+    })
 }

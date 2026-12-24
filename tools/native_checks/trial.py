@@ -43,7 +43,7 @@ def run(reference, binary):
                 assert results[0][1] == results[1][1] and len(results[0][1]['sent']) == 1
                 assert results[0][2] == results[1][2] == 0o600
             elif name == 'failed':
-                assert all(r[0]['result']['failed'] == 1 and len(r[0]['posted']) == 1 and r[1] is None for r in results), results
+                assert all(r[0]['result']['failed'] == 1 and len(r[0]['posted']) == 1 and not (r[1] or {}).get('sent') for r in results), results
             else:
                 assert all(r[0]['posted'] == [] and r[1] is None for r in results), (name, results)
             hub.close()

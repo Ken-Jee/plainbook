@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from moneyhub_oss import hubdb, trials
@@ -157,6 +157,11 @@ class Push(unittest.TestCase):
         r = trials.run(rows, self.dir, self.at("2030-06-15"), lambda ev: False)
         self.assertEqual((r["sent"], r["failed"]), (0, 1))
         self.assertEqual(trials.run(rows, self.dir, self.at("2030-06-15"), self.send)["sent"], 1)
+        def broken(ev):
+            raise OSError("no network")
+        with self.assertRaises(OSError):
+            trials.run([trow(2, "2030-06-20")], self.dir, self.at("2030-06-15"), broken)
+        self.assertEqual(trials.run([trow(2, "2030-06-20")], self.dir, self.at("2030-06-15"), self.send)["sent"], 1)
         (self.dir / trials.STATE_FILE).write_text("junk")
         self.assertEqual(trials.read_state(self.dir / trials.STATE_FILE), {"sent": {}})
 
@@ -258,7 +263,68 @@ class TrialApi(ServerCase):
         self.bank_same()
 
 
+def check_background_notice(command: list[str]) -> None:
+    """The jobs the installer starts tell a phone a week before a free trial ends. Used for both programs.
+
+    The phone's key is broken, so nothing leaves the computer: each try to reach it is counted on its row."""
+    from moneyhub_oss import fixture
+    with tempfile.TemporaryDirectory() as tmp:
+        root, now = Path(tmp), datetime.now(timezone.utc)
+        ahead = now.hour - 12
+        today = (now - timedelta(hours=ahead)).date()  # noon in this time zone, so quiet hours never hold the notice
+        fixture.build(root / "money.sqlite", today)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MONEYHUB_")}
+        env.update(MONEYHUB_DATA_DIR=str(root / "hub"), MONEYHUB_BANK_DB=str(root / "money.sqlite"), MONEYHUB_NOTIFIER="webpush", TZ=f"XXX{ahead:+d}")
+        (root / "hub").mkdir(mode=0o700)
+
+        def run(check: bool = True) -> dict:
+            p = subprocess.run([*command, "schedule", "--once", "--jobs", "push"], env=env, cwd=ROOT, check=check, capture_output=True, text=True, timeout=120)
+            return json.loads(p.stdout.partition("push: ")[2].splitlines()[0])
+
+        def tries(ends_in: int, prefs: str = "{}", check: bool = True) -> int:
+            (root / "hub" / "schedule.json").unlink(missing_ok=True)
+            with contextlib.closing(sqlite3.connect(root / "hub" / "hub.sqlite")) as c:
+                c.execute("DELETE FROM push_subscriptions")
+                c.execute("INSERT INTO push_subscriptions(endpoint, p256dh, auth, vapid_pub, created_at) VALUES('https://web.push.apple.com/x', 'BAAA', 'x', 'x', 'x')")
+                c.execute("DELETE FROM bills")
+                ends = (today + timedelta(days=ends_in)).isoformat()
+                c.execute("INSERT INTO bills(label, due_day, amount_cents, variable, source, created_at, updated_at, kind, cadence, next_date, state, "
+                          "confirmed_at, trial_state, trial_ends_on) VALUES('Streamly+', 21, 999, 0, 'manual', 'x', 'x', 'subscription', 'monthly', ?, "
+                          "'confirmed', 'x', 'confirmed', ?)", (ends, ends))
+                c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('push.prefs', ?)", (prefs,))
+                c.commit()
+            told.append(run(check))
+            with contextlib.closing(sqlite3.connect(root / "hub" / "hub.sqlite")) as c:
+                return c.execute("SELECT failures FROM push_subscriptions").fetchone()[0]
+        told: list[dict] = []
+        run()  # makes the app's store
+        got = [tries(7), tries(5), tries(8), tries(1), tries(5, '{"bill": false}')]
+        assert got == [1, 1, 0, 0, 0], ("7 and 5 days before; not 8; not the day before, which the evening reminder covers; not with bill reminders off", got)
+        assert [r["failed"] for r in told] == [1, 1, 0, 0, 0], ("a notice that did not arrive is a failed one", told)
+        (root / "hub" / "trial-push.json.tmp").mkdir()  # the record cannot be written, as on a full disk
+        assert (tries(7, check=False), told[-1]["state"]) == (0, "failed"), ("no notice without a record: it would come again every 5 minutes", told[-1])
+
+
 class Cli(unittest.TestCase):
+    def test_the_installed_jobs_tell_a_phone_a_week_before_a_trial_ends(self):
+        check_background_notice([sys.executable, "-m", "moneyhub_oss"])
+
+    def test_the_weeks_notice_goes_once_and_hides_the_name_when_asked(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        for prefs, title in (("{}", "Streamly+: the free trial ends Fri, Jun 21."), ('{"names": false}', "A subscription: the free trial ends Fri, Jun 21.")):
+            with tempfile.TemporaryDirectory() as tmp, contextlib.closing(hubdb.open_hub(Path(tmp) / "hub.sqlite")) as c:
+                c.execute("INSERT INTO bills(label, due_day, amount_cents, variable, source, created_at, updated_at, kind, cadence, next_date, state, "
+                          "confirmed_at, trial_state, trial_ends_on) VALUES('Streamly+', 21, 999, 0, 'manual', 'x', 'x', 'subscription', 'monthly', "
+                          "'2030-06-21', 'confirmed', 'x', 'confirmed', '2030-06-21')")
+                hubdb.set_setting(c, "push.prefs", prefs)
+                sent = []
+                phone = SimpleNamespace(name="fake", send=lambda title, body, url=None: sent.append(body) or True)
+                with mock.patch("moneyhub_oss.notifier.from_config", return_value=phone):
+                    got = [trials.week_before(SimpleNamespace(data_dir=Path(tmp)), c, datetime(2030, 6, d, h)) for d, h in ((13, 9), (14, 6), (14, 9), (14, 10), (20, 9))]
+                self.assertEqual([r.get("sent", 0) for r in got], [0, 0, 1, 0, 0])
+                self.assertTrue(sent[0].startswith(title), sent)
+
     def test_suggest_and_reminder_cli_counts_only_and_never_write_the_bank(self):
         from unittest import mock
         from moneyhub_oss import cli, fixture

@@ -42,7 +42,8 @@ pub fn bill_series(recurring: &[Value], listed: &[Value], as_of: Day) -> Result<
         out.push(json!({"key": r.at("series_key"), "label": r.at("merchant"), "kind": r.at("kind"), "cadence": r.at("cadence"),
             "next": r.at("next_expected"), "amount_cents": r.at("typical_cents"), "late": r.t("late"), "estimate": false,
             "uncertain": unsure, "category": r.at("category"), "checking": true, "source": "detected", "account_id": r.at("account_id"),
-            "ends_on": r.at("ends_on"), "basis": format!("typical of {occ} charges")}));
+            "ends_on": r.at("ends_on"), "due_day": r.at("due_day"),
+            "unpaid_since": r.at("unpaid_since"), "basis": format!("typical of {occ} charges")}));
     }
     for b in listed {
         let paid_elsewhere = matches!(b.s("paid_from"), "card" | "elsewhere");
@@ -57,12 +58,15 @@ pub fn bill_series(recurring: &[Value], listed: &[Value], as_of: Day) -> Result<
             if (if b.t("paid_cycles") { b.i("paid_cycles") } else { 0 }) < 3 {
                 unsure.push("few charges");
             }
+            // A charge up to a week before a due date paid that one.
+            let since = if b.t("last_charge") { py::add_days(py::day_of(b.at("last_charge"))?, 8)?.iso() } else { String::new() };
+            let day = if b.t("next_date") { json!(py::day_of(b.at("next_date"))?.ymd().2) } else { b.at("due_day").clone() };
             out.push(json!({"key": format!("bill:{}", pystr(b.at("id"))), "label": b.at("label"),
                 "kind": if in_list(b.at("kind"), &BILL_KINDS) { b.at("kind").clone() } else { json!("bill") },
                 "cadence": if in_list(b.at("cadence"), &KEYED_CADENCES) { b.at("cadence").clone() } else { json!("monthly") },
                 "next": b.at("next_expected"), "amount_cents": b.at("amount_cents"), "late": b.t("late"),
                 "estimate": b.t("estimate"), "uncertain": unsure, "category": b.at("category"), "checking": !paid_elsewhere,
-                "source": "keyed", "bill_id": b.at("id"), "ends_on": b.at("ends_on"),
+                "source": "keyed", "due_day": day, "unpaid_since": since, "bill_id": b.at("id"), "ends_on": b.at("ends_on"),
                 "basis": if b.t("basis") { b.at("basis").clone() } else { json!("your amount and dates") }}));
             continue;
         }
@@ -75,11 +79,64 @@ pub fn bill_series(recurring: &[Value], listed: &[Value], as_of: Day) -> Result<
         }
         let next = if by_link { b.at("next_expected").clone() } else { json!(engine::next_due(pyint(b.at("due_day"))?, as_of)?.iso()) };
         out.push(json!({"key": format!("bill:{}", pystr(b.at("id"))), "label": b.at("label"), "kind": "bill", "cadence": "monthly",
+            "due_day": b.at("due_day"), "unpaid_since": "",
             "next": next, "amount_cents": b.at("amount_cents"), "late": false,
             "estimate": true, "uncertain": ["estimate"], "category": b.at("category"), "checking": !paid_elsewhere,
             "source": "listed", "bill_id": b.at("id"), "basis": "from your list; not seen in the bank data yet"}));
     }
     Ok(out)
+}
+
+/// Pay on two days of the month, or on one. feb_end also reads February's last working day, its 26th or 27th, as the month's end.
+fn month_days(ds: &[Day], gaps: &[i64], feb_end: bool) -> Result<Option<(String, Vec<i64>)>, Error> {
+    let mut days = Vec::with_capacity(ds.len());
+    for &d in ds {
+        let dom = d.ymd().2 as i64;
+        let end = dom >= 28 || (feb_end && d == engine::prior_business_day(engine::on_day(d, 31)?)?);
+        days.push(if end { 31 } else { dom });
+    }
+    days.sort();
+    let mut clusters: Vec<Vec<i64>> = Vec::new();
+    for d in days {
+        match clusters.last_mut() {
+            Some(c) if d - c[c.len() - 1] <= 3 => c.push(d),
+            _ => clusters.push(vec![d]),
+        }
+    }
+    if clusters.len() >= 2 {
+        let last_c = &clusters[clusters.len() - 1];
+        if clusters[0][0] + 31 - last_c[last_c.len() - 1] <= 3 && last_c[last_c.len() - 1] == 31 {
+            let mut popped = clusters.pop().expect("cluster");
+            popped.extend(clusters[0].iter().copied());
+            clusters[0] = popped;
+        }
+    }
+    if clusters.len() == 2 && gaps.iter().all(|g| (9..=21).contains(g)) {
+        let nominal = |c: &Vec<i64>| -> i64 {
+            let low = c.iter().filter(|&&x| x <= 3).count();
+            let n31 = c.iter().filter(|&&x| x == 31).count();
+            if low > 0 && n31 > 0 {
+                return if low >= n31 { 1 } else { 31 };
+            }
+            *c.iter().max().expect("cluster")
+        };
+        let mut pair: Vec<i64> = clusters.iter().map(nominal).collect();
+        pair.sort();
+        return Ok(Some(("semimonthly".into(), pair)));
+    }
+    Ok((clusters.len() == 1 && gaps.iter().all(|g| (25..=35).contains(g))).then(|| ("monthly".into(), vec![])))
+}
+
+/// d is one of those days of the month, or the working day before it.
+fn paid_on(d: Day, days: &[i64]) -> Result<bool, Error> {
+    for m in [d, py::add_days(d, 4)?] {
+        for &n in days {
+            if d == engine::prior_business_day(engine::on_day(m, n)?)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub fn pay_cadence(dates: &[Day], detected: Option<&str>) -> Result<(String, Vec<i64>), Error> {
@@ -88,53 +145,38 @@ pub fn pay_cadence(dates: &[Day], detected: Option<&str>) -> Result<(String, Vec
     ds.dedup();
     if ds.len() >= 3 {
         let gaps: Vec<i64> = ds.windows(2).map(|w| w[1].days_since(w[0])).collect();
+        let found = match month_days(&ds, &gaps, false)? {
+            None => month_days(&ds, &gaps, true)?,
+            found => found,
+        };
         if gaps.iter().all(|g| (g - 14).abs() <= 1) {
-            return Ok(("biweekly".into(), vec![]));
+            // Every two weeks never walks off its 14 days: a holiday moves one payday by a day. The 15th and the last day do, slowly.
+            let off: Vec<i64> = ds.iter().enumerate().map(|(i, d)| d.days_since(ds[0]) - 14 * i as i64).collect();
+            let walk = off.iter().max().expect("off") - off.iter().min().expect("off");
+            let mut two_days = found.is_some() && off[0] != off[off.len() - 1];
+            for &d in &ds {
+                two_days = two_days && paid_on(d, found.as_ref().map_or(&[], |f| &f.1))?;
+            }
+            if walk == 0 || walk == 1 && !two_days {
+                return Ok(("biweekly".into(), vec![]));
+            }
         }
         if gaps.iter().all(|g| (g - 7).abs() <= 1) {
             return Ok(("weekly".into(), vec![]));
         }
-        let mut days = Vec::with_capacity(ds.len());
-        for d in &ds {
-            let (y, m, day) = d.ymd();
-            let last = engine::dim(y.into(), m.into())?;
-            let day = day as i64;
-            days.push(if day >= 28.min(last) { 31 } else { day });
-        }
-        days.sort();
-        let mut clusters: Vec<Vec<i64>> = Vec::new();
-        for d in days {
-            match clusters.last_mut() {
-                Some(c) if d - c[c.len() - 1] <= 3 => c.push(d),
-                _ => clusters.push(vec![d]),
-            }
-        }
-        if clusters.len() >= 2 {
-            let last_c = &clusters[clusters.len() - 1];
-            if clusters[0][0] + 31 - last_c[last_c.len() - 1] <= 3 && last_c[last_c.len() - 1] == 31 {
-                let mut popped = clusters.pop().expect("cluster");
-                popped.extend(clusters[0].iter().copied());
-                clusters[0] = popped;
-            }
-        }
-        if clusters.len() == 2 && gaps.iter().all(|g| (9..=21).contains(g)) {
-            let nominal = |c: &Vec<i64>| -> i64 {
-                let low = c.iter().filter(|&&x| x <= 3).count();
-                let n31 = c.iter().filter(|&&x| x == 31).count();
-                if low > 0 && n31 > 0 {
-                    return if low >= n31 { 1 } else { 31 };
-                }
-                *c.iter().max().expect("cluster")
-            };
-            let mut pair: Vec<i64> = clusters.iter().map(nominal).collect();
-            pair.sort();
-            return Ok(("semimonthly".into(), pair));
-        }
-        if clusters.len() == 1 && gaps.iter().all(|g| (25..=35).contains(g)) {
-            return Ok(("monthly".into(), vec![]));
+        if let Some(found) = found {
+            return Ok(found);
         }
     }
     Ok((detected.filter(|d| PAY_CADENCES.contains(d)).unwrap_or("biweekly").to_string(), vec![]))
+}
+
+/// The next monthly payday, on its usual day of the month. When the last one was off that day the later date wins: bills stay held until then.
+fn next_monthly(last: Day, day: i64, as_of: Day) -> Result<Option<Day>, Error> {
+    let due = engine::due_near(last, day)?;
+    let on = |anchor: Day, from: Day| engine::first_on_or_after(anchor, "monthly", &CadDays::Ints(vec![]), py::add_days(from, 1)?);
+    let usual = on(engine::on_day(py::day10("2000-01-01")?, day)?, due.max(as_of))?;
+    Ok(if last <= due && engine::lands(last, due) { usual } else { usual.max(on(last, last.max(as_of))?) })
 }
 
 pub(crate) fn cadence_text_ints(cad: &str, days: &[i64]) -> Result<String, Error> {
@@ -231,8 +273,12 @@ pub fn pay_series(recurring: &[Value], txns: &[Tx], rows: &[Value], hint: &Value
             Some(&d) => d,
             None => py::day_of(r.at("last_seen"))?,
         };
+        let day = if cad == "monthly" { engine::usual_day(&dates, &cad, true)? } else { None };
         let nxt = if cad == "semimonthly" {
-            engine::first_on_or_after(last, &cad, &CadDays::Ints(days.clone()), next_day(last.max(as_of))?)?
+            // A payday paid a few days early is still that payday, not one before the next.
+            engine::first_on_or_after(last, &cad, &CadDays::Ints(days.clone()), next_day(py::add_days(last, 4)?.max(as_of))?)?
+        } else if let Some(day) = day {
+            next_monthly(last, day, as_of)?
         } else if matches!(cad.as_str(), "weekly" | "biweekly" | "monthly") {
             engine::first_on_or_after(last, &cad, &CadDays::Ints(vec![]), next_day(last.max(as_of))?)?
         } else {
@@ -248,7 +294,7 @@ pub fn pay_series(recurring: &[Value], txns: &[Tx], rows: &[Value], hint: &Value
         let approx = amts.len() < 2 || (amts[amts.len() - 1] - amts[amts.len() - 2]).0.abs() > 100;
         found.push(json!({"key": r.at("series_key"), "label": pay_label(r.at("merchant"), deps.last().map(|t| t.v)), "kind": "pay", "cadence": cadence_text_ints(&cad, &days)?,
             "next": nxt.iso(), "last": last.iso(), "amount_cents": typical, "approx": approx, "source": "detected", "active": on,
-            "default": is_main, "deposits": deps.len(), "pay_id": word.map_or(Value::Null, |w| w.at("id").clone()),
+            "default": is_main, "due_day": day, "deposits": deps.len(), "pay_id": word.map_or(Value::Null, |w| w.at("id").clone()),
             "basis": format!("{} deposits, {}, last {}{}", deps.len(), cad, last.iso(), if approx { "; amounts vary, shown ≈" } else { "" })}));
     }
     for row in rows {
@@ -279,7 +325,7 @@ pub fn pay_series(recurring: &[Value], txns: &[Tx], rows: &[Value], hint: &Value
         let prev = prev_payday(anchor, &pc, &pd, as_of)?;
         found.push(json!({"key": format!("pay:{}", pystr(row.at("id"))), "label": row.at("label"), "kind": "pay", "cadence": text,
             "next": nxt.map(|d| d.iso()), "last": prev.map(|d| d.iso()), "amount_cents": row.at("amount_cents"), "approx": true,
-            "source": "hand", "active": row.t("active"), "default": false, "pay_id": row.at("id"),
+            "source": "hand", "active": row.t("active"), "default": false, "due_day": anchor.ymd().2, "pay_id": row.at("id"),
             "basis": "your paycheck, entered by hand (≈ until two deposits match it)"}));
     }
     let mut active: Vec<Value> = found.iter().filter(|p| p.t("active") && p.t("next")).cloned().collect();

@@ -8,10 +8,13 @@ mod home;
 mod insights;
 pub mod json;
 mod pages;
+pub use pages::suggest_budgets;
 mod periods;
+pub use periods::spent_between;
 pub mod py;
 mod recurring;
-mod search;
+mod same;
+pub mod search;
 pub mod status;
 pub mod tax;
 pub mod trials;
@@ -39,6 +42,8 @@ pub struct View {
     pub tax: tax::Taxonomy,
     pub as_of: Day,
     pub recurring_annotated: AtomicBool,
+    /// Accounts not in US dollars and their rows, for the assistant: found at its first question, kept as long as the rest.
+    pub outside: std::sync::OnceLock<(std::collections::BTreeSet<String>, Vec<Value>)>,
     memo: std::sync::Mutex<std::collections::HashMap<String, Value>>,
     lists: std::sync::Mutex<std::collections::VecDeque<(String, Value)>>,
 }
@@ -58,7 +63,7 @@ impl View {
     pub fn from_value(d: Value, hub: &Connection) -> Result<View, String> {
         let as_of = Day::parse_iso(d["as_of"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
         let tax = tax::Taxonomy::load(hub).map_err(|e| e.to_string())?;
-        Ok(View { d, tax, as_of, recurring_annotated: AtomicBool::new(false), memo: Default::default(), lists: Default::default(),
+        Ok(View { d, tax, as_of, recurring_annotated: AtomicBool::new(false), outside: Default::default(), memo: Default::default(), lists: Default::default(),
         })
     }
 }
@@ -101,7 +106,7 @@ mod tests {
     #[test]
     fn long_browsing_keeps_only_the_newest_lists() {
         let v = View { d: Value::Null, tax: tax::Taxonomy::new(vec![]), as_of: Day::parse_iso("2030-06-15").unwrap(),
-            recurring_annotated: AtomicBool::new(false), memo: Default::default(), lists: Default::default() };
+            recurring_annotated: AtomicBool::new(false), outside: Default::default(), memo: Default::default(), lists: Default::default() };
         let page = |n: usize| json!({"items": vec![n; 100], "offset": n});
         for n in 0..167 {
             assert_eq!(v.memo_list(&format!("offset={n}"), || Ok::<_, ()>(page(n))), Ok(page(n)));

@@ -84,7 +84,7 @@ pub fn daily_cumulative(v: &View) -> Value {
 
 pub fn shown_totals(rows: &[&Value], tax: &Taxonomy) -> Value {
     let spent: i64 = -rows.iter().filter(|t| is_spend(t)).map(|t| t.i("amount_cents")).sum::<i64>();
-    let income: i64 = rows.iter().filter(|t| role_of_tax(t, tax) == "income" && t.i("amount_cents") > 0).map(|t| t.i("amount_cents")).sum();
+    let income: i64 = rows.iter().filter(|t| role_of_tax(t, tax) == "income").map(|t| t.i("amount_cents")).sum();
     json!({"count": rows.len(), "spent_cents": spent, "income_cents": income})
 }
 
@@ -131,6 +131,14 @@ impl<'a> ByDate<'a> {
         let spend = total(&rolled, tax);
         Win { rolled, spend, income }
     }
+}
+
+/// Spending by top category, all spending, and income between two days, added up as on the Spending page.
+pub fn spent_between(rows: &[&Value], tax: &Taxonomy, s: Day, e: Day, as_of: Day) -> (Vec<(String, i64)>, i64, i64) {
+    let w = ByDate::new(rows, tax).window(tax, s, e, as_of);
+    let mut top: Vec<_> = w.rolled.into_iter().filter(|(n, v)| *v != 0 && tax.depth(n) == 0 && OUTFLOW_ROLES.contains(&tax.role(n))).collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (top, w.spend, w.income)
 }
 
 pub fn month_spend(txns: &[Value], tax: &Taxonomy, as_of: Day, months: &[String]) -> Vec<(String, i64)> {
@@ -266,7 +274,8 @@ pub fn figures(kind: &str, txns: &[Value], tax: &Taxonomy, as_of: Day, at: Optio
     let mut period_rows: Vec<&Value> = spend_rows.iter().copied().filter(|t| in_range(t)).collect();
     sort_new(&mut period_rows);
     let mut freq: IndexMap<String, Vec<&Value>> = IndexMap::new();
-    for t in &period_rows {
+    let visits = crate::pages::merge_splits(&period_rows);  // a split charge is one visit, at what was paid
+    for t in visits.iter().map(|t| &**t) {
         if t.i("amount_cents") < 0 {
             let k = crate::py::or(crate::py::or(t.at("merchant_key"), t.at("merchant")), &Value::Null);
             let k = if crate::py::truthy(k) { crate::py::fstr(k) } else { "?".into() };
@@ -293,7 +302,9 @@ pub fn figures(kind: &str, txns: &[Value], tax: &Taxonomy, as_of: Day, at: Optio
     out.insert("buckets".into(), Value::Array(buckets.into_iter().map(Value::Object).collect()));
     out.insert("as_of".into(), Value::from(as_of.iso()));
     out.insert("bills_cents".into(), Value::from(bills_cents));
-    out.insert("rows".into(), Value::Array(period_rows.iter().take(60).map(|t| slim(t, tax)).collect()));
+    // The week list is added up and sorted by amount on screen, so it needs every row.
+    let listed = if kind == "week" { period_rows.len() } else { 60 };
+    out.insert("rows".into(), Value::Array(period_rows.iter().take(listed).map(|t| slim(t, tax)).collect()));
     out.insert("row_count".into(), Value::from(period_rows.len()));
     out.insert("largest".into(), Value::Array(largest(&period_rows, tax, true)));
     out.insert("largest_nobills".into(), Value::Array(largest(&period_rows, tax, false)));

@@ -217,9 +217,23 @@ pub fn evaluate(
     let kind_ix = |m: &Value| KINDS.iter().position(|k| *k == m.s("kind")).unwrap_or(99);
     let mut sorted: Vec<&Value> = member_rows.iter().collect();
     sorted.sort_by(|a, b| (kind_ix(a), a.s("created_at"), a.s("ref")).cmp(&(kind_ix(b), b.s("created_at"), b.s("ref"))));
+    // A charge put in a folder while it was pending stays there once it posts, unless the posted one has its own place.
+    let holds = crate::engine::posted_holds(txns.iter().filter(|t| !t.pending).filter_map(|t| Some((t.pending_transaction_id?, t.bank_id()))));
+    let own: HashSet<(i64, &str)> = member_rows.iter().filter(|m| m.s("kind") == "txn").map(|m| (m.i("folder_id"), m.s("ref"))).collect();
     let mut members: IndexMap<String, Vec<Value>> = IndexMap::new();
     for m in sorted {
-        members.entry(value_str(m.at("folder_id"))).or_default().push(m.clone());
+        let mut m = m.clone();
+        if m.s("kind") == "txn" {
+            let (hold, part) = m.s("ref").split_at(m.s("ref").find('~').unwrap_or(m.s("ref").len()));
+            if let Some(id) = holds.get(hold) {
+                let posted = format!("{id}{part}");
+                if own.contains(&(m.i("folder_id"), posted.as_str())) {
+                    continue;
+                }
+                m["ref"] = posted.into();
+            }
+        }
+        members.entry(value_str(m.at("folder_id"))).or_default().push(m);
     }
     let mut folders: Vec<Value> = folder_rows.to_vec();
     folders.sort_by_key(|a| (a.i("sort"), a.i("id")));

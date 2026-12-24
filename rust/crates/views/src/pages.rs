@@ -4,7 +4,7 @@ use crate::db::{self, Row};
 use crate::engine::{self, account_names, is_spend, txn_view, ENTRY_ACCOUNT};
 use crate::py::{truthy, Get, NULL};
 use crate::tax::{Taxonomy, OUTFLOW_ROLES, PLAID_MAP, ROLES};
-use crate::search::Search;
+use crate::search::{self, Search};
 use crate::{err, month_arg, periods, unicode, Ctx, Fail, Res, View, Q};
 use indexmap::IndexMap;
 use money_core::Day;
@@ -222,7 +222,7 @@ pub(crate) fn search_text(t: &Value, path: &str, account: &str) -> String {
         out.make_ascii_lowercase();
         out
     } else {
-        out.to_lowercase()
+        search::plain(&out)
     }
 }
 
@@ -240,7 +240,7 @@ fn filter<'a>(items: Vec<&'a Value>, q: &Q, tax: &Taxonomy, accounts: &[Value]) 
         items.retain(|t| allowed.contains(t.s("category")));
     }
     if let Some(r) = q.get("role") {
-        items.retain(|t| t.at("role").as_str() == Some(r));
+        items.retain(|t| t.at("role").as_str() == Some(r) || t.s("role") == rebuild::engine::UPCOMING && tax.role(t.s("category")) == r);
     }
     if let Some(a) = q.get("account") {
         items.retain(|t| t.at("account_id").as_str() == Some(a));
@@ -273,8 +273,8 @@ fn filter<'a>(items: Vec<&'a Value>, q: &Q, tax: &Taxonomy, accounts: &[Value]) 
         // Few categories and accounts, many charges: each one's text is made once.
         let (mut paths, mut accts) = (HashMap::new(), HashMap::new());
         items.retain(|t| {
-            let path = paths.entry(t.s("category")).or_insert_with_key(|c| tax.path(c).to_lowercase());
-            let acct = accts.entry(t.s("account_id")).or_insert_with(|| engine::account_of(t, &names).as_str().unwrap_or("").to_lowercase());
+            let path = paths.entry(t.s("category")).or_insert_with_key(|c| search::plain(&tax.path(c)));
+            let acct = accts.entry(t.s("account_id")).or_insert_with(|| search::plain(engine::account_of(t, &names).as_str().unwrap_or("")));
             search.hit(t.s("date"), t.i("amount_cents"), &search_text(t, path, acct))
         });
     }
@@ -317,7 +317,8 @@ pub fn transactions_csv(ctx: &Ctx, q: &Q) -> Res {
     let v = ctx.view()?;
     let items = selected_transactions(&v, q)?;
     let names = account_names(arr(&v.d["accounts"]));
-    let mut csv = String::from("id,date,merchant,account,category,amount_cents,pending,role,note,tags,split_of,superseded_by\r\n");
+    // Excel reads the accents right only when the file starts with a UTF-8 mark.
+    let mut csv = String::from("\u{feff}id,date,merchant,account,category,amount_cents,pending,role,note,tags,split_of,superseded_by,category_role\r\n");
     let cell = |csv: &mut String, s: &str| {
         let formula = s.trim_start().starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) || s.starts_with(['\t', '\r', '\n']);
         csv.push_str(if formula { "\"'" } else { "\"" });
@@ -331,7 +332,7 @@ pub fn transactions_csv(ctx: &Ctx, q: &Q) -> Res {
             csv.push(',');
         }
         csv.push_str(&format!("{},{}", t.i("amount_cents"), t.is("pending")));
-        for text in [t.s("role"), t.s("note"), &t.at("tags").to_string(), t.s("split_of"), t.s("superseded_by")] {
+        for text in [t.s("role"), t.s("note"), &t.at("tags").to_string(), t.s("split_of"), t.s("superseded_by"), v.tax.role(t.s("category"))] {
             csv.push(',');
             cell(&mut csv, text);
         }
@@ -399,13 +400,13 @@ pub fn transaction(ctx: &Ctx, tid: &str) -> Res {
     let tax = &v.tax;
     let txns = arr(&d["txns"]);
     let mut t = txns.iter().find(|x| x.s("transaction_id") == tid);
-    if t.is_none() && d["splits"].get(tid).is_some() {
+    if t.is_none() {
         t = txns.iter().find(|x| x.at("split_of").as_str() == Some(tid));
     }
     let Some(t) = t else { return Err(err(404, "no such transaction")) };
     let names = account_names(arr(&d["accounts"]));
     let key = t.s("merchant_key");
-    let same: Vec<&Value> = txns.iter().filter(|x| x.s("merchant_key") == key && x.s("role") != "superseded").collect();
+    let same = counting(&txns.iter().filter(|x| x.s("merchant_key") == key).collect::<Vec<_>>());
     let count = same.iter().map(|x| x.at("split_of").as_str().unwrap_or(x.s("transaction_id"))).collect::<HashSet<_>>().len();
     let mut out = txn_view(t, &names, tax);
     let o = out.as_object_mut().unwrap();
@@ -522,7 +523,13 @@ fn price_change(items: &[&Value]) -> Value {
     Value::Null
 }
 
+/// The rows a total may add up: not a replaced pending row, not a charge dated after today.
+fn counting<'a>(items: &[&'a Value]) -> Vec<&'a Value> {
+    items.iter().copied().filter(|t| !rebuild::engine::NOT_COUNTED.contains(&t.s("role"))).collect()
+}
+
 fn detail_stats(items: &[&Value], as_of: Day) -> Value {
+    let items = &counting(items);
     let posted: Vec<&Value> = items.iter().copied().filter(|t| !t.is("pending")).collect();
     let outs: Vec<i64> = posted.iter().filter(|t| t.i("amount_cents") < 0).map(|t| -t.i("amount_cents")).collect();
     let year = as_of.iso()[..4].to_string();
@@ -604,7 +611,7 @@ pub fn merchant(ctx: &Ctx, key: &str, _q: &Q) -> Res {
         "confirmed": items[0].at("confirmed"), "source": items[0].at("category_source"),
         "meta": meta,
         "series": s.map(|s| crate::recurring::series_row(&v, s)), "bill": bill, "raw_names": raw,
-        "monthly": monthly_series(&items, months),
+        "monthly": monthly_series(&counting(&items), months),
         "charges": charges.iter().map(|t| json!({"date": t.at("date"), "amount_cents": t.at("amount_cents"), "pending": t.is("pending"), "id": t.at("transaction_id")})).collect::<Vec<_>>(),
         "on_time": ontime,
         "stats": stats, "typical_month_cents": typical,
@@ -647,16 +654,17 @@ pub fn category(ctx: &Ctx, nid: &str, q: &Q) -> Res {
     let mut kids = Vec::new();
     for c in tax.kids(Some(nid)) {
         let node = ts["nodes"].get(&c).ok_or(crash("KeyError"))?;
-        if !node.is("all_time_cents") {
+        let month_cents = bm.and_then(|b| b.get(&c)).cloned().unwrap_or(Value::from(0));
+        if !node.is("all_time_cents") && !truthy(&month_cents) {
             continue;
         }
         let mut k = node.as_object().cloned().unwrap_or_default();
-        k.insert("month_cents".into(), bm.and_then(|b| b.get(&c)).cloned().unwrap_or(Value::from(0)));
+        k.insert("month_cents".into(), month_cents);
         kids.push(Value::Object(k));
     }
     let own = ts["own_by_month"].get(&shown_month).and_then(|b| b.get(nid)).cloned().unwrap_or(Value::from(0));
     let mut merchants: IndexMap<String, Map<String, Value>> = IndexMap::new();
-    for t in &items {
+    for t in counting(&items) {
         let k = t.s("merchant_key").to_string();
         let m = merchants.entry(k.clone()).or_insert_with(|| {
             let mut m = Map::new();
@@ -1056,12 +1064,18 @@ fn py_floordiv(a: f64, b: f64) -> f64 {
     }
 }
 
-fn suggest_budgets(txns: &[Value], as_of: Day, tax: &Taxonomy) -> Value {
+/// The average of the last three months, or of the ones the history covers: a first month that starts late counts only when it is all there is.
+pub fn suggest_budgets(txns: &[Value], as_of: Day, tax: &Taxonomy) -> Vec<(String, i64, i64)> {
     let mut m = as_of.month();
+    let first = txns.iter().map(|t| t.s("date")).min().unwrap_or("");
+    let late = first.get(8..10).is_some_and(|day| day > "07");
     let mut totals: IndexMap<String, Vec<i64>> = IndexMap::new();
     let walk = tax.walk(None);
     for _ in 0..3 {
         m = engine::prev_month(&m);
+        if !totals.is_empty() && (m.as_str() < engine::month_of(first) || late && m == engine::month_of(first)) {
+            break;
+        }
         let s = rollup(&spent_by_category(txns, &m), tax);
         for c in &walk {
             if tax.depth(c) == 1 && ["flex", "fixed"].contains(&plan_role(tax, c)) {
@@ -1069,17 +1083,18 @@ fn suggest_budgets(txns: &[Value], as_of: Day, tax: &Taxonomy) -> Value {
             }
         }
     }
-    let mut out: Vec<(i64, Value)> = Vec::new();
-    for (c, vals) in &totals {
+    let mut out = Vec::new();
+    for (c, vals) in totals {
         let avg = if vals.is_empty() { 0.0 } else { vals.iter().sum::<i64>() as f64 / vals.len() as f64 };
         if avg <= 0.0 {
             continue;
         }
         let amount = (-py_floordiv(-avg, 500.0) * 500.0) as i64;
-        out.push((amount, json!({"category": c, "amount_cents": amount, "rollover": if plan_role(tax, c) == "flex" { 1 } else { 0 }})));
+        let rollover = (plan_role(tax, &c) == "flex") as i64;
+        out.push((c, amount, rollover));
     }
-    out.sort_by_key(|(a, _)| -a);
-    Value::Array(out.into_iter().map(|(_, v)| v).collect())
+    out.sort_by_key(|(_, a, _)| -a);
+    out
 }
 
 pub fn plan(ctx: &Ctx, month: Option<&str>) -> Res {
@@ -1092,7 +1107,9 @@ pub fn plan(ctx: &Ctx, month: Option<&str>) -> Res {
     let days = days_in_month_py(&month);
     let o = p.as_object_mut().unwrap();
     o.insert("has_plan".into(), Value::from(o.is("rows")));
-    o.insert("suggested".into(), if budgets.is_empty() { suggest_budgets(txns, v.as_of, &v.tax) } else { json!([]) });
+    o.insert("suggested".into(), if budgets.is_empty() {
+        suggest_budgets(txns, v.as_of, &v.tax).into_iter().map(|(c, amount, rollover)| json!({"category": c, "amount_cents": amount, "rollover": rollover})).collect()
+    } else { json!([]) });
     o.insert("day".into(), if month == cur { Value::from(v.as_of.ymd().2) } else { Value::Null });
     o.insert("days".into(), Value::from(days?));
     o.insert("goals".into(), goals_list(ctx, &v)?);
@@ -1147,10 +1164,12 @@ fn goals_list(ctx: &Ctx, v: &View) -> Res {
                 ess += ts["nodes"].get(&b).ok_or(crash("KeyError"))?.i("typical_cents");
             }
         }
-        let savings: Vec<&Value> = accounts.iter().filter(|a| a.s("type") == "depository" && a.text("subtype") == "savings").collect();
-        let cur = savings.first().map(|a| a.at("current_cents").clone()).unwrap_or(Value::Null);
+        // The largest, not the first by name: that one may be closed.
+        let savings = accounts.iter().filter(|a| a.s("type") == "depository" && a.text("subtype") == "savings")
+            .rev().max_by_key(|a| a.at("current_cents").as_i64().unwrap_or(i64::MIN));
+        let cur = savings.map(|a| a.at("current_cents").clone()).unwrap_or(Value::Null);
         out.insert(0, json!({"id": null, "name": "Emergency fund", "kind": "emergency", "target_cents": ess, "suggested": true,
-            "account_id": savings.first().map(|a| a.at("account_id").clone()), "current_cents": cur,
+            "account_id": savings.map(|a| a.at("account_id").clone()), "current_cents": cur,
             "pct": cur.as_i64().map(|n| if ess != 0 { min100(pct1(n, ess)) } else { Value::from(0) }),
             "note": "One typical month of fixed bills, essentials and debt payments (median of recent full months)."}));
     }
@@ -1191,13 +1210,14 @@ pub fn accounts(ctx: &Ctx) -> Res {
     let mut out = Vec::new();
     for a in accts {
         let own = by_acct.get(a.s("account_id")).map(Vec::as_slice).unwrap_or(&[]);
-        let hist = if a.at("current_cents").is_null() { vec![] } else { engine::daily_balances(a.i("current_cents"), own, v.as_of, 90, a.s("type") == "credit") };
+        let hist = if a.at("current_cents").is_null() { vec![] } else { engine::daily_balances(a.i("current_cents"), own, v.as_of, 90, a.s("type") == "credit" || a.is("owed_unsigned")) };
         let mut o = a.as_object().cloned().unwrap_or_default();
         o.insert("history".into(), Value::Array(hist.into_iter().map(|(dd, c)| json!({"date": dd, "cents": c})).collect()));
         o.insert("txn_count".into(), Value::from(own.len()));
         out.push(Value::Object(o));
     }
-    Ok(json!({"accounts": out, "utilization": utilization(accts), "net_worth": valuation.at("net_worth"),
+    let items = db::rows(ctx.money, "SELECT item_id, env, institution_name FROM items", [])?;
+    Ok(json!({"accounts": out, "same_accounts": crate::same::same_accounts(accts, &items), "utilization": utilization(accts), "net_worth": valuation.at("net_worth"),
         "net_worth_history": crate::home::net_worth_history(&v, valuation.at("net_worth"))?,
         "manual_assets":valuation.at("assets"),"manual_debts":valuation.at("debts"),
         "manual_history":valuation.at("manual_history"),"valuation_snapshots":crate::valuation::snapshots(ctx)?,
@@ -1211,7 +1231,7 @@ pub fn account(ctx: &Ctx, aid: &str) -> Res {
     let accts = arr(&d["accounts"]);
     let Some(a) = accts.iter().find(|x| x.s("account_id") == aid) else { return Err(err(404, "no such account")) };
     let own: Vec<&Value> = arr(&d["txns"]).iter().filter(|t| t.s("account_id") == aid).collect();
-    let hist = if a.at("current_cents").is_null() { vec![] } else { engine::daily_balances(a.i("current_cents"), &own, v.as_of, 365, a.s("type") == "credit") };
+    let hist = if a.at("current_cents").is_null() { vec![] } else { engine::daily_balances(a.i("current_cents"), &own, v.as_of, 365, a.s("type") == "credit" || a.is("owed_unsigned")) };
     let names = account_names(accts);
     let months = month_range(&own, v.as_of);
     let months = &months[months.len().saturating_sub(24)..];

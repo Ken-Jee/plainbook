@@ -32,23 +32,26 @@ def bill_series(recurring: list[dict], listed: list[dict], as_of: date) -> list[
         out.append({"key": r["series_key"], "label": r["merchant"], "kind": r["kind"], "cadence": r["cadence"], "next": r["next_expected"],
                     "amount_cents": r["typical_cents"], "late": bool(r.get("late")), "estimate": False, "uncertain": unsure,
                     "category": r.get("category"), "checking": True, "source": "detected", "account_id": r.get("account_id"),
-                    "ends_on": r.get("ends_on"), "basis": f"typical of {r.get('occurrences', '?')} charges"})
+                    "ends_on": r.get("ends_on"), "due_day": r.get("due_day"), "unpaid_since": r.get("unpaid_since"), "basis": f"typical of {r.get('occurrences', '?')} charges"})
     for b in listed:
         paid_elsewhere = (b.get("paid_from") or "") in ("card", "elsewhere")
         if b.get("keyed") and not b.get("matched"):
-            if not b.get("active", 1) or b.get("ended") or not b.get("next_expected") or not b.get("amount_cents"):
+            if not b.get("active", 1) or b.get("ended") or not b.get("next_expected"):
                 continue
             unsure = (["estimate"] if b.get("estimate") else []) + (["few charges"] if (b.get("paid_cycles") or 0) < 3 else [])
+            # a charge up to a week before a due date paid that one
+            since = (engine._parse(b["last_charge"]) + timedelta(days=8)).isoformat() if b.get("last_charge") else ""
+            day = b["next_date"][8:10] if b.get("next_date") else b.get("due_day")
             out.append({"key": f"bill:{b['id']}", "label": b["label"], "kind": b.get("kind") if b.get("kind") in BILL_KINDS else "bill",
                         "cadence": b.get("cadence") if b.get("cadence") in BILL_CADENCES else "monthly", "next": b["next_expected"],
-                        "amount_cents": int(b["amount_cents"]), "late": bool(b.get("late")), "estimate": bool(b.get("estimate")),
-                        "uncertain": unsure, "category": b.get("category"), "checking": not paid_elsewhere, "source": "keyed",
+                        "amount_cents": b.get("amount_cents"), "late": bool(b.get("late")), "estimate": bool(b.get("estimate")),
+                        "uncertain": unsure, "category": b.get("category"), "checking": not paid_elsewhere, "source": "keyed", "due_day": day, "unpaid_since": since,
                         "bill_id": b.get("id"), "ends_on": b.get("ends_on"), "basis": b.get("basis") or "your amount and dates"})
             continue
-        if not b.get("active", 1) or b.get("series_key") or b.get("keyed") or not b.get("due_day") or not b.get("amount_cents"):
+        if not b.get("active", 1) or b.get("series_key") or b.get("keyed") or not b.get("due_day"):
             continue
-        out.append({"key": f"bill:{b['id']}", "label": b["label"], "kind": "bill", "cadence": "monthly",
-                    "next": engine.next_due(int(b["due_day"]), as_of).isoformat(), "amount_cents": int(b["amount_cents"]), "late": False,
+        out.append({"key": f"bill:{b['id']}", "label": b["label"], "kind": "bill", "cadence": "monthly", "due_day": b["due_day"], "unpaid_since": "",
+                    "next": engine.next_due(int(b["due_day"]), as_of).isoformat(), "amount_cents": b.get("amount_cents"), "late": False,
                     "estimate": True, "uncertain": ["estimate"], "category": b.get("category"), "checking": not paid_elsewhere,
                     "source": "listed", "bill_id": b.get("id"), "basis": "from your list; not seen in the bank data yet"})
     return out
@@ -79,37 +82,50 @@ def _deposits(txns: list[dict], key: str) -> list[dict]:
     return sorted(rows, key=lambda t: t["date"])
 
 
+def _month_days(ds: list[date], gaps: list[int], feb_end: bool) -> tuple[str, list[int]] | None:
+    """Pay on two days of the month, or on one. feb_end also reads February's last working day, its 26th or 27th, as the month's end."""
+    days = sorted(31 if d.day >= 28 or (feb_end and d == engine.prior_business_day(engine.on_day(d, 31))) else d.day for d in ds)
+    clusters: list[list[int]] = []
+    for d in days:
+        if clusters and d - clusters[-1][-1] <= 3:
+            clusters[-1].append(d)
+        else:
+            clusters.append([d])
+    if len(clusters) >= 2 and clusters[0][0] + 31 - clusters[-1][-1] <= 3 and clusters[-1][-1] == 31:
+        clusters[0] = clusters.pop() + clusters[0]
+    if len(clusters) == 2 and all(9 <= g <= 21 for g in gaps):
+        def nominal(c: list[int]) -> int:
+            low = [x for x in c if x <= 3]
+            if low and 31 in c:
+                return 1 if len(low) >= c.count(31) else 31
+            return max(c)
+        pair = sorted(nominal(c) for c in clusters)
+        return "semimonthly", pair
+    if len(clusters) == 1 and all(25 <= g <= 35 for g in gaps):
+        return "monthly", []
+    return None
+
+
+def _paid_on(d: date, days: list[int]) -> bool:
+    """d is one of those days of the month, or the working day before it."""
+    return any(d == engine.prior_business_day(engine.on_day(m, n)) for m in (d, d + timedelta(days=4)) for n in days)
+
+
 def pay_cadence(dates: list[date], detected: str | None = None) -> tuple[str, list[int]]:
     ds = sorted(set(dates))
     if len(ds) >= 3:
         gaps = [(b - a).days for a, b in zip(ds, ds[1:])]
+        found = _month_days(ds, gaps, False) or _month_days(ds, gaps, True)
         if all(abs(g - 14) <= 1 for g in gaps):
-            return "biweekly", []
+            # Every two weeks never walks off its 14 days: a holiday moves one payday by a day. The 15th and the last day do, slowly.
+            off = [(d - ds[0]).days - 14 * i for i, d in enumerate(ds)]
+            walk = max(off) - min(off)
+            if walk == 0 or walk == 1 and not (found and off[0] != off[-1] and all(_paid_on(d, found[1]) for d in ds)):
+                return "biweekly", []
         if all(abs(g - 7) <= 1 for g in gaps):
             return "weekly", []
-
-        def dom(d: date) -> int:
-            last = engine.days_in_month(d.isoformat()[:7])
-            return 31 if d.day >= min(28, last) else d.day
-        days = sorted(dom(d) for d in ds)
-        clusters: list[list[int]] = []
-        for d in days:
-            if clusters and d - clusters[-1][-1] <= 3:
-                clusters[-1].append(d)
-            else:
-                clusters.append([d])
-        if len(clusters) >= 2 and clusters[0][0] + 31 - clusters[-1][-1] <= 3 and clusters[-1][-1] == 31:
-            clusters[0] = clusters.pop() + clusters[0]
-        if len(clusters) == 2 and all(9 <= g <= 21 for g in gaps):
-            def nominal(c: list[int]) -> int:
-                low = [x for x in c if x <= 3]
-                if low and 31 in c:
-                    return 1 if len(low) >= c.count(31) else 31
-                return max(c)
-            pair = sorted(nominal(c) for c in clusters)
-            return "semimonthly", pair
-        if len(clusters) == 1 and all(25 <= g <= 35 for g in gaps):
-            return "monthly", []
+        if found:
+            return found
     return (detected if detected in PAY_CADENCES else "biweekly"), []
 
 
@@ -119,6 +135,13 @@ def _cadence_text(cad: str, days: list) -> str:
     if cad == "dates":
         return "dates:" + ",".join(d if isinstance(d, str) else d.isoformat() for d in days)
     return cad
+
+
+def _next_monthly(last: date, day: int, as_of: date) -> date:
+    """The next monthly payday, on its usual day of the month. When the last one was off that day the later date wins: bills stay held until then."""
+    due = engine.due_near(last, day)
+    usual = engine._first_on_or_after(date(2000, 1, day), "monthly", [], max(due, as_of) + timedelta(days=1))
+    return usual if last <= due and engine.lands(last, due) else max(usual, engine._first_on_or_after(last, "monthly", [], max(last, as_of) + timedelta(days=1)))
 
 
 def pay_series(recurring: list[dict], txns: list[dict], rows: list[dict], hint: dict | None, as_of: date) -> dict:
@@ -134,8 +157,11 @@ def pay_series(recurring: list[dict], txns: list[dict], rows: list[dict], hint: 
         on = bool(word["active"]) if word else (r is main)
         last = dates[-1] if dates else engine._parse(r["last_seen"])
         anchor = last
-        if cad == "semimonthly":
-            nxt = engine._first_on_or_after(last, cad, days, max(last, as_of) + timedelta(days=1))
+        day = engine.usual_day(dates, cad, pay=True) if dates and cad == "monthly" else None
+        if cad == "semimonthly":  # a payday paid a few days early is still that payday, not one before the next
+            nxt = engine._first_on_or_after(last, cad, days, max(last + timedelta(days=4), as_of) + timedelta(days=1))
+        elif day:
+            nxt = _next_monthly(last, day, as_of)
         elif cad in ("weekly", "biweekly", "monthly"):
             nxt = engine._first_on_or_after(anchor, cad, [], max(last, as_of) + timedelta(days=1))
         else:
@@ -145,7 +171,7 @@ def pay_series(recurring: list[dict], txns: list[dict], rows: list[dict], hint: 
         approx = len(amts) < 2 or abs(amts[-1] - amts[-2]) > 100
         found.append({"key": r["series_key"], "label": pay_label(r["merchant"], deps[-1] if deps else None), "kind": "pay", "cadence": _cadence_text(cad, days), "next": nxt.isoformat(),
                       "last": last.isoformat(), "amount_cents": typical, "approx": approx, "source": "detected", "active": on,
-                      "default": r is main, "deposits": len(deps), "pay_id": word["id"] if word else None,
+                      "default": r is main, "due_day": day, "deposits": len(deps), "pay_id": word["id"] if word else None,
                       "basis": f"{len(deps)} deposits, {cad}, last {last.isoformat()}" + ("; amounts vary, shown ≈" if approx else "")})
     for row in rows:
         if row.get("source") != "hand":
@@ -162,7 +188,7 @@ def pay_series(recurring: list[dict], txns: list[dict], rows: list[dict], hint: 
         found.append({"key": f"pay:{row['id']}", "label": row["label"], "kind": "pay", "cadence": text,
                       "next": nxt.isoformat() if nxt else None, "last": prev.isoformat() if prev else None,
                       "amount_cents": row.get("amount_cents"), "approx": True, "source": "hand", "active": bool(row.get("active")),
-                      "default": False, "pay_id": row["id"], "basis": "your paycheck, entered by hand (≈ until two deposits match it)"})
+                      "default": False, "due_day": anchor.day, "pay_id": row["id"], "basis": "your paycheck, entered by hand (≈ until two deposits match it)"})
     active = [p for p in found if p["active"] and p.get("next")]
     calendar = None
     if not active and hint and hint.get("anchor") and hint.get("cadence") in ("weekly", "biweekly"):
@@ -261,7 +287,7 @@ def _state(start: int, left: int) -> str:
 def forecast(proj: dict, days: list[dict], safe: dict, n: int, carry: bool) -> dict:
     occ_by_col: dict[str, list[dict]] = defaultdict(list)
     for o in proj["occurrences"]:
-        if o.get("column") and o.get("kind") in BILL_KINDS and o.get("checking", True) and o.get("amount_cents"):
+        if o.get("column") and o.get("kind") in BILL_KINDS and o.get("checking", True):
             occ_by_col[o["column"]].append(o)
     current_occurrences = occ_by_col.get("current", [])
     if not days:
@@ -274,19 +300,21 @@ def forecast(proj: dict, days: list[dict], safe: dict, n: int, carry: bool) -> d
                "safe_cents": safe["safe_cents"], "known_safe_cents": prev_left, "bills": cur_rows, "complete": complete,
                "account_ids": safe.get("account_ids", []), "excluded_account_ids": safe.get("excluded_account_ids", []),
                "state": _state(safe["available_cents"], prev_left) if complete else "incomplete",
+               "unknown_bills_count": safe.get("unknown_bills_count", 0),
                "estimate": any(r["estimate"] or r["uncertain"] for r in cur_rows)}
     cols = []
     for k, d in enumerate(days[:n]):
         rows = [_row(o) for o in occ_by_col.get(d["date"], [])]
-        bills = sum(r["amount_cents"] for r in rows)
+        bills = sum(r["amount_cents"] or 0 for r in rows)
+        unknown = sum(r["amount_cents"] is None for r in rows)
         carry_in = prev_left if carry else 0
         start = (d["pay_cents"] if d["pay_known"] else 0) + carry_in
         left = start - bills
         carry_complete = not carry or complete
-        complete = carry_complete and d["pay_known"]
+        complete = carry_complete and d["pay_known"] and not unknown
         cols.append({"payday": d["date"], "next_payday": days[k + 1]["date"] if len(days) > k + 1 else None, "pay_cents": d["pay_cents"] if d["pay_known"] else None,
                      "pay_known": d["pay_known"], "carry_in_cents": carry_in, "start_cents": start, "bills_cents": bills, "known_left_cents": left,
-                     "complete": complete, "carry_complete": carry_complete, "left_cents": left if complete else None,
+                     "complete": complete, "carry_complete": carry_complete, "unknown_bills_count": unknown, "left_cents": left if complete else None,
                      "state": _state(start, left) if complete else "incomplete", "short_cents": -left if left < 0 else 0, "bills": rows,
                      "estimate": d["approx"] or not d["pay_known"] or any(r["estimate"] or r["uncertain"] for r in rows),
                      "pay_series": d["series"], "pay_rules": d["rules"]})
@@ -431,7 +459,7 @@ def checks(proj: dict, plan: dict, safe: dict, recurring: list[dict]) -> list[di
     for c in plan["columns"]:
         pay = c["pay_cents"] if c["pay_known"] else 0
         if (c["start_cents"] != pay + c["carry_in_cents"] or c["carry_in_cents"] != (prev if plan["carry"] else 0)
-                or c["bills_cents"] != sum(r["amount_cents"] for r in c["bills"])
+                or c["bills_cents"] != sum(r["amount_cents"] or 0 for r in c["bills"])
                 or c.get("known_left_cents", c["left_cents"]) != c["start_cents"] - c["bills_cents"]):
             bad_cols += 1
         prev = c.get("known_left_cents", c["left_cents"])

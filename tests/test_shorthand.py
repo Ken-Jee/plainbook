@@ -48,7 +48,55 @@ def seed_owner(hub, bank: Path) -> dict:
     return {"coffee": coffee, "costbox": costbox, "receipt": rid, "label": label}
 
 
+def check_due_like_the_app(command: list[str]) -> None:
+    """`short due` gives the days the app gives: a late bill, a moved one on its new day and no skipped one. Used for both programs."""
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fixture.seed_hub(hub := Hub(Config(bank_db=root / "bank.sqlite", data_dir=root / "hub", pin=None, no_auth=True, bank_source="demo")),
+                         fixture.build(root / "bank.sqlite", AS_OF)["payday_anchor"])
+        env = {**os.environ, "MONEYHUB_DATA_DIR": str(root / "hub"), "MONEYHUB_BANK_DB": str(root / "bank.sqlite"), "PYTHONPATH": str(ROOT)}
+
+        def app_on(day: date) -> list:
+            with mock.patch.dict(os.environ, MONEYHUB_TODAY=day.isoformat()):
+                hub._cache = None
+                bills = {b["id"] for b in query_mod.Query(hub, scopes.Grant.of(*(scopes.Scope(k, "read", redaction="full")
+                                                          for k in ("accounts", "balances", "transactions", "bills")))).list_bills()["bills"]}
+                return [o for o in hub.data()["projection"]["occurrences"] if (o["key"] if "|" in o["key"] else o["bill_id"]) in bills]
+
+        def short_on(day: date) -> dict:
+            out = subprocess.run([*command, "short", "due", "14", "--json"], cwd=ROOT, env={**env, "MONEYHUB_TODAY": day.isoformat()},
+                                 capture_output=True, text=True, timeout=60)
+            assert out.returncode == 0, out.stderr
+            return {b["id"]: (b["due_on"], b["amount_cents"], b.get("late")) for b in json.loads(out.stdout)["bills"]}
+
+        def first(app: list, end: date) -> dict:
+            rows: dict = {}
+            for o in app:
+                rows.setdefault(o["key"] if "|" in o["key"] else o["bill_id"], (o["date"], o["amount_cents"], o["late"]))
+            return {k: v for k, v in rows.items() if v[0] <= end.isoformat()}
+        moved, skipped = [o for o in app_on(AS_OF) if o["source"] == "detected" and o["cadence"] == "monthly" and AS_OF.isoformat() < o["date"] < "2030-06-29"][:2]
+        for o, field, value in ((moved, "day", (date.fromisoformat(moved["date"]) + timedelta(days=9)).isoformat()), (moved, "amount", "4321"), (skipped, "skip", "1")):
+            hub.hub.execute("INSERT INTO series_rules(series_key, field, value, scope, from_date, created_at) VALUES(?,?,?,'one',?,?)",
+                            (o["key"], field, value, o["orig_date"], STAMP))
+        hub.hub.commit()
+        days = [AS_OF + timedelta(days=n) for n in range(0, 24, 3)]
+        wanted = [first(app_on(day), day + timedelta(days=14)) for day in days]
+        hub.close()
+        subprocess.run([*command, "migrate"], cwd=ROOT, env=env, check=True, capture_output=True, timeout=60)  # the Rust program's store is newer
+        seen = []
+        for day, want in zip(days, wanted):
+            got = short_on(day)
+            assert {k: got.get(k) for k in want} == want, (day, want, got)
+            seen += [v[2] for v in got.values()] + [("moved", v[1]) for k, v in got.items() if k == moved["key"]]
+            assert skipped["key"] not in got or got[skipped["key"]][0] > skipped["date"], (day, got)
+        assert True in seen and ("moved", 4321) in seen, seen
+
+
 class ShorthandTest(unittest.TestCase):
+    def test_due_gives_the_days_the_app_gives(self):
+        check_due_like_the_app([sys.executable, "-m", "moneyhub_oss"])
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()

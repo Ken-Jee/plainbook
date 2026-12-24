@@ -208,6 +208,46 @@ def institutions(items: list[dict], accounts: list[dict], syncing: bool) -> list
     return out
 
 
+def _last4(text) -> str | None:
+    """The four digits a text ends in: "Checking (1234)" or a whole account number."""
+    found = re.search(r"([0-9]{4})[\W_]*$", text or "")
+    return found and found[1]
+
+
+def _banks(name) -> set[str]:
+    """"TD Bank, N.A. + Chase" is the banks "td" and "chase". One SimpleFIN connection can hold several."""
+    banks = {"".join(w for w in re.split(r"[\W_]+", bank.lower()) if w not in ("bank", "the", "n", "a", "na")) for bank in (name or "").split(" + ")}
+    return banks - {"", "importedstatement"}
+
+
+def same_accounts(accounts: list[dict], items: list[dict]) -> list[dict]:
+    """Accounts that may have come in twice: over two connections, or by a connection and a file."""
+    seen, out = [], []
+    by_id = {i["item_id"]: i for i in items}
+
+    def differ(a: dict, b: dict, key: str) -> bool:
+        pair = {a.get(key) or "", b.get(key) or ""}
+        return len(pair) > 1 and not pair & {"", "unknown"}
+    for b in accounts:
+        item = by_id.get(b.get("item_id"))
+        if b.get("currency_excluded") or not item:
+            continue
+        # A file import names an account by its number when the file has no name for it.
+        number = b["account_id"] if item["env"] == "file" and not b["account_id"].startswith("file_") else ""
+        four = next(filter(None, map(_last4, (b.get("mask"), b.get("name"), b.get("official_name"), number))), None)
+        if not four:
+            continue
+        banks = _banks(item["institution_name"])
+        for a, ours, other in seen:
+            # A bank linked again inside SimpleFIN stays in the same connection, with a new ID for each account.
+            linked = item["env"] == "simplefin" and a["name"] == b["name"] if a["item_id"] == b["item_id"] else ours & banks
+            if linked and other == four and not differ(a, b, "type") and not differ(a, b, "subtype"):
+                out.append({"last4": four, "account_ids": [a["account_id"], b["account_id"]], "names": [a["name"], b["name"]]})
+                break
+        seen.append((b, banks, four))
+    return out
+
+
 def _latest(conn) -> dict | None:
     row = conn.execute("SELECT * FROM link_requests ORDER BY requested_at DESC, id DESC LIMIT 1").fetchone()
     return dict(row) if row else None

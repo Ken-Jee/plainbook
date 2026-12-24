@@ -67,7 +67,7 @@
       "required": [],
       "additionalProperties": false
     },
-    "output": "Transactions inside this key's accounts and date range, newest first.",
+    "output": "Transactions inside this key's accounts and date range, newest first, with the cash you added. Add up rows where spend is true; a pending row with role superseded is already counted by its posted row, and a row with role upcoming is dated after today and counts from its day on.",
     "stub": false
   },
   {
@@ -93,7 +93,7 @@
       "required": [],
       "additionalProperties": false
     },
-    "output": "Subscriptions found in transactions this key can see.",
+    "output": "The subscriptions Plainbook counts, same as the Bills page: found in transactions this key can see, plus ones you added (series_key starts with bill:, first_seen is null, and category, category_path, typical_cents, yearly_cents, next_expected and last_seen can be null).",
     "stub": false
   },
   {
@@ -112,7 +112,7 @@
       "required": [],
       "additionalProperties": false
     },
-    "output": "Spending and income totals by top-level category for a period.",
+    "output": "Spending and income totals by top-level category for a period, same as the Spending page: refunds lower spending (a category can be below zero), and card payments, transfers, ignored charges and money not in US dollars are left out. accounts_left_out says how many accounts this key can see are left out because they are not in US dollars.",
     "stub": false
   },
   {

@@ -115,6 +115,13 @@ def _conf(row: dict) -> float:
     return 0.0 if c != c else c
 
 
+def _other_direction(inflow: bool, sorted_as: str, answer: str, tax: Taxonomy) -> bool:
+    """An answer about money out doesn't file money in that sorts as income or a transfer under spending, and an
+    answer about income doesn't file a purchase as income. A refund still follows its purchase."""
+    role, to = tax.role(sorted_as), tax.role(answer)
+    return role not in OUTFLOW_ROLES and to in OUTFLOW_ROLES if inflow else role in OUTFLOW_ROLES and to == "income"
+
+
 def rule_matches(r: dict, t: dict) -> bool:
     pat = (r.get("pattern") or "").lower()
     if not pat:
@@ -130,7 +137,10 @@ def rule_matches(r: dict, t: dict) -> bool:
 def apply_overlays(txns: list[dict], merchants: dict[str, dict], overrides: dict[str, dict], rules: list[dict],
                    tax: Taxonomy | None = None, receipt_cats: dict[str, str] | None = None) -> list[dict]:
     tax = tax or Taxonomy.default()
+    posted = {(t["account_id"], t["pending_transaction_id"]): t["transaction_id"] for t in txns
+              if not t.get("pending") and t.get("pending_transaction_id")}
     out = []
+    sides = {(merchant_key(t.get("name"), t.get("merchant_name")), t["amount_cents"] > 0) for t in txns}
     for t in txns:
         key = merchant_key(t.get("name"), t.get("merchant_name"))
         label = clean_merchant(t.get("name"), t.get("merchant_name"))
@@ -146,9 +156,13 @@ def apply_overlays(txns: list[dict], merchants: dict[str, dict], overrides: dict
         if t.get("entry_category"):
             cat, src, confirmed = tax.normalise(t["entry_category"]), "entry", bool(t.get("entry_confirmed"))
         m = merchants.get(key)
-        m_in = merchants.get(f"{key}|in") if t["amount_cents"] > 0 else None
+        inflow = t["amount_cents"] > 0
+        m_in = merchants.get(f"{key}|in") if inflow else None
+
+        def applies(row):  # where money only ever moves one way, the answer can only be about that
+            return row is m_in or (key, not inflow) not in sides or not _other_direction(inflow, cat, tax.normalise(row["category"]), tax)
         for row in (m, m_in):
-            if _is_model(row) and row.get("category"):
+            if _is_model(row) and row.get("category") and applies(row):
                 cat, src, confirmed = tax.normalise(row["category"]), "model", _conf(row) >= CONFIDENCE_BAR
         for r in rules:
             if rule_matches(r, t):
@@ -161,7 +175,7 @@ def apply_overlays(txns: list[dict], merchants: dict[str, dict], overrides: dict
                 continue
             if row.get("label"):
                 label = row["label"]
-            if row.get("category") and not _is_model(row):
+            if row.get("category") and not _is_model(row) and applies(row):
                 cat, src, confirmed = tax.normalise(row["category"]), "merchant", True
         rc = (receipt_cats or {}).get(t["transaction_id"])
         if rc:
@@ -177,6 +191,8 @@ def apply_overlays(txns: list[dict], merchants: dict[str, dict], overrides: dict
         e = dict(t)
         e.update({"merchant": label, "merchant_key": key, "category": cat, "category_source": src, "note": note,
                   "confirmed": confirmed, "role": tax.role(cat)})
+        if t.get("pending") and (t["account_id"], t["transaction_id"]) in posted:  # the posted charge counts instead
+            e.update(role="superseded", superseded_by=posted[(t["account_id"], t["transaction_id"])])
         out.append(e)
     return out
 
@@ -185,23 +201,38 @@ def split_id(tid: str, part: int) -> str:
     return f"{tid}~{part}"
 
 
-def apply_splits(txns: list[dict], splits: dict[str, list[dict]], tax: Taxonomy | None = None) -> list[dict]:
+def posted_holds(txns: list[dict]) -> dict[str, str]:
+    """Each hold and the one charge the bank posted for it. What a person did to the hold counts for that charge."""
+    out: dict[str, set] = defaultdict(set)
+    for t in txns:
+        if not t.get("pending") and t.get("pending_transaction_id"):
+            out[t["pending_transaction_id"]].add(t.get("split_of") or t["transaction_id"])
+    return {hold: next(iter(ids)) for hold, ids in out.items() if len(ids) == 1}
+
+
+def apply_splits(txns: list[dict], splits: dict[str, list[dict]], tax: Taxonomy | None = None, overrides: dict[str, dict] | None = None) -> list[dict]:
+    """`overrides`: an answer given on the posted charge itself is newer than a split of its hold, and wins."""
     tax = tax or Taxonomy.default()
     if not splits:
         return txns
+    live = {t["transaction_id"] for t in txns if t.get("pending") and not t.get("superseded_by")}
+    from_hold = {tid: splits[hold] for hold, tid in posted_holds(txns).items()
+                 if hold in splits and hold not in live and not ((overrides or {}).get(tid) or {}).get("category") and not any(p.get("source") == "receipt" for p in splits[hold])}
     out = []
     for t in txns:
-        parts = splits.get(t["transaction_id"])
-        if not parts or len(parts) < 2 or sum(abs(int(p["amount_cents"])) for p in parts) != abs(t["amount_cents"]):
+        parts = splits.get(t["transaction_id"]) or from_hold.get(t["transaction_id"])
+        # Parts are stored as the charge's own direction, so a refund or coupon part is below zero.
+        total = sum(int(p["amount_cents"]) for p in parts or [])
+        if not parts or len(parts) < 2 or abs(total) != abs(t["amount_cents"]):
             out.append(t)
             continue
-        sign = -1 if t["amount_cents"] < 0 else 1
+        sign = 1 if (t["amount_cents"] < 0) == (total < 0) else -1
         for p in sorted(parts, key=lambda p: p["part"]):
             cat = tax.normalise(p["category"])
             e = dict(t)
             e.update({"transaction_id": split_id(t["transaction_id"], p["part"]), "split_of": t["transaction_id"], "split_part": p["part"],
-                      "split_total_cents": t["amount_cents"], "amount_cents": sign * abs(int(p["amount_cents"])), "category": cat,
-                      "category_source": "split", "confirmed": True, "role": tax.role(cat), "receipt_id": p.get("receipt_id")})
+                      "split_total_cents": t["amount_cents"], "amount_cents": sign * int(p["amount_cents"]), "category": cat,
+                      "category_source": "split", "confirmed": True, "role": "superseded" if t.get("superseded_by") else tax.role(cat), "receipt_id": p.get("receipt_id")})
             out.append(e)
     return out
 
@@ -351,12 +382,11 @@ def _series(key: str, inflow: bool, items: list[dict], pend: list[date], as_of: 
             nxt = step(nxt, name)
         late = False
     else:
-        while nxt < as_of - timedelta(days=tol) and active:
-            nxt = step(nxt, name)
+        payments, edge = _payments(items, typical), as_of - timedelta(days=tol)
+        nxt, first = next_unpaid(payments, name, edge) if active else (nxt, nxt)
+        if_paid = {pd.isoformat(): next_unpaid([*payments, pd], name, edge) for pd in pend if active and (pd - payments[-1]).days > 2}
         late = active and nxt < as_of
-        if late and any(pd >= nxt - timedelta(days=tol) for pd in pend):
-            late = False
-            nxt = step(nxt, name)
+    usual = usual_day(uniq, name)
     if inflow:
         if cat == "transfer.card_payment":
             return None
@@ -396,6 +426,9 @@ def _series(key: str, inflow: bool, items: list[dict], pend: list[date], as_of: 
         "due_day": int(statistics.median(d.day for d in uniq[-6:])) if name in ("monthly", "quarterly", "yearly") else None,
         "weekday": uniq[-1].weekday() if name in ("weekly", "biweekly") else None,
         "band": band,
+        **({"due_day": usual} if usual else {}),
+        **({"unpaid_since": (first - timedelta(days=tol)).isoformat()} if not inflow and first < nxt else {}),
+        **({"if_paid": if_paid} if not inflow and if_paid else {}),
     }
 
 
@@ -424,6 +457,7 @@ def detect_recurring(txns: list[dict], as_of: date, min_occ: int = 3) -> list[di
                     continue
         if whole:
             series.append(whole)
+    _pay_pending(series, merge_splits([t for t in txns if t.get("pending")]), as_of)
     series.sort(key=lambda s: (not s["active"], s["next_expected"] or "9999", -s["typical_cents"]))
     return series
 
@@ -446,6 +480,32 @@ def days_in_month(month: str) -> int:
     y, m = int(month[:4]), int(month[5:7])
     nxt = date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)
     return (nxt - date(y, m, 1)).days
+
+
+UPCOMING = "upcoming"  # the role of a charge dated after today: the row stays on every list, no total counts it before its day
+NOT_COUNTED = ("superseded", UPCOMING)  # and a pending row its posted charge replaced
+
+
+def settle_days(raw: list[dict], typed, as_of: date) -> bool:
+    """Money already spent counts today, though the bank dates it later: a pending row, one bought by today, and one
+    that replaced a pending or a typed row (`typed`). True when a row got another day."""
+    today, moved = as_of.isoformat(), False
+    for t in raw:
+        if t["date"][:10] > today and (t.get("pending") or t.get("pending_transaction_id") or t["transaction_id"] in typed
+                                       or (t.get("authorized_date") or t["date"])[:10] <= today):
+            t["date"], moved = today, True
+    return moved
+
+
+def mark_upcoming(txns: list[dict], as_of: date) -> None:
+    today = as_of.isoformat()
+    for t in txns:
+        if t["date"][:10] > today and t.get("role") != "superseded":
+            t["role"] = UPCOMING
+
+
+def counting(txns: list[dict]) -> list[dict]:
+    return [t for t in txns if t.get("role") not in NOT_COUNTED]
 
 
 def is_spend(t: dict) -> bool:
@@ -671,8 +731,12 @@ def suggest_budgets(txns: list[dict], as_of: date, tax: Taxonomy | None = None, 
     tax = tax or Taxonomy.default()
     m = month_of(as_of.isoformat())
     totals: dict[str, list[int]] = defaultdict(list)
+    first = min((t["date"] for t in txns), default="")
     for _ in range(months):
         m = prev_month(m)
+        # Only months the history covers: a first month that starts late counts only when it is all there is.
+        if totals and (m < month_of(first) or m == month_of(first) and first[8:10] > "07"):
+            break
         s = rollup(spent_by_category(txns, m, tax), tax)
         for c in tax.walk():
             if tax.depth(c) == 1 and tax.plan_role(c) in ("flex", "fixed"):
@@ -715,11 +779,113 @@ def next_due(due_day: int, as_of: date) -> date:
     return cand
 
 
+def on_day(d: date, day: int) -> date:
+    """That day in d's month: the 31st of February is its last day."""
+    return d.replace(day=min(day, days_in_month(d.isoformat()[:7])))
+
+
+def due_near(d: date, day: int) -> date:
+    first = d.replace(day=1)
+    return min((on_day(_add_months(first, n), day) for n in (-1, 0, 1)), key=lambda x: abs((d - x).days))
+
+
+def lands(d: date, due: date) -> bool:
+    """A payment due that day posts that day or the next business day, or on the Friday before a weekend."""
+    wd = due.weekday()
+    return -max(0, wd - 4) <= (d - due).days <= (3 if wd == 4 else max(1, 8 - wd) if wd > 4 else 1)
+
+
+def usual_day(dates: list[date], cadence: str, pay: bool = False) -> int | None:
+    """The day of the month that at least two thirds of the latest dates are due on, so one late payment doesn't move it.
+    Of two days that fit as well, a bill is due on the earlier and pay comes on the later: the money is held longer."""
+    recent = dates[-6:]
+    if cadence not in _STEP_MONTHS:
+        return None
+
+    def fit(day: int) -> tuple[int, ...]:
+        dues = [(d, due_near(d, day)) for d in recent]
+        off = [abs((d - due).days) for d, due in dues if (lands(d, due) if not pay or due.weekday() > 4 else d == due)]
+        near = dues[-1][1].toordinal()
+        return (len(off), near, day) if pay else (len(off), -sum(off), -near, -day)
+    best = max({d.day for d in recent}, key=fit)
+    return best if 3 * fit(best)[0] >= 2 * len(recent) else None
+
+
+PAID_EARLY, PAID_LATE = 5, 10  # a payment this many days around a due date paid that one
+
+
+def next_unpaid(dates: list[date], cadence: str, edge: date) -> tuple[date, date]:
+    """The next due date on or after edge, and the first due date since the last payment.
+
+    One step on from the last payment, or the usual day of the month. A last payment off that day was late, extra, or the first
+    on a new day: the earlier date comes first and the other once it has passed, so the money is held either way."""
+    last, day = dates[-1], usual_day(dates, cadence)
+    ahead = [step(last, cadence)]
+
+    def after(d: date) -> date:
+        return on_day(step(d.replace(day=1), cadence), day) if day else step(d, cadence)
+
+    def paid(d: date) -> date | None:
+        due = due_near(d, day)
+        return due if lands(d, due) or -PAID_EARLY <= (d - due).days <= PAID_LATE else None
+    if day:
+        due = paid(last)
+        if due:
+            ahead = [after(due)] if lands(last, due) else [after(due), *ahead]
+        elif len(dates) > 1 and (before := paid(dates[-2])) and (after(before) - last).days > PAID_EARLY:
+            ahead = [after(before), *ahead]  # extra: the next due date is still to be paid
+        else:
+            day = None
+    nxt = min((d for d in ahead if d >= edge), default=ahead[0])
+    while nxt < edge:
+        nxt = after(nxt)
+    return nxt, min(ahead)
+
+
 RULE_FIELDS = ("amount", "cadence", "day", "paycheck", "category", "skip")
 RULE_SCOPES = ("one", "forward")
 _STEP_DAYS = {"weekly": 7, "biweekly": 14}
 _STEP_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
 PROJECT_CAP = 400
+
+
+def _payments(items: list[dict], typical: int) -> list[date]:
+    """The dates of a bill's payments. One small charge beside steady ones, like a landlord's $25 fee, pays no rent."""
+    recent = items[-8:]
+    small = [x for x in recent if 2 * abs(x["amount_cents"]) < typical]
+    whole = [abs(x["amount_cents"]) for x in recent if x not in small]
+    if len(small) == 1 and max(whole) - min(whole) <= max(1000, 0.2 * typical):
+        dates = _uniq_dates([x for x in items if x is not small[0]])
+        if len(dates) > 2:
+            return dates
+    return _uniq_dates(items)
+
+
+def pays_bill(r: dict, cents: int) -> bool:
+    """A charge of this size can be the bill's payment: near its usual amount, or half to double when that varies."""
+    typical = r["typical_cents"]
+    return typical <= 2 * cents <= 4 * typical if r.get("variable") else abs(cents - typical) <= 0.2 * typical + 100
+
+
+def _pay_pending(rows: list[dict], pending: list[dict], as_of: date) -> None:
+    """A pending charge of a bill's size is its payment: the bank has already taken it off the available balance.
+    With two bills at one shop, it pays only the one nearest its size."""
+    bills = [(r, r.pop("if_paid")) for r in rows if "if_paid" in r]
+    paid: dict[int, dict] = {}
+    off = lambda i, t: abs(-t["amount_cents"] - bills[i][0]["typical_cents"])
+    for t in pending:
+        hits = [i for i, (r, if_paid) in enumerate(bills) if t["merchant_key"] == r["merchant_key"] and t["date"][:10] in if_paid
+                and t["amount_cents"] < 0 and pays_bill(r, -t["amount_cents"])]
+        if hits:
+            i = min(hits, key=lambda i: (off(i, t), bills[i][0]["typical_cents"]))
+            if i not in paid or off(i, t) < off(i, paid[i]):
+                paid[i] = t
+    for i, t in paid.items():
+        r, if_paid = bills[i]
+        nxt, _ = if_paid[t["date"][:10]]
+        r.pop("unpaid_since", None)
+        r.update(next_expected=nxt.isoformat(), late=nxt < as_of,
+                 pending_charge={"account_id": t["account_id"], "amount_cents": -t["amount_cents"]})
 
 
 def parse_cadence(value: str) -> tuple[str, list] | None:
@@ -870,12 +1036,24 @@ def prior_business_day(d: date) -> date:
     return d - timedelta(days=max(0, d.weekday() - 4))
 
 
+def _anchor(s: dict) -> date:
+    """The date a series counts on from: its next one, or in a short month an earlier one on its own day.
+    A bill due on the 31st is due on Feb 28 and then on Mar 31."""
+    nxt, day, n = _parse(s["next"]), int(s.get("due_day") or 0), _STEP_MONTHS.get(s["cadence"])
+    if n and day > nxt.day == days_in_month(s["next"][:7]):
+        for k in range(1, 5):
+            earlier = on_day(_add_months(nxt.replace(day=1), -n * k), day)
+            if earlier.day == day:
+                return earlier
+    return nxt
+
+
 def _generate(s: dict, gen_rules: list[dict], as_of: date, horizon: date) -> list[date]:
     parsed = parse_cadence(s["cadence"]) if s.get("cadence") else None
     if not s.get("next") or parsed is None:
         return []
     nxt = _parse(s["next"])
-    base = (nxt, parsed[0], parsed[1])
+    base = (_anchor(s), parsed[0], parsed[1])
     pulls = [_rule_start(r) for r in gen_rules if _rule_start(r) < nxt and (_rule_start(r) >= as_of or _parse(r["from_date"]) >= nxt)]
     start = min([nxt] + pulls)
     bounds = sorted({_rule_start(r) for r in gen_rules} | {_parse(r["until_date"]) + timedelta(days=1) for r in gen_rules if r.get("until_date")})
@@ -907,6 +1085,36 @@ def _generate(s: dict, gen_rules: list[dict], as_of: date, horizon: date) -> lis
     return out
 
 
+def _last_due(s: dict) -> date:
+    """The due date one step before a bill's next one."""
+    nxt, cad = _parse(s["next"]), s["cadence"]
+    if cad in _STEP_DAYS:
+        return nxt - timedelta(days=_STEP_DAYS[cad])
+    return _first_on_or_after(_anchor(s), cad, [], _add_months(nxt.replace(day=1), -_STEP_MONTHS[cad]))
+
+
+def _still_owed(s: dict, gen: list[dict], rest: list[dict], as_of: date) -> set[date]:
+    """Due dates gone by that you moved to a later day and that no charge has paid: they count until the new day has passed too."""
+    since, cad = s.get("unpaid_since"), s.get("cadence")
+    if since is None or not s.get("next") or cad not in SNAP_DAYS:
+        return set()
+    nxt, oldest = _parse(s["next"]), as_of - timedelta(days=SNAP_DAYS[cad])
+    out = set()
+    for r in rest:
+        if r["field"] == "day" and since <= r["from_date"][:10] < s["next"]:
+            due = _parse(r["from_date"])
+            to = _newest(rest, "day", due)["value"] or ""
+            if _rule_ok(r) and to[:10] >= oldest.isoformat():
+                out.add(due)
+    base, due = (_anchor(s), cad, []), _last_due(s)
+    now = _regime(base, gen, due)  # moved from then on: the new day after the last due date
+    if since <= due.isoformat() and now[0] != base[0] and now[1] == cad:
+        to = _first_on_or_after(*now, due)
+        if oldest <= to < nxt and to != due:
+            out.add(to)
+    return out
+
+
 def _drop_rolled_collisions(seq: list[date], gen: list[dict], base: tuple) -> list[date]:
     out = list(seq)
     for d in seq:
@@ -935,20 +1143,23 @@ def project(series: list[dict], rules: list[dict], as_of: date, horizon: date) -
         gen = [r for r in rs if r["scope"] == "forward" and r["field"] in ("cadence", "day") and _rule_ok(r)]
         rest = [r for r in rs if r["field"] in ("amount", "paycheck", "category", "skip") or (r["field"] == "day" and r["scope"] == "one")]
         mine = []
+        gen = _snap_moves(s, gen, as_of)
         seq = _generate(s, gen, as_of, horizon)
         base_cad = parse_cadence(s.get("cadence") or "")
         if s.get("kind") == "pay" and gen and base_cad:
             seq = _drop_rolled_collisions(seq, gen, base_cad)
         rest = _snap_one(rest, seq, s.get("cadence") or "")
-        for i, d in enumerate(seq):
-            if d < as_of and not (i == 0 and s.get("late")):
+        owed = _still_owed(s, gen, rest, as_of)
+        for d in [*sorted(owed), *seq]:
+            late = d < as_of and (d in owed or bool(d == seq[0] and s.get("late")))
+            if d < as_of and not late:
                 continue
             used = [r["id"] for r in gen if _in_force(r, _probe(gen, d))]
             sk = _newest(rest, "skip", d)
             if sk is not None and (sk.get("value") or "1") != "0":
                 continue
             o = {"key": s["key"], "label": s.get("label"), "kind": s.get("kind"), "orig_date": d.isoformat(), "date": d.isoformat(),
-                 "amount_cents": s.get("amount_cents"), "base_cents": s.get("amount_cents"), "late": bool(i == 0 and s.get("late")),
+                 "amount_cents": s.get("amount_cents"), "base_cents": s.get("amount_cents"), "late": late,
                  "estimate": bool(s.get("estimate")), "uncertain": list(s.get("uncertain") or []), "category": s.get("category"),
                  "checking": s.get("checking", True), "source": s.get("source"), "account_id": s.get("account_id"),
                  "bill_id": s.get("bill_id"), "paycheck": None, "paid_early": False, "rules": used,
@@ -1012,6 +1223,21 @@ def _snap_one(rules: list[dict], seq: list[date], cadence: str) -> list[dict]:
     return out
 
 
+def _snap_moves(s: dict, gen: list[dict], as_of: date) -> list[dict]:
+    """A move from then on starts at a due day. An earlier version may have saved it a day or two beside the one we know now."""
+    cad, out = s.get("cadence") or "", []
+    tol = SNAP_DAYS.get(cad.partition(":")[0], 0) if s.get("next") else 0
+    for r in gen:
+        frm = _parse(r["from_date"])
+        if r["field"] == "day" and tol:
+            seq = _generate(s, out, as_of, frm + timedelta(days=tol))
+            if cad in _STEP_DAYS or cad in _STEP_MONTHS:
+                seq.append(_last_due(s))
+            r, = _snap_one([dict(r, scope="one")], seq, cad)
+        out.append(r)
+    return out
+
+
 def _rule_ok(r: dict) -> bool:
     if r["field"] == "cadence":
         return parse_cadence(r.get("value") or "") is not None
@@ -1034,14 +1260,14 @@ def _checking_accounts(accounts: list[dict]) -> list[dict]:
     return [a for a in accounts if a["type"] == "depository" and a.get("subtype") == "checking"]
 
 
-def _safe_totals(checking: list[dict], available: int, bills: int, estimates: int) -> dict:
+def _safe_totals(checking: list[dict], available: int, bills: int, estimates: int, unknown: int = 0) -> dict:
     ids = [a["account_id"] for a in checking if _has_dollar_balance(a)]
     excluded = [a["account_id"] for a in checking if not _has_dollar_balance(a)]
-    complete = bool(ids) and not excluded
+    complete = bool(ids) and not excluded and not unknown  # a bill of unknown amount is not $0
     basis = "available balance on checking, minus every bill expected before the next payday"
     if estimates:
         basis += " (incl. estimates from your list)"
-    return {"account_ids": ids, "excluded_account_ids": excluded, "complete": complete,
+    return {"account_ids": ids, "excluded_account_ids": excluded, "complete": complete, "unknown_bills_count": unknown,
             "known_safe_cents": available - bills, "safe_cents": available - bills if complete else None,
             "available_cents": available, "bills_cents": bills, "basis": basis if checking else "no checking account"}
 
@@ -1052,6 +1278,10 @@ def safe_to_spend(accounts: list[dict], recurring: list[dict], as_of: date, manu
     checking = _checking_accounts(accounts)
     available = sum((a["available_cents"] if a.get("available_cents") is not None else a["current_cents"])
                     for a in checking if _has_dollar_balance(a))
+    # Without an available balance the bank still counts a pending bill's money as there.
+    bare = {a["account_id"] for a in checking if _has_dollar_balance(a) and a.get("available_cents") is None}
+    available -= sum(r["pending_charge"]["amount_cents"] for r in recurring
+                     if r["kind"] != "income" and counts_as_due(r) and r.get("pending_charge", {}).get("account_id") in bare)
     incomes = [r for r in recurring if r["kind"] == "income" and r["active"] and r["next_expected"]]
     incomes.sort(key=lambda r: -r["typical_cents"])
     payday = _parse(incomes[0]["next_expected"]) if incomes else payday_hint
@@ -1138,7 +1368,7 @@ def _moved_in(value: str | None, within) -> bool:
 
 
 def _safe_due(occurrence: dict, as_of: date, window: _SafeWindow) -> bool:
-    if occurrence.get("kind") not in ("bill", "subscription", "debt_payment") or not occurrence.get("checking", True) or not occurrence.get("amount_cents"):
+    if occurrence.get("kind") not in ("bill", "subscription", "debt_payment") or not occurrence.get("checking", True):
         return False
     day = _parse(occurrence["date"])
     within = (lambda value: value < window.payday) if window.payday and window.payday > as_of else (lambda value: value <= window.horizon)
@@ -1159,7 +1389,8 @@ def _safe_from_projection(accounts: list[dict], projection: dict, as_of: date,
     for o in projection["occurrences"]:
         if not _safe_due(o, as_of, window):
             continue
-        full = int(o["amount_cents"])
+        full = int(o["amount_cents"] or 0)
+        known = o["amount_cents"] is not None
         basis = o.get("basis") or "projected"
         covered = 0
         aid = o.get("account_id")
@@ -1168,7 +1399,7 @@ def _safe_from_projection(accounts: list[dict], projection: dict, as_of: date,
             left[aid] -= covered
             other = (by_id[aid].get("subtype") or "other account")
             basis += f"; paid from {other}" + (f", which already holds {_fmt(covered)} of it" if covered else ", so checking has to fund it")
-        it = {"merchant": o.get("label"), "date": o["date"], "amount_cents": full - covered, "bill_cents": full, "covered_cents": covered,
+        it = {"merchant": o.get("label"), "date": o["date"], "amount_cents": full - covered if known else None, "bill_cents": o["amount_cents"], "covered_cents": covered,
               "late": bool(o.get("late")), "estimate": bool(o.get("estimate")), "basis": basis, "orig_date": o["orig_date"],
               "rules": list(o.get("rules") or [])}
         if o.get("source") == "detected":
@@ -1179,9 +1410,10 @@ def _safe_from_projection(accounts: list[dict], projection: dict, as_of: date,
         items.append(it)
         estimates += 1 if it["estimate"] else 0
     items.sort(key=lambda x: x["date"])
-    bills = sum(x["amount_cents"] for x in items)
+    bills = sum(x["amount_cents"] or 0 for x in items)
+    unknown = sum(x["amount_cents"] is None for x in items)
     return {
-        **_safe_totals(checking, available, bills, estimates), "bills_count": len(items),
+        **_safe_totals(checking, available, bills, estimates, unknown), "bills_count": len(items),
         "estimates": estimates, "until": horizon.isoformat(), "payday_known": payday is not None,
         "payday_source": payday_source, "bills": items,
     }
@@ -1210,7 +1442,7 @@ def checking_balance(accounts: list[dict], txns: list[dict]) -> dict:
 
 
 def cash_after(safe: dict, day: str) -> int:
-    return safe["available_cents"] - sum(b["amount_cents"] for b in safe["bills"] if b["date"] <= day)
+    return safe["available_cents"] - sum(b["amount_cents"] or 0 for b in safe["bills"] if b["date"] <= day)
 
 
 def bills_on(day: date, as_of: date, recurring: list[dict], listed: list[dict], safe: dict, projection: dict | None = None) -> dict:
@@ -1388,7 +1620,8 @@ def utilization(accounts: list[dict]) -> dict:
 
 
 def _fmt(cents: int) -> str:
-    return f"${cents / 100:,.0f}" if abs(cents) >= 10000 else f"${cents / 100:,.2f}"
+    sign, dollars = "−" if cents < 0 else "", abs(cents) / 100
+    return f"{sign}${dollars:,.0f}" if abs(cents) >= 10000 else f"{sign}${dollars:,.2f}"
 
 
 def _pct(a: int, b: int) -> int:
@@ -1399,7 +1632,7 @@ INSIGHT_MIN_BASE_CENTS = 10000  # a typical month or income under $100 is too th
 
 
 def insights(txns: list[dict], recurring: list[dict], accounts: list[dict], as_of: date, tax: Taxonomy | None = None,
-             ts: dict | None = None, safe: dict | None = None) -> list[dict]:
+             ts: dict | None = None, safe: dict | None = None, subs: list[dict] | None = None) -> list[dict]:
     """Each insight: a short `title` (the headline), `figures` (the numbers behind it, for a visual), the full `text`,
     a `basis` and a `link` to the evidence."""
     tax = tax or Taxonomy.default()
@@ -1450,13 +1683,17 @@ def insights(txns: list[dict], recurring: list[dict], accounts: list[dict], as_o
                         "text": f"Fixed bills, subscriptions and debt payments take about {share}% of a typical month's income ({_fmt(fixed)} of {_fmt(ti)}).",
                         "figures": {"bills_cents": fixed, "income_cents": ti},
                         "link": "#/spend", "basis": "typical = median of recent full months, for both sides; shown only when typical income is $100 or more and at least half the bills", "estimate": False})
-    subs = [r for r in recurring if is_subscription(r) and r["active"] and counts_as_due(r)]
-    if subs:
-        monthly = sum(r["yearly_cents"] for r in subs) // 12
+    if subs is None:
+        subs = [r for r in recurring if is_subscription(r) and r["active"] and counts_as_due(r)]
+    unknown = sum(1 for r in subs if not r["yearly_cents"])
+    if len(subs) > unknown:
+        yearly = sum(r["yearly_cents"] for r in subs)
+        monthly = yearly // 12
         out.append({"kind": "subs", "title": f"Subscriptions: {_fmt(monthly)} a month",
-                    "text": f"{len(subs)} subscription{'s add' if len(subs) > 1 else ' adds'} up to {_fmt(monthly)} a month ({_fmt(monthly * 12)} a year).",
-                    "figures": {"count": len(subs), "monthly_cents": monthly, "yearly_cents": monthly * 12},
-                    "link": "#/bills?view=subs", "basis": "active recurring charges with a steady amount", "estimate": False})
+                    "text": f"{len(subs)} subscription{'s add' if len(subs) > 1 else ' adds'} up to {_fmt(monthly)} a month ({_fmt(yearly)} a year)"
+                            + (f", with {unknown} amount{'s' if unknown > 1 else ''} unavailable." if unknown else "."),
+                    "figures": {"count": len(subs), "monthly_cents": monthly, "yearly_cents": yearly, "unknown_count": unknown},
+                    "link": "#/bills?view=subs", "basis": "active subscriptions seen in the bank or added by you; a free trial counts once it ends", "estimate": False})
     since60 = (as_of - timedelta(days=75)).isoformat()
     fresh = [r for r in recurring if r["active"] and r["kind"] != "income" and (r.get("first_seen") or "") >= since60]
     changed = [r for r in recurring if r["active"] and r.get("price_change")]
@@ -1504,6 +1741,7 @@ def monthly_series(items: list[dict], months: list[str]) -> list[dict]:
 
 
 def detail_stats(items: list[dict], as_of: date) -> dict:
+    items = counting(items)
     posted = [t for t in items if not t.get("pending")]
     outs = [-t["amount_cents"] for t in posted if t["amount_cents"] < 0]
     year = as_of.isoformat()[:4]
@@ -1588,11 +1826,11 @@ def reconcile(txns: list[dict], accounts: list[dict], tax: Taxonomy, as_of: date
     bad_nodes = 0
     for m in ts["months"]:
         in_month = [t for t in txns if month_of(t["date"]) == m]
-        total = sum(t["amount_cents"] for t in in_month)
+        total = sum(t["amount_cents"] for t in counting(in_month))
         spend = sum(v for n, v in ts["by_month"][m].items() if tax.depth(n) == 0)
         recon = ts["income_by_month"][m] + ts["transfers_by_month"][m] - spend
         n_roles = sum(1 for t in in_month if role_of(t, tax) == "income") + sum(1 for t in in_month if role_of(t, tax) == "transfer") \
-            + sum(1 for t in in_month if is_spend(t))
+            + sum(1 for t in in_month if is_spend(t)) + len(in_month) - len(counting(in_month))
         if recon != total or n_roles != len(in_month):
             bad_months += 1
         bm = ts["by_month"][m]
@@ -1602,11 +1840,12 @@ def reconcile(txns: list[dict], accounts: list[dict], tax: Taxonomy, as_of: date
                 bad_nodes += 1
     checks.append({"id": "partition", "label": "Every transaction counted once", "ok": bad_months == 0 and bad_nodes == 0,
                    "detail": f"{len(ts['months'])} months checked, {bad_months} off; {bad_nodes} nodes not equal to own rows + children",
-                   "basis": "income + transfers − spend equals the sum of the month's transactions; every row has one role; "
+                   "basis": "income + transfers − spend equals the sum of the month's transactions; charges dated after today wait for their day; every row has one role; "
                             "every category at every level equals its own rows plus its subcategories"})
 
     ids = [t["transaction_id"] for t in txns]
-    pend_ids = {t["transaction_id"] for t in txns if t.get("pending")} | {t["split_of"] for t in txns if t.get("pending") and t.get("split_of")}
+    held = [t for t in txns if t.get("pending") and t.get("role") != "superseded"]
+    pend_ids = {t["transaction_id"] for t in held} | {t["split_of"] for t in held if t.get("split_of")}
     twins = sum(1 for t in txns if not t.get("pending") and t.get("pending_transaction_id") in pend_ids)
     dup = len(ids) - len(set(ids))
     posted_sig: dict[tuple, int] = defaultdict(int)
@@ -1646,11 +1885,19 @@ def reconcile(txns: list[dict], accounts: list[dict], tax: Taxonomy, as_of: date
         eod = {d: b for d, b in hist}
         first = hist[0][0]
         posted = [t for t in own_t if not t.get("pending")]
-        for snap in (history or {}).get(a["account_id"], []):
+        # Investments and loans change value without a transaction, so their past balances cannot be walked back.
+        # Nor can a card's whose bank gave both signs: which of the two was debt is not known.
+        snaps = (history or {}).get(a["account_id"], [])
+        unsigned = a.get("owed_unsigned")
+        given = [s.get("current_cents") or 0 for s in snaps]
+        if not (a["type"] == "depository" or credit_acct and not (unsigned and given and min(given) < 0 < max(given))):
+            snaps = []
+        for snap in snaps:
             sd = _snapshot_day(snap.get("fetched_at"))
             cur = snap.get("current_cents")
             if sd is None or cur is None or sd.isoformat() < first or sd >= as_of:
                 continue
+            cur = abs(cur) if unsigned else cur
             compared += 1
             late = _late_rows(posted, snap.get("fetched_at"))
             cands = []
@@ -1672,7 +1919,7 @@ def reconcile(txns: list[dict], accounts: list[dict], tax: Taxonomy, as_of: date
     checks.append({"id": "balances", "label": "Balances match the bank", "ok": off == 0 and inconsistent == 0,
                    "detail": f"{len(accounts)} accounts, {compared} past snapshots compared, {off} off, {inconsistent} accounts with an inconsistent walk-back; "
                              f"notes: {lagged} snapshots on {len(lag_accts)} accounts matched {SNAPSHOT_LAG_DAYS[0]}-{SNAPSHOT_LAG_DAYS[-1]} days behind the rows (bank lag)",
-                   "basis": "the balance shown is the bank's latest figure; walking it back through the posted transactions reproduces the bank's earlier snapshots "
+                   "basis": "the balance shown is the bank's latest figure; for cash accounts and cards, walking it back through the posted transactions reproduces the bank's earlier snapshots "
                             "(on the fetch's day or the day before, leaving out rows the bank posted, back-dated, after that fetch). A snapshot that matches only "
                             "2-3 days earlier is the bank's balance trailing rows the feed already had: a note, not a failure"})
 
@@ -1707,13 +1954,13 @@ def reconcile(txns: list[dict], accounts: list[dict], tax: Taxonomy, as_of: date
             typ = ser.get("typical_cents") or 0
 
             def in_band(t: dict) -> bool:
-                return not ser.get("band") or abs(abs(t["amount_cents"]) - typ) <= 0.12 * typ + 100
+                return not ser or (abs(abs(t["amount_cents"]) - typ) <= 0.12 * typ + 100 if ser.get("band") else pays_bill(ser, -t["amount_cents"]))
             if any(t["merchant_key"] == mk and t["amount_cents"] < 0 and abs((_parse(t["date"]) - due).days) <= tol
                    and (t.get("pending") or _parse(t["date"]) <= as_of) and in_band(t) for t in txns):
                 double += 1
         payees = [((b.get("merchant") or "").strip().lower(), b.get("orig_date") or b.get("date")) for b in safe["bills"]]
         same_payee = len(payees) - len(set(payees))
-        ok = len(keys) == len(set(keys)) and sum(b["amount_cents"] for b in safe["bills"]) == safe["bills_cents"] \
+        ok = len(keys) == len(set(keys)) and sum(b["amount_cents"] or 0 for b in safe["bills"]) == safe["bills_cents"] \
             and safe["available_cents"] - safe["bills_cents"] == safe.get("known_safe_cents", safe["safe_cents"]) and double == 0 and same_payee == 0
         checks.append({"id": "safe", "label": "Safe to spend adds up", "ok": ok,
                        "detail": f"{len(keys)} bills, {len(keys) - len(set(keys))} duplicate keys, {double} already charged this cycle, {same_payee} payees listed twice",

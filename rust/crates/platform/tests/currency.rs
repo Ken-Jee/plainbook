@@ -44,8 +44,11 @@ fn statement_currency_reaches_intake_direct_import_and_dollar_totals() {
     let hub = hub_store::hubdb::open(&dir.join("hub.sqlite"), true).unwrap();
     let stores = rebuild::Stores {money: &store.db, hub: &hub};
     let day = Day::parse_iso("2030-06-01").unwrap();
-    let query = Query::new(&hub, &store.db, &json!([["transactions","read"]]), day).unwrap();
-    assert!(query.transaction_summary(&json!({})).is_err());
+    // Totals leave the euro account out, as the app does. Asking for its total alone is refused.
+    let query = Query::new(&hub, &store.db, &json!([{"data_type":"transactions","mode":"read","redaction":"full"}]), day).unwrap();
+    assert_eq!(query.transaction_summary(&json!({})).unwrap()["value"], -400);
+    let euro: String = store.db.query_row("SELECT account_id FROM transactions WHERE currency='EUR'", [], |r| r.get(0)).unwrap();
+    assert!(query.transaction_summary(&json!({"account": euro})).is_err());
     // A legacy file may have EUR transactions and a balance incorrectly labeled USD.
     for code in [json!("EUR"), Value::Null, json!("ZZZ"), json!("USD")] {
         let changed = store.db.execute(

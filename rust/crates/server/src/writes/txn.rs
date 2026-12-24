@@ -4,6 +4,7 @@ use super::now;
 use rebuild::taxonomy::{slug, ROLES};
 use rusqlite::{params, Connection, Params};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use views::py::Get;
 
 pub(super) type Sql = rusqlite::types::Value;
@@ -250,6 +251,41 @@ pub fn add_node(hub: &mut Hub, body: &Body) -> R<Value> {
 const MERGE_TABLES: [&str; 8] =
     ["merchants", "txn_overrides", "rules", "bills", "txn_splits", "item_rules", "receipt_items", "receipt_links"];
 
+/// The merged category plans what all of them planned, month by month. A month in which none has a plan has none.
+fn merge_plans(conn: &Connection, moved: &[String], target: &str) -> R<()> {
+    let mut months: BTreeMap<String, Vec<(&str, Option<(i64, bool)>)>> = BTreeMap::new();
+    for cat in moved.iter().map(String::as_str).chain([target]) {
+        for b in views::db::rows(conn, "SELECT * FROM budget_versions WHERE category=?", [cat])? {
+            let plan = (!b.is("removed")).then(|| (b.i("amount_cents"), b.is("rollover")));
+            months.entry(b.s("month_from").to_owned()).or_default().push((cat, plan));
+        }
+        if cat != target {
+            conn.execute("DELETE FROM budgets WHERE category=?", [cat])?;
+        }
+    }
+    let mut now: BTreeMap<&str, (i64, bool)> = BTreeMap::new();
+    for (month, changes) in months {
+        for (cat, plan) in changes {
+            match plan {
+                Some(plan) => now.insert(cat, plan),
+                None => now.remove(cat),
+            };
+        }
+        if now.is_empty() {
+            conn.execute("INSERT OR IGNORE INTO budget_stops(category, month_from) VALUES(?,?)", params![target, month])?;
+            continue;
+        }
+        let Some(cents) = now.values().try_fold(0i64, |sum, (cents, _)| sum.checked_add(*cents)) else { return crash("OverflowError") };
+        let rollover = now.get(target).map_or_else(|| now.values().any(|(_, on)| *on), |(_, on)| *on);
+        conn.execute(
+            "INSERT INTO budgets(category, month_from, amount_cents, rollover) VALUES(?,?,?,?) \
+             ON CONFLICT(category, month_from) DO UPDATE SET amount_cents=excluded.amount_cents, rollover=excluded.rollover",
+            params![target, month, cents, rollover as i64],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn patch_node(hub: &mut Hub, nid: &str, body: &Body) -> R<Value> {
     let tax = super::taxonomy(hub)?;
     let Some(node) = tax.nodes.get(nid) else { return api(404, "no such category") };
@@ -292,37 +328,39 @@ pub fn patch_node(hub: &mut Hub, nid: &str, body: &Body) -> R<Value> {
         }
         role = text(r);
     }
+    if parent_id.is_some() && (body.contains_key("parent_id") || body.contains_key("role")) {
+        role = Sql::Null; // only a top-level group has a role of its own
+    }
     let mut merged = false;
-    if truthy(body, "merge_into") {
-        let target = s200(body, "merge_into")?.unwrap_or_default();
-        if !tax.has(&target) || target == nid || tax.descendants(nid).contains(&target) {
-            return api(400, "bad merge target");
-        }
-        merged = true;
-        archived = Sql::Integer(1);
-        merged_into = Sql::Text(target.clone());
-        for old in tax.descendants(nid) {
-            for table in MERGE_TABLES {
-                hub.hub.execute(&format!("UPDATE {table} SET category=? WHERE category=?"), params![target, old])?;
+    super::transaction::tx(hub, true, || {
+        if truthy(body, "merge_into") {
+            let target = s200(body, "merge_into")?.unwrap_or_default();
+            if !tax.has(&target) || target == nid || tax.descendants(nid).contains(&target) {
+                return api(400, "bad merge target");
             }
-            hub.hub.execute(
-                "UPDATE budgets SET category=? WHERE category=? AND NOT EXISTS (SELECT 1 FROM budgets b2 WHERE b2.category=? AND b2.month_from=budgets.month_from)",
-                params![target, old, target],
-            )?;
-            hub.hub.execute("DELETE FROM budgets WHERE category=?", [&old])?;
-            if old != nid {
-                hub.hub.execute("UPDATE taxonomy SET archived=1, merged_into=?, updated_at=? WHERE id=?", params![target, now(), old])?;
+            merged = true;
+            archived = Sql::Integer(1);
+            merged_into = Sql::Text(target.clone());
+            let moved = tax.descendants(nid);
+            merge_plans(&hub.hub, &moved, &target)?;
+            for old in moved {
+                for table in MERGE_TABLES {
+                    hub.hub.execute(&format!("UPDATE {table} SET category=? WHERE category=?"), params![target, old])?;
+                }
+                if old != nid {
+                    hub.hub.execute("UPDATE taxonomy SET archived=1, merged_into=?, updated_at=? WHERE id=?", params![target, now(), old])?;
+                }
             }
         }
-    }
-    if let Some(a) = body.get("archived").filter(|_| !merged) {
-        archived = Sql::Integer(views::py::truthy(a) as i64);
-    }
-    hub.hub.execute(
-        "UPDATE taxonomy SET label=?, parent_id=?, role=?, archived=?, merged_into=?, updated_at=? WHERE id=?",
-        params![label, parent_id, role, sql_int(&archived)?, merged_into, now(), nid],
-    )?;
-    hub.bump();
+        if let Some(a) = body.get("archived").filter(|_| !merged) {
+            archived = Sql::Integer(views::py::truthy(a) as i64);
+        }
+        hub.hub.execute(
+            "UPDATE taxonomy SET label=?, parent_id=?, role=?, archived=?, merged_into=?, updated_at=? WHERE id=?",
+            params![label, parent_id, role, sql_int(&archived)?, merged_into, now(), nid],
+        )?;
+        Ok(())
+    })?;
     let mut out = Map::new();
     out.insert("id".into(), nid.into());
     out.insert("label".into(), label.into());

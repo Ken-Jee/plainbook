@@ -80,13 +80,36 @@ pub fn default_tax() -> &'static Taxonomy {
     &T
 }
 
+/// The role of a charge dated after today. The row stays on every list; no total counts it before its day.
+pub const UPCOMING: &str = "upcoming";
+/// Roles no total counts: a pending row its posted charge replaced, and a charge dated after today.
+pub const NOT_COUNTED: [&str; 2] = ["superseded", UPCOMING];
+
+pub fn is_upcoming(date: &str, role: &str, today: &str) -> bool {
+    py::head(date, 10) > today && role != "superseded"
+}
+
+/// Money already spent counts today, though the bank dates it later: a pending row, one bought by today, and one
+/// that replaced a pending or a typed row (`typed`). True when a row got another day.
+pub fn settle_days(raw: &mut [Value], typed: &HashSet<&str>, today: &str) -> bool {
+    let mut moved = false;
+    for t in raw.iter_mut().filter(|t| py::head(t.s("date"), 10) > today) {
+        let bought = t.s("authorized_date");
+        if t.t("pending") || t.t("pending_transaction_id") || typed.contains(t.s("transaction_id")) || (!bought.is_empty() && py::head(bought, 10) <= today) {
+            py::obj_mut(t).insert("date".into(), json!(today));
+            moved = true;
+        }
+    }
+    moved
+}
+
 pub fn is_spend(t: &Value) -> bool {
     OUTFLOW_ROLES.contains(&role_of(t).as_ref())
 }
 
-pub fn merge_splits(txns: &[Value]) -> Result<Vec<Cow<'_, Value>>, Error> {
-    if !txns.iter().any(|t| t.t("split_of")) {
-        return Ok(txns.iter().map(Cow::Borrowed).collect());
+pub fn merge_splits<'a>(txns: impl IntoIterator<Item = &'a Value> + Clone) -> Result<Vec<Cow<'a, Value>>, Error> {
+    if !txns.clone().into_iter().any(|t| t.t("split_of")) {
+        return Ok(txns.into_iter().map(Cow::Borrowed).collect());
     }
     let mut out: Vec<Cow<Value>> = Vec::new();
     let mut groups: py::FastIndexMap<String, (usize, Cents)> = py::FastIndexMap::default();
@@ -188,6 +211,138 @@ pub fn next_due(due_day: i64, as_of: Day) -> Result<Day, Error> {
 fn replace_day(d: Day, day: i64) -> Result<Day, Error> {
     let (y, m, _) = d.ymd();
     date(y as i64, m as i64, day)
+}
+
+/// That day in d's month: the 31st of February is its last day.
+pub fn on_day(d: Day, day: i64) -> Result<Day, Error> {
+    let (y, m, _) = d.ymd();
+    replace_day(d, day.min(dim(y.into(), m.into())?))
+}
+
+pub fn due_near(d: Day, day: i64) -> Result<Day, Error> {
+    let first = replace_day(d, 1)?;
+    let near = [on_day(add_months(first, -1)?, day)?, on_day(first, day)?, on_day(add_months(first, 1)?, day)?];
+    Ok(near.into_iter().min_by_key(|x| d.days_since(*x).abs()).expect("three months"))
+}
+
+/// A payment due that day posts that day or the next business day, or on the Friday before a weekend.
+pub fn lands(d: Day, due: Day) -> bool {
+    let wd = due.weekday() as i64;
+    let latest = if wd == 4 { 3 } else if wd > 4 { 8 - wd } else { 1 };
+    (-(wd - 4).max(0)..=latest).contains(&d.days_since(due))
+}
+
+/// The day of the month that at least two thirds of the latest dates are due on, so one late payment doesn't move it.
+/// Of two days that fit as well, a bill is due on the earlier and pay comes on the later: the money is held longer.
+pub fn usual_day(dates: &[Day], cadence: &str, pay: bool) -> Result<Option<i64>, Error> {
+    let recent = &dates[dates.len().saturating_sub(6)..];
+    let (Some(_), Some(last)) = (step_months(cadence), recent.last()) else { return Ok(None) };
+    let mut best: Option<((usize, i64, i64, i64), i64)> = None;
+    for day in recent.iter().map(|d| d.ymd().2 as i64) {
+        let (mut hits, mut off) = (0, 0);
+        for d in recent {
+            let due = due_near(*d, day)?;
+            if if pay && due.weekday() <= 4 { *d == due } else { lands(*d, due) } {
+                hits += 1;
+                off += d.days_since(due).abs();
+            }
+        }
+        let near = due_near(*last, day)?.days_since(*last);
+        let fit = if pay { (hits, 0, near, day) } else { (hits, -off, -near, -day) };
+        if best.is_none_or(|(b, _)| fit > b) {
+            best = Some((fit, day));
+        }
+    }
+    Ok(best.filter(|((hits, ..), _)| 3 * hits >= 2 * recent.len()).map(|(_, day)| day))
+}
+
+/// A payment this many days before or after a due date paid that one.
+const PAID_AROUND: std::ops::RangeInclusive<i64> = -5..=10;
+
+/// The next due date on or after edge, and the first due date since the last payment.
+///
+/// One step on from the last payment, or the usual day of the month. A last payment off that day was late, extra, or the first
+/// on a new day: the earlier date comes first and the other once it has passed, so the money is held either way.
+pub fn next_unpaid(dates: &[Day], cadence: &str, edge: Day) -> Result<(Day, Day), Error> {
+    let last = *dates.last().ok_or(Error::Py("IndexError"))?;
+    let mut day = usual_day(dates, cadence, false)?;
+    let after = |d: Day, day: Option<i64>| match day {
+        Some(day) => on_day(step(replace_day(d, 1)?, cadence)?, day),
+        None => step(d, cadence),
+    };
+    let paid = |d: Day, day: i64| -> Result<Option<Day>, Error> {
+        let due = due_near(d, day)?;
+        Ok((lands(d, due) || PAID_AROUND.contains(&d.days_since(due))).then_some(due))
+    };
+    let mut ahead = vec![step(last, cadence)?];
+    if let Some(n) = day {
+        let before = if dates.len() > 1 { paid(dates[dates.len() - 2], n)? } else { None };
+        if let Some(due) = paid(last, n)? {
+            if lands(last, due) {
+                ahead.clear();
+            }
+            ahead.insert(0, after(due, day)?);
+        } else if let Some(due) = before && after(due, day)?.days_since(last) > -PAID_AROUND.start() {
+            ahead.insert(0, after(due, day)?); // extra: the next due date is still to be paid
+        } else {
+            day = None;
+        }
+    }
+    let mut nxt = ahead.iter().copied().filter(|d| *d >= edge).min().unwrap_or(ahead[0]);
+    while nxt < edge {
+        nxt = after(nxt, day)?;
+    }
+    Ok((nxt, *ahead.iter().min().expect("a due date")))
+}
+
+/// The dates of a bill's payments. One small charge beside steady ones, like a landlord's $25 fee, pays no rent.
+fn payments(items: &[&Tx], typical: Cents) -> Result<Vec<Day>, Error> {
+    let recent = &items[items.len().saturating_sub(8)..];
+    let (small, whole): (Vec<&Tx>, Vec<&Tx>) = recent.iter().copied().partition(|t| 2 * t.amount.0.abs() < typical.0);
+    if let [small] = small[..] {
+        let amounts = whole.iter().map(|t| t.amount.0.abs());
+        let spread = amounts.clone().max().unwrap_or(0) - amounts.min().unwrap_or(0);
+        if spread as f64 <= 1000f64.max(0.2 * typical.0 as f64) {
+            let dates = uniq_dates(&items.iter().copied().filter(|t| t.id != small.id).collect::<Vec<_>>())?;
+            if dates.len() > 2 {
+                return Ok(dates);
+            }
+        }
+    }
+    uniq_dates(items)
+}
+
+/// A charge of this size can be the bill's payment: near its usual amount, or half to double when that varies.
+pub fn pays_bill(r: &Value, charge: Cents) -> bool {
+    let (typical, cents) = (r.c("typical_cents").0, charge.0);
+    if r.t("variable") { (typical..=4 * typical).contains(&(2 * cents)) } else { (cents - typical).abs() as f64 <= 0.2 * typical as f64 + 100.0 }
+}
+
+/// A pending charge of a bill's size is its payment: the bank has already taken it off the available balance.
+/// With two bills at one shop, it pays only the one nearest its size.
+fn pay_pending(rows: &mut [Value], pending: &[&Tx], as_of: Day) -> Result<(), Error> {
+    let mut bills: Vec<(&mut Value, Value, Option<&Tx>)> =
+        rows.iter_mut().filter_map(|r| py::obj_mut(r).remove("if_paid").map(|if_paid| (r, if_paid, None))).collect();
+    let off = |r: &Value, t: &Tx| (-t.amount - r.c("typical_cents")).0.abs();
+    for &t in pending {
+        let hits = bills.iter_mut().filter(|(r, if_paid, _)| {
+            t.merchant_key == r.s("merchant_key") && t.amount < Cents::ZERO && if_paid.get(py::head(t.date, 10)).is_some() && pays_bill(r, -t.amount)
+        });
+        if let Some((r, _, paid)) = hits.min_by_key(|(r, ..)| (off(r, t), r.c("typical_cents").0))
+            && paid.is_none_or(|p| off(r, t) < off(r, p)) {
+                *paid = Some(t);
+            }
+    }
+    for (r, if_paid, paid) in bills {
+        let Some(t) = paid else { continue };
+        let nxt = if_paid.at(py::head(t.date, 10)).clone();
+        let o = py::obj_mut(r);
+        o.insert("late".into(), json!(py::day_of(&nxt)? < as_of));
+        o.insert("next_expected".into(), nxt);
+        o.remove("unpaid_since");
+        o.insert("pending_charge".into(), json!({"account_id": t.v.at("account_id"), "amount_cents": -t.amount}));
+    }
+    Ok(())
 }
 
 pub fn prior_business_day(d: Day) -> Result<Day, Error> {
@@ -446,11 +601,27 @@ pub fn cadence_in_force(base: Option<&str>, rules: &[Value], t: Day) -> Result<O
     Ok(Some(cadence_text(&g.cad, &g.days)))
 }
 
+/// The date a series counts on from: its next one, or in a short month an earlier one on its own day.
+/// A bill due on the 31st is due on Feb 28 and then on Mar 31.
+fn anchor(s: &Value) -> Result<Day, Error> {
+    let (nxt, day) = (py::day_of(s.at("next"))?, if s.t("due_day") { int_value(s.at("due_day"))? } else { 0 });
+    if let Some(n) = step_months(s.s("cadence"))
+        && day > nxt.ymd().2 as i64 && nxt == on_day(nxt, 31)? {
+            for k in 1..5 {
+                let earlier = on_day(add_months(replace_day(nxt, 1)?, -n * k)?, day)?;
+                if earlier.ymd().2 as i64 == day {
+                    return Ok(earlier);
+                }
+            }
+        }
+    Ok(nxt)
+}
+
 fn generate(s: &Value, gens: &[Value], as_of: Day, horizon: Day) -> Result<Vec<Day>, Error> {
     let parsed = if s.t("cadence") { parse_cadence(s.s("cadence")) } else { None };
     let Some(parsed) = parsed.filter(|_| s.t("next")) else { return Ok(vec![]) };
     let nxt = py::day_of(s.at("next"))?;
-    let base = Regime { anchor: nxt, cad: parsed.0, days: parsed.1 };
+    let base = Regime { anchor: anchor(s)?, cad: parsed.0, days: parsed.1 };
     let mut start = nxt;
     for r in gens {
         let rs = rule_start(r)?;
@@ -497,6 +668,43 @@ fn generate(s: &Value, gens: &[Value], as_of: Day, horizon: Day) -> Result<Vec<D
         out.push(c);
         t = add_days(c, 1)?;
     }
+    Ok(out)
+}
+
+/// Due dates gone by that you moved to a later day and that no charge has paid: they count until the new day has passed too.
+/// The due date one step before a bill's next one.
+fn last_due(s: &Value) -> Result<Option<Day>, Error> {
+    let (nxt, cad) = (py::day_of(s.at("next"))?, s.s("cadence"));
+    match (step_days(cad), step_months(cad)) {
+        (Some(n), _) => Ok(Some(add_days(nxt, -n)?)),
+        (_, Some(n)) => first_on_or_after(anchor(s)?, cad, &CadDays::Ints(vec![]), add_months(replace_day(nxt, 1)?, -n)?),
+        _ => Ok(None),
+    }
+}
+
+fn still_owed(s: &Value, gens: &[Value], rest: &[Value], as_of: Day) -> Result<BTreeSet<Day>, Error> {
+    let mut out = BTreeSet::new();
+    let (cad, tol) = (s.s("cadence"), snap_days(s.s("cadence")));
+    let Some(since) = s.at("unpaid_since").as_str().filter(|_| s.t("next") && tol > 0 && cad != "semimonthly") else { return Ok(out) };
+    let (nxt, oldest) = (py::day_of(s.at("next"))?, add_days(as_of, -tol)?);
+    for r in rest {
+        let from = py::head(r.s("from_date"), 10);
+        if r.s("field") == "day" && since <= from && from < s.s("next") {
+            let due = py::day_of(r.at("from_date"))?;
+            let to = newest(rest, "day", due).map_or("", |r| py::head(r.s("value"), 10));
+            if rule_ok(r) && to >= oldest.iso().as_str() {
+                out.insert(due);
+            }
+        }
+    }
+    let base = Regime { anchor: anchor(s)?, cad: cad.to_string(), days: CadDays::Ints(vec![]) };
+    let Some(due) = last_due(s)?.filter(|d| since <= d.iso().as_str()) else { return Ok(out) };
+    let now = regime(base.clone(), gens, due)?; // moved from then on: the new day after the last due date
+    if now.anchor != base.anchor && now.cad == cad
+        && let Some(to) = first_on_or_after(now.anchor, cad, &now.days, due)?
+        && oldest <= to && to < nxt && to != due {
+            out.insert(to);
+        }
     Ok(out)
 }
 
@@ -548,6 +756,23 @@ fn snap_one(rules: Vec<Value>, seq: &[Day], cadence: &str) -> Result<Vec<Value>,
         } else {
             out.push(r);
         }
+    }
+    Ok(out)
+}
+
+/// A move from then on starts at a due day. An earlier version may have saved it a day or two beside the one we know now.
+fn snap_moves(s: &Value, gens: Vec<Value>, as_of: Day) -> Result<Vec<Value>, Error> {
+    let cad = if s.t("cadence") { s.s("cadence") } else { "" };
+    let tol = if s.t("next") { snap_days(cad.split_once(':').map_or(cad, |(a, _)| a)) } else { 0 };
+    let mut out: Vec<Value> = Vec::with_capacity(gens.len());
+    for mut r in gens {
+        if r.s("field") == "day" && tol > 0 {
+            let mut seq = generate(s, &out, as_of, add_days(py::day_of(r.at("from_date"))?, tol)?)?;
+            seq.extend(last_due(s)?);
+            r["scope"] = json!("one");
+            r = snap_one(vec![r], &seq, cad)?.remove(0);
+        }
+        out.push(r);
     }
     Ok(out)
 }
@@ -634,6 +859,7 @@ pub fn project(series: &[Value], rules: &[Value], as_of: Day, horizon: Day) -> R
             .filter(|r| matches!(r.s("field"), "amount" | "paycheck" | "category" | "skip") || (r.s("field") == "day" && r.s("scope") == "one"))
             .cloned()
             .collect();
+        let gens = snap_moves(s, gens, as_of)?;
         let mut seq = generate(s, &gens, as_of, horizon)?;
         let cad_s = if s.t("cadence") { s.s("cadence") } else { "" };
         let base_cad = parse_cadence(cad_s);
@@ -642,8 +868,10 @@ pub fn project(series: &[Value], rules: &[Value], as_of: Day, horizon: Day) -> R
         }
         let rest = snap_one(rest, &seq, cad_s)?;
         let mut mine: Vec<Value> = Vec::new();
-        for (i, &d) in seq.iter().enumerate() {
-            if d < as_of && !(i == 0 && s.t("late")) {
+        let owed = still_owed(s, &gens, &rest, as_of)?;
+        for d in owed.iter().chain(&seq).copied() {
+            let late = d < as_of && (owed.contains(&d) || (d == seq[0] && s.t("late")));
+            if d < as_of && !late {
                 continue;
             }
             let p = probe(&gens, d)?;
@@ -669,7 +897,7 @@ pub fn project(series: &[Value], rules: &[Value], as_of: Day, horizon: Day) -> R
                 None => (s.at("cadence").clone(), s.at("cadence").clone()),
             };
             let mut o = json!({"key": s.at("key"), "label": s.at("label"), "kind": s.at("kind"), "orig_date": d.iso(), "date": d.iso(),
-                "amount_cents": s.at("amount_cents"), "base_cents": s.at("amount_cents"), "late": i == 0 && s.t("late"),
+                "amount_cents": s.at("amount_cents"), "base_cents": s.at("amount_cents"), "late": late,
                 "estimate": s.t("estimate"), "uncertain": if s.t("uncertain") { s.at("uncertain").clone() } else { json!([]) },
                 "category": s.at("category"), "checking": s.get("checking").cloned().unwrap_or(json!(true)), "source": s.at("source"),
                 "account_id": s.at("account_id"), "bill_id": s.at("bill_id"), "paycheck": null, "paid_early": false, "rules": used,
@@ -910,6 +1138,14 @@ struct Overlay {
     tags: Value,
     reviewed: Value,
     confirmed: bool,
+    held: Option<(String, &'static str, bool)>,
+}
+
+/// An answer about money out doesn't file money in that sorts as income or a transfer under spending, and an
+/// answer about income doesn't file a purchase as income. A refund still follows its purchase.
+fn other_direction(inflow: bool, sorted: &str, answer: &str, tax: &Taxonomy) -> bool {
+    let spends = |c: &str| OUTFLOW_ROLES.contains(&tax.role(c));
+    if inflow { !spends(sorted) && spends(answer) } else { spends(sorted) && tax.role(answer) == "income" }
 }
 
 pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Value>, overrides: &py::FastIndexMap<String, Value>, rules: &[Value],
@@ -925,7 +1161,7 @@ pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Val
         "name", "merchant_name", "category_primary", "category_detailed", "entry_category", "entry_confirmed", "amount_cents",
         "transaction_id",
     ]);
-    let decided: Vec<Overlay> = txns
+    let mut decided: Vec<Overlay> = txns
         .iter()
         .map(|t| {
             let f = picker.pick(t).map(|x| x.unwrap_or(&py::NULL));
@@ -955,29 +1191,41 @@ pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Val
                 src = "entry";
                 confirmed = truthy(f[5]);
             }
-            for (c, ok) in [m, m_in].into_iter().flatten().filter_map(|e| e.model.as_ref()) {
+            let mut held = None;
+            for (i, (c, ok)) in [m, m_in].into_iter().enumerate().filter_map(|(i, e)| Some((i, e?.model.as_ref()?))) {
+                if i == 0 && other_direction(inflow, &cat, c, tax) {
+                    held = Some((c.clone(), "model", *ok));
+                    continue;
+                }
                 cat = c.clone();
                 src = "model";
                 confirmed = *ok;
+                held = None;
             }
             for r in rules.matching(&Targets::new(name.unwrap_or(""), mname.unwrap_or(""))) {
                 if r.t("category") {
                     cat = tax.normalise(r.os("category"));
                     src = "rule";
                     confirmed = true;
+                    held = None;
                 }
                 if r.t("label") {
                     label = value_str(r.at("label"));
                 }
             }
-            for e in [m, m_in].into_iter().flatten() {
+            for (i, e) in [m, m_in].into_iter().enumerate().filter_map(|(i, e)| Some((i, e?))) {
                 if let Some(l) = &e.label {
                     label = l.clone();
                 }
                 if let Some(c) = &e.category {
+                    if i == 0 && other_direction(inflow, &cat, c, tax) {
+                        held = Some((c.clone(), "merchant", true));
+                        continue;
+                    }
                     cat = c.clone();
                     src = "merchant";
                     confirmed = true;
+                    held = None;
                 }
             }
             let tid = f[7].as_str().unwrap_or("");
@@ -985,6 +1233,7 @@ pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Val
                 cat = tax.normalise(Some(rc));
                 src = "receipt";
                 confirmed = true;
+                held = None;
             }
             let mut note = Value::Null;
             let mut tags = json!([]);
@@ -995,18 +1244,31 @@ pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Val
                     cat = tax.normalise(o.os("category"));
                     src = "edit";
                     confirmed = true;
+                    held = None;
                 }
                 if o.t("merchant_label") {
                     label_v = o.at("merchant_label").clone();
                 }
                 note = o.at("note").clone();
                 tags = o.os("tags").and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| json!([]));
-                if !o.at("reviewed").is_null() { confirmed = o.t("reviewed"); }
+                if !o.at("reviewed").is_null() {
+                    confirmed = o.t("reviewed");
+                    held = held.map(|(c, s, _)| (c, s, confirmed));
+                }
                 reviewed = o.at("reviewed").clone();
             }
-            Overlay { merchant: label_v, key, category: cat, source: src, note, tags, reviewed, confirmed }
+            Overlay { merchant: label_v, key, category: cat, source: src, note, tags, reviewed, confirmed, held }
         })
         .collect();
+    // Where money only ever moves one way, the answer can only be about that.
+    if decided.iter().any(|d| d.held.is_some()) {
+        let sides: HashSet<(String, bool)> = decided.iter().zip(&txns).map(|(d, t)| (d.key.clone(), t.c("amount_cents") > Cents::ZERO)).collect();
+        for (d, t) in decided.iter_mut().zip(&txns) {
+            if let Some((c, s, ok)) = d.held.take().filter(|_| !sides.contains(&(d.key.clone(), t.c("amount_cents") <= Cents::ZERO))) {
+                (d.category, d.source, d.confirmed) = (c, s, ok);
+            }
+        }
+    }
     drop(names);
     drop(plaid);
     txns.into_iter()
@@ -1039,24 +1301,45 @@ pub fn split_id(tid: &str, part: i64) -> String {
     format!("{tid}~{part}")
 }
 
-pub fn apply_splits(txns: Vec<Value>, splits: &py::FastIndexMap<String, Vec<Value>>, tax: &Taxonomy) -> Result<Vec<Value>, Error> {
+/// Each hold and the one charge the bank posted for it. What a person did to the hold counts for that charge.
+pub fn posted_holds<'a>(posted: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<&'a str, &'a str> {
+    let mut out: HashMap<&str, &str> = HashMap::new();
+    for (hold, id) in posted {
+        out.entry(hold).and_modify(|cur| if *cur != id { *cur = "" }).or_insert(id);
+    }
+    out.retain(|_, id| !id.is_empty());
+    out
+}
+
+/// `overrides`: an answer given on the posted charge itself is newer than a split of its hold, and wins.
+pub fn apply_splits(txns: Vec<Value>, splits: &py::FastIndexMap<String, Vec<Value>>, overrides: &py::FastIndexMap<String, Value>, tax: &Taxonomy) -> Result<Vec<Value>, Error> {
     if splits.is_empty() {
         return Ok(txns);
     }
+    let live: HashSet<&str> = txns.iter().filter(|t| t.t("pending") && !t.t("superseded_by")).map(|t| t.s("transaction_id")).collect();
+    let from_hold: HashMap<String, &Vec<Value>> = posted_holds(txns.iter().filter(|t| !t.t("pending"))
+        .filter_map(|t| Some((t.os("pending_transaction_id")?, t.s("transaction_id")))))
+        .into_iter()
+        .filter(|(hold, id)| !live.contains(hold) && !overrides.get(*id).is_some_and(|o| o.t("category")))
+        .filter_map(|(hold, id)| Some((id.to_owned(), splits.get(hold).filter(|ps| ps.iter().all(|p| p.s("source") != "receipt"))?)))
+        .collect();
     let mut out = Vec::with_capacity(txns.len());
     for t in txns {
-        let Some(parts) = splits.get(t.s("transaction_id")).filter(|ps| ps.len() >= 2) else {
+        let tid = t.s("transaction_id");
+        let Some(parts) = splits.get(tid).or_else(|| from_hold.get(tid).copied()).filter(|ps| ps.len() >= 2) else {
             out.push(t);
             continue;
         };
         let amt = t.c("amount_cents");
-        if py::sum(parts.iter().map(|p| Cents(p.i("amount_cents").abs())))? != Cents(amt.0.abs()) {
+        // Parts are stored as the charge's own direction, so a refund or coupon part is below zero.
+        let total = py::sum(parts.iter().map(|p| p.c("amount_cents")))?;
+        if total.0.abs() != amt.0.abs() {
             out.push(t);
             continue;
         }
         let mut ps: Vec<&Value> = parts.iter().collect();
         ps.sort_by_key(|p| p.i("part"));
-        let sign = if amt < Cents::ZERO { -1 } else { 1 };
+        let sign = if (amt < Cents::ZERO) == (total < Cents::ZERO) { 1 } else { -1 };
         for p in ps {
             let cat = tax.normalise(p.os("category"));
             let mut e = t.clone();
@@ -1066,7 +1349,7 @@ pub fn apply_splits(txns: Vec<Value>, splits: &py::FastIndexMap<String, Vec<Valu
             eo.insert("split_of".into(), json!(tid));
             eo.insert("split_part".into(), p.at("part").clone());
             eo.insert("split_total_cents".into(), json!(amt));
-            eo.insert("amount_cents".into(), json!(Cents(sign * p.i("amount_cents").abs())));
+            eo.insert("amount_cents".into(), json!(Cents(sign * p.i("amount_cents"))));
             eo.insert("role".into(), json!(if t.t("superseded_by") { "superseded" } else { tax.role(&cat) }));
             eo.insert("category".into(), json!(cat));
             eo.insert("category_source".into(), json!("split"));
@@ -1177,25 +1460,28 @@ pub(crate) fn series(key: &str, inflow: bool, items: &[&Tx], pend: &[Day], as_of
     let active = (as_of.days_since(last) as f64) <= nominal as f64 * 1.5 + 7.0;
     let mut nxt = step(last, name)?;
 
+    let (mut if_paid, mut unpaid_since) = (Obj::new(), Value::Null);
     let late = if inflow {
         while nxt < as_of && active {
             nxt = step(nxt, name)?;
         }
         false
     } else {
-        let edge = add_days(as_of, -tol)?;
-        while nxt < edge && active {
-            nxt = step(nxt, name)?;
-        }
-        let mut l = active && nxt < as_of;
-        if l {
-            let lim = add_days(nxt, -tol)?;
-            if pend.iter().any(|pd| *pd >= lim) {
-                l = false;
-                nxt = step(nxt, name)?;
+        if active {
+            let mut payments = payments(&items, typical)?;
+            let (edge, paid) = (add_days(as_of, -tol)?, *payments.last().expect("payment"));
+            let first;
+            (nxt, first) = next_unpaid(&payments, name, edge)?;
+            if first < nxt {
+                unpaid_since = json!(add_days(first, -tol)?.iso());
+            }
+            for pd in pend.iter().filter(|pd| pd.days_since(paid) > 2) {
+                payments.push(*pd);
+                if_paid.insert(pd.iso(), json!(next_unpaid(&payments, name, edge)?.0.iso()));
+                payments.pop();
             }
         }
-        l
+        active && nxt < as_of
     };
     let cat_s = cat.as_str();
     let kind = if inflow {
@@ -1229,7 +1515,9 @@ pub(crate) fn series(key: &str, inflow: bool, items: &[&Tx], pend: &[Day], as_of
         "quarterly" => 4,
         _ => 1,
     };
-    let due_day = if matches!(name, "monthly" | "quarterly" | "yearly") {
+    let due_day = if let Some(day) = usual_day(&uniq, name, false)? {
+        json!(day)
+    } else if matches!(name, "monthly" | "quarterly" | "yearly") {
         let tail6 = &uniq[uniq.len().saturating_sub(6)..];
         json!(py::median(tail6.iter().map(|d| d.ymd().2 as i64))?.trunc())
     } else {
@@ -1257,11 +1545,13 @@ pub(crate) fn series(key: &str, inflow: bool, items: &[&Tx], pend: &[Day], as_of
         "due_day": due_day,
         "weekday": if matches!(name, "weekly" | "biweekly") { json!(last.weekday()) } else { Value::Null },
         "band": band,
+        "unpaid_since": unpaid_since,
+        "if_paid": if_paid,
         "member_ids": items.iter().map(|t| t.id).collect::<Vec<_>>(),
     })))
 }
 
-pub fn detect_recurring(txns: &[Value], as_of: Day) -> Result<Vec<Value>, Error> {
+pub fn detect_recurring<'a>(txns: impl IntoIterator<Item = &'a Value> + Clone, as_of: Day) -> Result<Vec<Value>, Error> {
     let merged = merge_splits(txns)?;
     detect(&crate::tx::view(merged.iter().map(|t| &**t)), as_of)
 }
@@ -1325,6 +1615,7 @@ pub fn detect_with_members(merged: &[Tx], as_of: Day) -> Result<(Vec<Value>, Val
             out.push(w);
         }
     }
+    pay_pending(&mut out, &merged.iter().filter(|t| t.pending).collect::<Vec<_>>(), as_of)?;
     out.sort_by(|a, b| {
         let ka = (!a.t("active"), a.at("next_expected").as_str().filter(|s| !s.is_empty()).unwrap_or("9999"), -a.c("typical_cents"));
         let kb = (!b.t("active"), b.at("next_expected").as_str().filter(|s| !s.is_empty()).unwrap_or("9999"), -b.c("typical_cents"));
@@ -1649,7 +1940,18 @@ pub fn safe_to_spend(accounts: &[Value], recurring: &[Value], as_of: Day, projec
     let checking = checking_accounts(accounts);
     let excluded: Vec<_> = checking.iter().filter(|a| !has_dollar_balance(a)).map(|a| a.at("account_id").clone()).collect();
     let account_ids: Vec<_> = checking.iter().filter(|a| has_dollar_balance(a)).map(|a| a.at("account_id")).collect();
-    let available = py::sum(checking.iter().filter(|a| has_dollar_balance(a)).map(|a| spendable(a)))?;
+    // Without an available balance the bank still counts a pending bill's money as there.
+    let bare: HashSet<_> =
+        checking.iter().filter(|a| has_dollar_balance(a) && a.at("available_cents").is_null()).map(|a| a.s("account_id")).collect();
+    let pending = recurring
+        .iter()
+        .filter(|r| r.s("kind") != "income" && counts_as_due(r) && r.t("pending_charge"))
+        .map(|r| r.at("pending_charge"))
+        .filter(|p| bare.contains(p.s("account_id")));
+    let available = py::sub(
+        py::sum(checking.iter().filter(|a| has_dollar_balance(a)).map(|a| spendable(a)))?,
+        py::sum(pending.map(|p| p.c("amount_cents")))?,
+    )?;
     let mut incomes: Vec<&Value> =
         recurring.iter().filter(|r| r.s("kind") == "income" && r.t("active") && r.t("next_expected")).collect();
     incomes.sort_by_key(|r| -r.c("typical_cents"));

@@ -696,15 +696,16 @@ class MoneyEntryChromium(_SubsServer):
         with sync_playwright() as pw:
             browser, _, page, errors = self.page(pw)
             for month, amount in [("2030-03", 12345), ("2030-06", 12355)]:
-                self.api("PUT", "/api/plan", {"month_from": month, "amount_cents": amount, "category": "dining"})
+                self.api("PUT", "/api/plan", {"month_from": month, "amount_cents": amount, "category": "dining", "rollover": True})
                 page.goto(self.base + "/#/spending?view=plan&month=" + month)
                 page.click(f".plan-row[data-cat=dining][data-month='{month}']", timeout=5000)
                 page.uncheck("#roll")
                 with page.expect_request(lambda r: r.method == "PUT" and r.url.endswith("/api/plan")) as sent:
                     page.click("#cat-form button[type=submit]")
-                self.assertEqual(sent.value.post_data_json["amount_cents"], amount)
+                self.assertNotIn("amount_cents", sent.value.post_data_json, "only what the person changed is sent")
                 self.assertFalse(sent.value.post_data_json["rollover"])
                 page.wait_for_selector("#cat-form", state="detached")
+                self.assertEqual(self.api("GET", "/api/plan", query={"month": month})["rows"][0]["planned_cents"], amount)
             self.api("PUT", "/api/plan", {"month_from": "2030-03", "amount_cents": 500, "category": "dining.coffee"})
             page.goto(self.base + "/#/spending?view=plan&month=2030-03")
             page.wait_for_selector("text=Overlapping budgets", timeout=5000)

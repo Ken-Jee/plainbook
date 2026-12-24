@@ -210,13 +210,20 @@ fn restore(conn: &Connection, entries: &[Value]) -> R<()> {
             );
             conn.execute(&sql, params_from_iter(row.values().map(sql_value)))?;
         }
+        if table == "bills" && arr(list).is_empty() && let Some(id) = e["key"].as_i64() {
+            super::bills::forget_bill(conn, id)?;
+        }
     }
     Ok(())
 }
 
 fn in_tx<T>(hub: &mut Hub, f: impl FnOnce(&mut Hub) -> R<T>) -> R<T> {
-    hub.hub.execute_batch("BEGIN IMMEDIATE")?;
-    let res = after_begin(hub, f);
+    let res = if hub.hub.is_autocommit() {
+        hub.hub.execute_batch("BEGIN IMMEDIATE")?;
+        after_begin(hub, f)
+    } else {
+        f(hub)
+    };
     if res.is_err() {
         hub.bump();
     }
@@ -608,8 +615,8 @@ fn fb_parts(tax: &Taxonomy, body: &Body, total: i64) -> R<Vec<(String, i64)>> {
         };
         let cat = fb_category(tax, p)?;
         let amt = int_field(p, "amount_cents", true)?.unwrap_or(0);
-        if amt <= 0 {
-            return api(400, "each part must be more than zero");
+        if amt == 0 {
+            return api(400, "a part can't be zero");
         }
         sum = sum.checked_add(Cents(amt)).map_err(overflow)?;
         out.push((cat, amt));
@@ -622,10 +629,9 @@ fn fb_parts(tax: &Taxonomy, body: &Body, total: i64) -> R<Vec<(String, i64)>> {
 
 fn fb_txn<'d>(d: &'d View, ident: &str) -> R<(&'d Value, String)> {
     let txns = arr(d.d.at("txns"));
-    if d.d.at("splits").get(ident).is_some()
-        && let Some(part) = txns
-            .iter()
-            .find(|x| x.at("split_of").as_str() == Some(ident))
+    if let Some(part) = txns
+        .iter()
+        .find(|x| x.at("split_of").as_str() == Some(ident))
     {
         return Ok((part, ident.to_string()));
     }
@@ -641,6 +647,12 @@ fn fb_txn<'d>(d: &'d View, ident: &str) -> R<(&'d Value, String)> {
         ident.to_string()
     };
     Ok((t, orig))
+}
+
+/// The hold a posted charge came from. Its split and folder places count for the charge, so a change clears both.
+fn hold_of(d: &View, id: &str) -> Option<String> {
+    let t = arr(d.d.at("txns")).iter().find(|t| bank_id(t) == id)?;
+    t.at("pending_transaction_id").as_str().filter(|h| !h.is_empty()).map(str::to_owned)
 }
 
 fn shown(d: &View, mkey: &str, inflow: bool) -> Option<Value> {
@@ -690,15 +702,19 @@ fn prep_txn(q: &Ask, payload: &mut Body) -> R<(Prep, String)> {
                 .collect();
             payload.insert("parts".into(), Value::Array(list));
             Some(parts)
-        } else if d0.d.at("splits").get(orig.as_str()).is_none() {
+        } else if d0.d.at("splits").get(orig.as_str()).is_none() && !t.is("split_of") {
             return api(409, "not split");
         } else {
             None
         };
         let o = orig.clone();
+        let ids: Vec<String> = std::iter::once(orig.clone()).chain(hold_of(d0, &orig)).collect();
+        let touch = ids.iter().map(|id| key("txn_splits", id.as_str())).collect();
         let apply: Apply = Box::new(move |hub| {
-            hub.hub
-                .execute("DELETE FROM txn_splits WHERE transaction_id=?", [&o])?;
+            for id in &ids {
+                hub.hub
+                    .execute("DELETE FROM txn_splits WHERE transaction_id=?", [id])?;
+            }
             if let Some(parts) = parts {
                 let stamp = now();
                 for (k, (cat, amt)) in parts.iter().enumerate() {
@@ -711,7 +727,7 @@ fn prep_txn(q: &Ask, payload: &mut Body) -> R<(Prep, String)> {
             Ok(vec![])
         });
         let prep = Prep {
-            touch: vec![key("txn_splits", orig.as_str())],
+            touch,
             candidate: None,
             cat_label: None,
             apply,
@@ -1507,8 +1523,7 @@ pub fn undo_feedback(hub: &mut Hub, fid: i64, access: &Access) -> R<Value> {
         }
     }
     let d0 = hub.data()?;
-    hub.hub.execute_batch("BEGIN IMMEDIATE")?;
-    let res = after_begin(hub, |hub| {
+    let res = in_tx(hub, |hub| {
         restore(&hub.hub, &entries)?;
         if !rules.is_empty() {
             let conn = &hub.hub;
@@ -1563,7 +1578,7 @@ fn after_begin<T>(hub: &mut Hub, f: impl FnOnce(&mut Hub) -> R<T>) -> R<T> {
         hub.hub.execute_batch("COMMIT")?;
         Ok(v)
     });
-    if res.is_err() {
+    if res.is_err() && !hub.hub.is_autocommit() {
         hub.hub.execute_batch("ROLLBACK")?;
     }
     res

@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from . import crypto, keycopy, net, pairing, simplefin, store
+from ..source import mend
 
 KINDS = ("simplefin", "plaid")
 # Requests about the bank key itself, beside bank settings: lock a copy of it, or bring one back.
@@ -180,6 +181,7 @@ def forget(bank_db: Path, kind: str) -> bool:
 def stored_kinds(bank_db: Path) -> list[str]:
     if not Path(bank_db).is_file():
         return []
+    mend(bank_db)
     try:
         conn = sqlite3.connect(f"file:{bank_db}?mode=ro", uri=True)
         try:
@@ -335,6 +337,7 @@ class Helper:
         neither listed nor counted as saved). While the key is missing, any copy is listed: a restore checks it."""
         if not Path(self.cfg.bank_db).is_file():
             return None
+        mend(self.cfg.bank_db)
         try:
             conn = sqlite3.connect(f"file:{self.cfg.bank_db}?mode=ro", uri=True)
         except sqlite3.Error:
@@ -587,6 +590,7 @@ class Helper:
             cipher = crypto.TokenCipher(key)
         except crypto.TokenError:
             return False
+        mend(self.cfg.bank_db)
         conn = sqlite3.connect(f"file:{self.cfg.bank_db}?mode=ro", uri=True)
         try:
             blobs = [r[0] for r in conn.execute("SELECT secret FROM source_settings UNION ALL "

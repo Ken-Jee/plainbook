@@ -191,6 +191,7 @@ pub fn select<'a>(
             return with!(hub, _access, FinancialWrite, 201, valuation::save(hub, kind, None, body)); }
         if let Some(id) = path.strip_prefix(&format!("{prefix}/")).and_then(|s| s.parse::<i64>().ok()) {
             if m == "PUT" { return with!(hub, _access, FinancialWrite, 200, valuation::save(hub, kind, Some(id), body)); }
+            if m == "PATCH" { return with!(hub, _access, FinancialWrite, 200, valuation::change(hub, kind, id, body)); }
             if m == "DELETE" { return with!(hub, _access, FinancialWrite, 200, valuation::delete(hub, kind, id)); }
         }
     }

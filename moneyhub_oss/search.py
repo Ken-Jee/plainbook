@@ -4,7 +4,9 @@ Every word must match somewhere in the charge, in any order: its text, its month
 """
 from __future__ import annotations
 
+import functools
 import re
+import unicodedata
 
 MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december")
 MONTH_WORDS = {w: f"{i:02d}" for i, m in enumerate(MONTHS, 1) for w in (m, m[:3])} | {"sept": "09"}
@@ -24,9 +26,26 @@ def money_range(word: str) -> tuple[int, int] | None:
     return low, low + 10 ** (2 - len(part)) - 1
 
 
+_MARKED = re.compile(r"[^\x00-\x7f›]")
+_LETTERS = {"ø": "o", "ł": "l", "đ": "d", "ı": "i", "ß": "ss", "æ": "ae", "œ": "oe"}
+
+
+@functools.lru_cache(4096)
+def _letter(c: str) -> str:
+    parts = unicodedata.normalize("NFD", c)
+    left = "".join(p for p in parts if not "\u0300" <= p <= "\u036f")
+    return _LETTERS.get(c, c if left == parts else left)
+
+
+def plain(text: str) -> str:
+    """Lower case, no accents ("cafe" finds "Café") and one apostrophe: an iPhone types ’ where the bank writes '."""
+    low = text.lower().replace("’", "'").replace("‘", "'")
+    return _MARKED.sub(lambda m: _letter(m[0]), low)
+
+
 class Search:
     def __init__(self, text: str):
-        self.phrase = text.strip().lower()
+        self.phrase = plain(text.strip())
         try:  # the whole search as one number
             self.cents = int(round(float(self.phrase.replace("$", "").replace(",", "")) * 100))
         except (ValueError, OverflowError):
@@ -38,7 +57,7 @@ class Search:
                 self.words.append((w, money_range(w), MONTH_WORDS.get(w), w if _YEAR.fullmatch(w) else None))
 
     def hit(self, date: str, amount_cents: int, hay: str) -> bool:
-        """`hay` is the charge's text in lower case."""
+        """`hay` is the charge's text, `plain`."""
         cents = abs(amount_cents)
         if cents == self.cents or self.phrase in hay:
             return True

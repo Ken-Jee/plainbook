@@ -5,7 +5,6 @@
   "start_url": "/#/dashboard",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait",
   "background_color": "#F4F4F1",
   "theme_color": "#111111",
   "icons": [

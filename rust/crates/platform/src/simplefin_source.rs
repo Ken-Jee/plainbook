@@ -103,7 +103,7 @@ pub fn sync(path: &Path) -> Result<Value> {
     let today = today()?;
     let holds = views::db::rows(
         &store.db,
-        &format!("SELECT transaction_id,account_id,date,amount_cents,name,updated_at FROM transactions WHERE {OURS} AND pending=1 ORDER BY date DESC,transaction_id"),
+        &format!("SELECT transaction_id,account_id,max(date,coalesce(authorized_date,date)) AS date,amount_cents,name,updated_at FROM transactions WHERE {OURS} AND pending=1 ORDER BY 3 DESC,transaction_id"),
         [],
     ).map_err(|e| e.to_string())?.into_iter().map(Value::Object).filter(|h| Day::parse_iso(h.s("date")).is_ok()).collect::<Vec<_>>();
     let went = views::db::rows(&store.db, "SELECT transaction_id,account_id,date,amount_cents,name,went FROM simplefin_holds ORDER BY date DESC,transaction_id", [])
@@ -147,7 +147,7 @@ pub fn sync(path: &Path) -> Result<Value> {
     };
     let known: Known = views::db::rows(
         &store.db,
-        &format!("SELECT transaction_id,account_id,amount_cents,name,updated_at,pending_transaction_id FROM transactions WHERE {OURS}"),
+        &format!("SELECT transaction_id,account_id,amount_cents,name,updated_at,pending_transaction_id,date FROM transactions WHERE {OURS}"),
         [],
     )
     .map_err(|e| e.to_string())?
@@ -159,8 +159,10 @@ pub fn sync(path: &Path) -> Result<Value> {
     let mut transactions = got.transactions;
     let back: Vec<String> = became.values().chain(transactions.keys()).cloned().collect();
     let oldest = today.add_days(-(FOLLOW_DAYS as i64 + 3)).map_err(|e| e.to_string())?.iso();
+    let here = sources::local_day(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64));
     for (id, t) in &mut transactions {
         t["pending_transaction_id"] = became.get(id).map(|hold| json!(hold)).or_else(|| known.get(id).map(|k| k.at("pending_transaction_id").clone())).unwrap_or_default();
+        t["date"] = json!(stored_day(t, known.get(id).map_or("", |k| k.s("date")), &here));
     }
     let (modified, added): (Vec<Value>, Vec<Value>) =
         transactions.into_values().partition(|t| known.contains_key(t.s("transaction_id")));
@@ -205,6 +207,16 @@ pub fn sync(path: &Path) -> Result<Value> {
         counts["note"] = json!(note);
     }
     Ok(counts)
+}
+
+/// The day to save: never one after today here for a time that has passed. A charge saved with the day it was
+/// here keeps it, and one the bank gives no day keeps the day it was first seen, so neither moves later.
+fn stored_day(t: &Value, before: &str, today: &str) -> String {
+    let (day, own) = (t.s("date"), t.s("own_day"));
+    if t.at("own_day").is_null() {
+        return if Day::parse_iso(before).is_ok() { before.min(today) } else { today }.to_owned();
+    }
+    if !own.is_empty() && (day > today || before == own) { own } else { day }.to_owned()
 }
 
 /// The stored charges, each with when it was saved and the hold it already took over.

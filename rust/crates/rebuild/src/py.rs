@@ -238,12 +238,12 @@ pub fn round_half_even(x: f64) -> i64 {
 
 pub fn fmt_dollars(cents: Cents) -> String {
     let (neg, whole, frac) = cents.parts();
-    let sign = if neg { "-" } else { "" };
+    let sign = if neg { "−" } else { "" };
     if cents.0.unsigned_abs() >= 10000 {
         let w = if frac > 50 || (frac == 50 && whole % 2 == 1) { whole + 1 } else { whole };
-        format!("${sign}{}", thousands(w))
+        format!("{sign}${}", thousands(w))
     } else {
-        format!("${sign}{}.{frac:02}", thousands(whole))
+        format!("{sign}${}.{frac:02}", thousands(whole))
     }
 }
 

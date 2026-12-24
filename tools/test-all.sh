@@ -78,8 +78,8 @@ for group in "${groups[@]}"; do
       step native-contracts "$py" tools/native_contracts.py --reference . --rust "$bin" --out "$out/native-contracts.json" ;;
     native-browser)
       step native-browser-classes env MONEYHUB_TEST_NATIVE_BIN="$bin" "$py" -m unittest tests.test_recurring_ui \
-        tests.test_browser_ux.FiguresChromium tests.test_browser_ux.FiguresWebKit tests.test_browser_ux.ConnectionsFakeLink tests.test_browser_ux.FileUploadUI tests.test_browser_ux.SimpleFinSetupUI tests.test_critique_fixes_ui.CritiqueFixesChromium tests.test_critique_fixes_ui.NoWorkerUploadChromium tests.test_spend_tabs_ui.SpendTabsChromium tests.test_bills_total \
-        tests.test_dashboard_ui tests.test_planner_ui tests.test_bill_form_ui.BillFormChromium tests.test_install_demo.RealProgram ;;
+        tests.test_browser_ux.FiguresChromium tests.test_browser_ux.FiguresWebKit tests.test_browser_ux.ConnectionsFakeLink tests.test_browser_ux.FileUploadUI tests.test_browser_ux.SimpleFinSetupUI tests.test_critique_fixes_ui.CritiqueFixesChromium tests.test_critique_fixes_ui.NoWorkerUploadChromium tests.test_spend_tabs_ui.SpendTabsChromium tests.test_bills_total tests.test_assistant_figures tests.test_same_figures tests.test_rivals \
+        tests.test_dashboard_ui tests.test_planner_ui tests.test_forms_ui tests.test_bill_form_ui.BillFormChromium tests.test_install_demo.RealProgram ;;
     native-scripts|native-inventory)
       for script in identity permissions; do
         step "native-$script" "$py" "tests/native_$script.py" "$bin" --baseline tests/data/pre-identity.sql
@@ -87,11 +87,14 @@ for group in "${groups[@]}"; do
       for script in valuations money_paths alerts transactions long_history bad_rows bank_sync upgrade_bank calendar_goals auth_hardening file_upload setup secrets; do
         step "native-$script" "$py" "tests/native_$script.py" "$bin"
       done
+      step native-worth "$py" tests/native_worth.py "$bin" --browser
       for script in csrf publication widgets backup; do
         step "native-$script" "$py" "tests/native_$script.py" "$bin" --out "$out/native-$script.json"
       done
+      step native-spending-totals env MONEYHUB_TEST_NATIVE_BIN="$bin" "$py" -m unittest tests.test_spending_totals
       step native-valuations-browser "$py" tests/native_valuations.py "$bin" "$out/valuations-browser"
       step native-money-paths-browser "$py" tests/native_money_paths.py "$bin" --browser
+      step native-store "$py" tests/native_store.py "$bin" --kills 10
       step native-csrf-browser "$py" tests/native_csrf_browser.py "$bin" "$out/csrf-browser"
       step native-transactions-ui "$py" tests/native_transactions_ui.py "$bin" "$out/transactions-ui" ;;
     native-checks)

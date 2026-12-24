@@ -94,6 +94,11 @@ impl Out {
     }
 }
 
+/// A sign-in that could not be saved, with the reason when the owner can do something about it.
+fn unsaved(e: &str) -> Out {
+    if e.contains("disk is full") { Out::error(507, "The disk is full. Free some space, then try again.") } else { Out::crash("OperationalError") }
+}
+
 pub fn fail(f: Fail) -> Out {
     match f {
         Fail::Api(status, msg, extra) => {
@@ -502,7 +507,7 @@ fn attempt(app: &App, r: &Req, right: impl FnOnce() -> bool, wrong: &str) -> Att
     if right() {
         return match platform::credentials::clear(&c, &r.ip) {
             Ok(()) => Attempt::Right,
-            Err(_) => Attempt::Refused(Out::crash("OperationalError")),
+            Err(e) => Attempt::Refused(unsaved(&e)),
         };
     }
     let failed = platform::credentials::fail(&c, &r.ip)
@@ -512,7 +517,7 @@ fn attempt(app: &App, r: &Req, right: impl FnOnce() -> bool, wrong: &str) -> Att
             eprintln!("Plainbook: {wrong} from {}; password attempts from there wait {wait}s", r.ip);
             Attempt::Refused(too_many(wait))
         }
-        Err(_) => Attempt::Refused(Out::crash("OperationalError")),
+        Err(e) => Attempt::Refused(unsaved(&e)),
         _ => {
             eprintln!("Plainbook: {wrong} from {}", r.ip);
             Attempt::Wrong
@@ -564,8 +569,8 @@ fn first_run(app: &App, r: &Req) -> Out {
         return Out::error(401, "wrong setup code");
     }
     let made = platform::credentials::verifier(password).and_then(|hash| app.sessions.create_password(&app.cfg, hash));
-    if made.is_err() {
-        return Out::crash("OperationalError");
+    if let Err(e) = made {
+        return unsaved(&e);
     }
     crate::first_run::clear_code(&app.cfg.data_dir);
     eprintln!("Plainbook: a password was created in the app; first-run setup is closed");
@@ -588,7 +593,7 @@ fn signed_in(app: &App, r: &Req, body: Value) -> Out {
     }
     match app.sessions.issue() {
         Ok(token) => out.with("set-cookie", r.cookie(&token, false)),
-        Err(_) => Out::crash("OperationalError"),
+        Err(e) => unsaved(&e),
     }
 }
 
@@ -784,7 +789,10 @@ fn route(app: &App, hub: &mut Hub, r: &Req, body: &Map<String, Value>, access: &
         return handler.run(hub, access);
     }
     match crate::writes::select(m, path, &r.query, body) {
-        Some(handler) => handler.run(hub, access),
+        Some(handler) => match r.header("idempotency-key").filter(|key| m == "POST" && !key.is_empty()) {
+            Some(key) => handler.run_once(hub, access, key, &format!("{path}\n{}", Value::Object(body.clone()))),
+            None => handler.run(hub, access),
+        },
         None => Out::error(404, "not found"),
     }
 }

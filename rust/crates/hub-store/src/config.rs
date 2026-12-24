@@ -115,12 +115,10 @@ fn list(name: &str, default: &str) -> Vec<String> {
 }
 
 fn int<T: std::str::FromStr>(k: &str, default: T) -> Result<T, String> {
-    match std::env::var(k) {
-        Ok(v) => v
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid literal for int() with base 10: {v:?} ({k})")),
-        Err(_) => Ok(default),
+    // A blank value means the default: `.env.example` lists names with nothing after them.
+    match var(k).filter(|v| !v.trim().is_empty()) {
+        Some(v) => v.trim().parse().map_err(|_| format!("{k} must be a whole number, 0 or more, not {v:?}")),
+        None => Ok(default),
     }
 }
 
@@ -158,7 +156,7 @@ impl Config {
             agent_audit_days: int("MONEYHUB_AGENT_AUDIT_DAYS", 365)?,
             intake_max_mb: int("MONEYHUB_INTAKE_MAX_MB", 25)?,
             no_auth: std::env::var("MONEYHUB_NO_AUTH").is_ok_and(|v| v == "1"),
-            bind: std::env::var("MONEYHUB_BIND").unwrap_or_else(|_| "127.0.0.1".into()),
+            bind: var("MONEYHUB_BIND").unwrap_or_else(|| "127.0.0.1".into()),
             port: int("MONEYHUB_PORT", 8151)?,
             link_helper_env: var("MONEYHUB_LINK_HELPER"),
             receipts: receipts_on(std::env::var("MONEYHUB_RECEIPTS").ok().as_deref()),

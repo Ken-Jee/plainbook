@@ -50,6 +50,14 @@ class StatementImport(test_sources_file.FileCase):
         for code in ("X", "x"):
             self.assertEqual(self.load(statement().replace("ACCTID>A", "ACCTID>" + code))["added"], 1)
 
+    def test_only_the_last_four_digits_of_the_account_number_are_kept(self):
+        for code, last4 in (("9900110420", "0420"), ("9900-1104-0421", "0421"), ("CHK12", None), ("9900110420S1", None)):
+            self.load(statement(bank=f"Bank {code}").replace("ACCTID>A", "ACCTID>" + code))
+            self.assertEqual(self.rows(f"SELECT mask FROM accounts JOIN items USING(item_id) WHERE institution_name='Bank {code}'"), [(last4,)], code)
+        self.assertEqual(self.rows("SELECT 1 FROM accounts WHERE account_id || name LIKE '%99001%' AND name NOT LIKE 'Bank %'"), [])
+        self.load("Date,Description,Amount,Reference\n2026-01-01,Shop,-1,X\n", "csv", account="Wallet 12345", mapping=test_sources_file.CSV_MAP)
+        self.assertEqual(self.rows("SELECT mask FROM accounts WHERE name='Wallet 12345'"), [(None,)])
+
     def test_ambiguous_existing_names_are_not_merged(self):
         with closing(store.Store(self.cfg.bank_db.parent)) as st:
             for name in ("Daily", "DAILY"):

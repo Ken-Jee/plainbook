@@ -78,7 +78,7 @@ pub fn run(q: &Query<'_>, spec: &Value) -> Result<Value> {
                 json!({})
             };
             args["limit"] = json!(limit);
-            let found = q.transactions(&args)?;
+            let found = q.card_transactions(&args)?;
             args["metric"] = spec.at("metric").clone();
             if let Some(group) = spec.get("group") {
                 args["group"] = group.clone();
@@ -159,6 +159,14 @@ pub fn run(q: &Query<'_>, spec: &Value) -> Result<Value> {
                 .cloned()
                 .unwrap_or_default();
             rows.retain(|r| category(r, filt.at("category").as_str()));
+            // The summary names top-level groups only, so a subcategory is added up from its own transactions.
+            let part = filt.at("category").as_str().filter(|c| q.tax.depth(c) > 0 && rebuild::taxonomy::OUTFLOW_ROLES.contains(&q.tax.role(c)));
+            if let Some(c) = part {
+                let own = q.transaction_summary(&json!({"category":c,"from":found.at("from"),"to":found.at("to")}))?;
+                if own.i("count") > 0 {
+                    rows.push(json!({"category":c,"path":q.tax.path(c),"label":q.tax.label(c),"amount_cents":-own.i("value"),"transaction_count":own.i("count")}));
+                }
+            }
             let groups = if spec.s("group") == "category" {
                 json!(rows.iter().map(|r|json!({"key":r.at("category"),"value":r.at("amount_cents"),"count":1})).collect::<Vec<_>>())
             } else {
