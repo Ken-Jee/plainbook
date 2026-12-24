@@ -8,6 +8,8 @@ import zlib
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from ..sizes import size_text
+
 MAX_OUTPUT = 200 * 1024
 MAX_INPUT = 25 * 1024 * 1024
 MAX_STREAM = 2 * 1024 * 1024
@@ -268,7 +270,7 @@ def read_pdf_text(path: Path, max_pages: int | None = None) -> list[str]:
     with open(source, "rb") as handle:
         data = handle.read(MAX_INPUT + 1)
     if len(data) > MAX_INPUT:
-        raise OcrLimit(f"OCR: the PDF is larger than {MAX_INPUT} bytes")
+        raise OcrLimit(f"OCR: the PDF is larger than {size_text(MAX_INPUT)}")
     if not data.startswith(b"%PDF-"):
         raise OcrError("OCR: the file is not a PDF")
     limit = PDF_PAGES if max_pages is None else max_pages
@@ -290,6 +292,6 @@ def read_pdf_text(path: Path, max_pages: int | None = None) -> list[str]:
             for line in _block_lines(block):
                 used += len(line) + 1
                 if used > MAX_OUTPUT:
-                    raise OcrLimit(f"OCR: the PDF text is larger than {MAX_OUTPUT} bytes")
+                    raise OcrLimit(f"OCR: the PDF text is larger than {size_text(MAX_OUTPUT)}")
                 lines.append(line)
     return lines

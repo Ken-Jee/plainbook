@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -132,6 +133,10 @@ def connect_csp(nonce: str) -> str:
 
 APP_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
            "script-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'")
+
+
+PROXY_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP", "Via",
+                 "X-Forwarded-Server", "X-Forwarded-Port", "CF-Connecting-IP", "True-Client-IP")
 
 
 def _loopback(host: str) -> bool:
@@ -326,13 +331,22 @@ class Handler(BaseHTTPRequestHandler):
             return True, "the fetch metadata says the request is same origin"
         return False, "the fetch metadata says the request came from another site"
 
+    def _direct_local(self, path: str) -> bool:
+        """With sign-in off, another host name means a web page pointed its own name at this computer."""
+        if any(self.headers.get(h) is not None for h in PROXY_HEADERS):
+            return False
+        keyed = path in (UPLOAD_PATH, MCP_PATH) or path == AGENT_BASE or path.startswith(AGENT_BASE + "/")
+        if keyed and self.headers.get("Authorization") is not None:
+            return True  # The key itself is checked.
+        return bool(re.fullmatch(r"(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?", (self.headers.get("Host") or "").strip().lower()))
+
     def _origin_host(self) -> str:
         origin = (self.headers.get("Origin") or self.headers.get("Referer") or "").strip()
         return log_host(urlsplit(origin).netloc.lower())
 
     def _refuse(self, status: int, error: str, reason: str) -> None:
-        sys.stderr.write(f"plainbook: refused {self.command} {route_template(urlsplit(self.path).path)}: "
-                         f"{reason} (origin host {self._origin_host()})\n")
+        line = f"plainbook: refused {self.command} {route_template(urlsplit(self.path).path)}: {reason} (origin host {self._origin_host()})"
+        sys.stderr.write(re.sub(r"[\x00-\x1f\x7f-\x9f]", "", line) + "\n")
         return self._json(status, {"error": error})
 
     def _locked(self, ip: str, wait: int, message: str) -> None:
@@ -731,6 +745,8 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(url.path)
         query = {k: v[-1] for k, v in parse_qs(url.query).items()}
         ip = self._client_ip()
+        if self.app.cfg.no_auth and path != "/api/health" and not self._direct_local(path):
+            return self._refuse(403, "cross-site request refused", "sign-in is off, so only direct local requests are answered")
         if path == UPLOAD_PATH:
             return self._upload(query)
         if path == MCP_PATH:
@@ -823,7 +839,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             sys.stderr.write(f"plainbook: {type(e).__name__} in {self.command} {route_template(urlsplit(self.path).path)}\n")
             try:
-                self._json(500, {"error": f"server error ({type(e).__name__})"})
+                if isinstance(e, sqlite3.OperationalError) and "disk is full" in str(e):
+                    self._json(507, {"error": "The disk is full. Free some space, then try again."})
+                else:
+                    self._json(500, {"error": f"server error ({type(e).__name__})"})
             except Exception:
                 pass
 

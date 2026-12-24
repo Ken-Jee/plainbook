@@ -23,5 +23,9 @@ CREATE TABLE IF NOT EXISTS sync_runs(
   added INTEGER, modified INTEGER, removed INTEGER, error_code TEXT);
 CREATE TABLE IF NOT EXISTS source_settings(
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, secret TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS simplefin_requests(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, sent INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS simplefin_holds(
+  transaction_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, date TEXT NOT NULL, amount_cents INTEGER NOT NULL,
+  name TEXT, went TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS key_copies(
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, fingerprint TEXT NOT NULL, blob TEXT NOT NULL, created_at TEXT NOT NULL);

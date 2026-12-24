@@ -7,6 +7,8 @@ import time
 from datetime import date
 from pathlib import Path
 
+from .sizes import size_text
+
 SYNC_STATE = "sync-schedule.json"
 
 
@@ -271,10 +273,12 @@ def _intake_cmd(cfg, a) -> int:
                 refused.append(str(e))
         for name in a.files:
             try:
+                if not Path(name).exists():
+                    raise catalog.IntakeError("No such file or directory")
                 results.append(pipeline.ingest(hub, Path(name), account=a.account, institution=a.institution,
                                                currency=a.currency, preset=a.preset))
             except catalog.IntakeError as e:
-                refused.append(str(e))
+                refused.append(f"{name}: {str(e).removeprefix('intake: ')}")
     finally:
         conn.close()
     for r in results:
@@ -301,6 +305,10 @@ def _intake_cmd(cfg, a) -> int:
     for r in results:
         if r["status"] == "needs_manual":
             print(f"intake: {r.get('name') or r['sha'][:16]} needs_manual: {r.get('error')}")
+    for r in results:
+        if r["status"] in ("failed", "unsupported"):
+            why = "no layout Plainbook knows fits this file" if r["status"] == "unsupported" else r.get("error") or "no reason was kept"
+            print(f"intake: {r.get('name') or r['sha'][:16]} {r['status']}: {why}")
     for message in refused:
         print(f"STOP: {message}", file=sys.stderr)
     return 1 if refused or counts["failed"] else 0
@@ -438,7 +446,8 @@ def _schedule_cmd(cfg, a) -> int:
 
 
 def _migrate_cmd(cfg, a) -> int:
-    from . import backup, hubdb, migrations
+    from contextlib import closing
+    from . import __version__, backup, hubdb, migrations
     from .config import check_private_dir
     check_private_dir(cfg.data_dir)
     db = cfg.hub_db
@@ -461,10 +470,16 @@ def _migrate_cmd(cfg, a) -> int:
                     conn.close()
                 print(f"app store {db}: stamped as baseline v{migrations.BASELINE}")
             st = migrations.status(db)
-            if st["version"] and st["pending"]:
-                b = backup.create(cfg.data_dir, cfg.data_dir / "backups")
-                print(f"backup {b['file']} ({b['bytes']} bytes)")
+            with closing(migrations.open_store(db)) as conn:
+                same = st["version"] and hubdb.get_setting(conn, hubdb.OPENED_BY) == __version__
+            if st["version"] and (st["pending"] or not same):
+                copy = backup.before_upgrade(cfg.data_dir, st["version"], with_files=True)
+                print(f"backup {copy} ({size_text(copy.stat().st_size)})")
             res = migrations.run(db, target=a.target)
+            if res["version"] == migrations.HEAD:
+                with closing(migrations.open_store(db)) as conn, conn:
+                    hubdb.set_setting(conn, hubdb.OPENED_BY, __version__)
+                backup.upgraded(cfg.data_dir)
     except backup.BackupError as e:
         print(f"STOP: could not back the store up first: {e}")
         return 1
@@ -492,6 +507,43 @@ def _passwd_cmd() -> int:
         print(f"STOP: use at least {auth.MIN_PASSWORD} characters")
         return 1
     print(auth.hash_password(pw))
+    return 0
+
+
+PUSH_KEY_NEXT = """Made a push key for phone alerts. Next:
+1. Put the two MONEYHUB_ lines in your settings file: ~/.config/plainbook/plainbook.env after a one-line install,
+   .env with Docker. If you ended this command with >> and that file, they are there already.
+2. Restart Plainbook: plainbook restart (with Docker: docker compose up -d).
+3. Open Plainbook on your phone and turn on notifications in Settings."""
+
+
+def _generate_push_key(cfg, key_set: bool) -> int:
+    """Only the settings lines go to stdout, so `>>` can add them to the settings file; the rest is said on stderr."""
+    from . import notify, webpush
+    if key_set:
+        print("STOP: a push key is already set (MONEYHUB_VAPID_KEY). To use it, run `plainbook push-key --write-public`", file=sys.stderr)
+        return 1
+    file = cfg.data_dir / notify.PUBLIC_FILE
+    if file.exists():
+        print("STOP: this Plainbook already has a push key, so its settings need the MONEYHUB_VAPID_KEY made with it. "
+              f"If that is lost, delete {file} and run this again; every phone must then turn notifications on again", file=sys.stderr)
+        return 1
+    private, public = webpush.generate_key()
+    cfg.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        print(f"\n# Phone alerts. Keep this key private.\nMONEYHUB_NOTIFIER=webpush\nMONEYHUB_VAPID_KEY={private}", flush=True)
+    except OSError as e:
+        print(f"STOP: could not write the key: {e}. Remove any MONEYHUB_VAPID_KEY line it left in your settings file, then run this again", file=sys.stderr)
+        return 1
+    try:
+        notify.write_public_key(cfg.data_dir, public)
+    except OSError as e:
+        print(f"STOP: the key is made, but its public half could not be saved in {cfg.data_dir}: {e}. "
+              "Fix that, restart Plainbook, then run `plainbook push-key --write-public`", file=sys.stderr)
+        return 1
+    print(PUSH_KEY_NEXT, file=sys.stderr)
+    if cfg.notifier not in ("", "none", "webpush"):
+        print(f"This replaces MONEYHUB_NOTIFIER={cfg.notifier}: your reminders go to your phone instead.", file=sys.stderr)
     return 0
 
 
@@ -702,7 +754,9 @@ def main(argv: list[str] | None = None) -> int:
     tsg = sub.add_parser("trials-suggest", help="propose free trials from the evidence; they wait on your tick in the app (counts only)")
     tsg.add_argument("--dry-run", action="store_true", help="count what would be proposed; nothing is written")
     pk = sub.add_parser("push-key")
-    pk.add_argument("--write-public", action="store_true", required=True)
+    g = pk.add_mutually_exclusive_group(required=True)
+    g.add_argument("--generate", action="store_true", help="make a key for phone alerts and print its settings lines")
+    g.add_argument("--write-public", action="store_true", help="publish the public half of the key you set")
     sub.add_parser("receipts-categorize")
     sub.add_parser("receipts-match")
     rr = sub.add_parser("receipts-reconcile")
@@ -835,7 +889,7 @@ def main(argv: list[str] | None = None) -> int:
         except backup.BackupError as e:
             print(f"STOP: {e}")
             return 1
-        print(f"backup {r['file']} ({r['bytes']} bytes, {r['files']} files, schema v{r['schema']})")
+        print(f"backup {r['file']} ({size_text(r['bytes'])}, {r['files']} files, schema v{r['schema']})")
         return 0
     if a.cmd == "restore":
         from . import backup
@@ -873,10 +927,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             key = default_store().get("MONEYHUB_VAPID_KEY")
         except SecretError as e:
-            print(f"STOP: {e}")
+            print(f"STOP: {e}", file=sys.stderr)
             return 1
+        if a.generate:
+            return _generate_push_key(cfg, bool(key))
         if not key:
-            print("STOP: MONEYHUB_VAPID_KEY (or MONEYHUB_VAPID_KEY_FILE) is not set")
+            print("STOP: MONEYHUB_VAPID_KEY (or MONEYHUB_VAPID_KEY_FILE) is not set. Make a key with `plainbook push-key --generate`")
             return 1
         try:
             pub = webpush.public_from_private(key)

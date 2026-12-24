@@ -191,6 +191,14 @@ class Syncer(unittest.TestCase):
         self.assertEqual(syncer.request(self.conn, self.dir, "fake")["reason"], "cooldown")
         self.assertEqual(self.conn.execute("SELECT state FROM sync_requests").fetchone()[0], "done")
 
+    def test_a_clock_that_was_ahead_does_not_block_a_resync(self):
+        syncer.run(self.conn, self.dir, self.Source())
+        for saved in ({"state": "done", "finished_at": "2099-01-01T00:00:00+00:00"},
+                      {"state": "syncing", "requested_at": "2099-01-01T00:00:00+00:00"}):
+            with self.subTest(saved=saved):
+                syncer._save(self.conn, saved)
+                self.assertTrue(syncer.request(self.conn, self.dir, "fake")["accepted"])
+
     def test_nothing_runs_without_a_bank_source(self):
         r = syncer.request(self.conn, self.dir, None)
         self.assertEqual((r["accepted"], r["reason"]), (False, syncer.NO_SOURCE))

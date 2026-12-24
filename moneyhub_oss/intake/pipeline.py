@@ -90,9 +90,9 @@ def _ingest_file(hub, cat: catalog.Catalog, sha: str, source: Path, *, account: 
     try:
         result = parser.parse(source)
     except Exception as e:
-        cat.record(sha, parser=parser.name, parser_version=parser.version, status="failed",
-                   error=f"{type(e).__name__}: {str(e)[:240]}")
-        return _out(sha, "failed", name=name, parser=parser.name, parser_version=parser.version,
+        message = f"{type(e).__name__}: {str(e)[:240]}"
+        cat.record(sha, parser=parser.name, parser_version=parser.version, status="failed", error=message)
+        return _out(sha, "failed", name=name, parser=parser.name, parser_version=parser.version, error=message,
                     preset=preset)
     if result.kind in ("receipt", "bill"):
         cat.record(sha, parser=parser.name, parser_version=parser.version, status="parsed", error=None)
@@ -103,9 +103,9 @@ def _ingest_file(hub, cat: catalog.Catalog, sha: str, source: Path, *, account: 
         try:
             loaded = orderload.load_orders(hub, result, sha)
         except Exception as e:
-            cat.record(sha, parser=parser.name, parser_version=parser.version, status="failed",
-                       error=f"{type(e).__name__}: {str(e)[:240]}")
-            return _out(sha, "failed", parser=parser.name, parser_version=parser.version, rows=rows)
+            message = f"{type(e).__name__}: {str(e)[:240]}"
+            cat.record(sha, parser=parser.name, parser_version=parser.version, status="failed", error=message)
+            return _out(sha, "failed", name=name, parser=parser.name, parser_version=parser.version, rows=rows, error=message)
         cat.record(sha, parser=parser.name, parser_version=parser.version, status="loaded",
                    rows=rows, error=None)
         return _out(sha, "loaded", name=name, parser=parser.name, parser_version=parser.version,
@@ -113,9 +113,9 @@ def _ingest_file(hub, cat: catalog.Catalog, sha: str, source: Path, *, account: 
     try:
         counts = _load(hub.cfg, result)
     except Exception as e:
-        cat.record(sha, parser=parser.name, parser_version=parser.version, status="failed",
-                   error=f"{type(e).__name__}: {str(e)[:240]}")
-        return _out(sha, "failed", name=name, parser=parser.name, parser_version=parser.version,
+        message = f"{type(e).__name__}: {str(e)[:240]}"
+        cat.record(sha, parser=parser.name, parser_version=parser.version, status="failed", error=message)
+        return _out(sha, "failed", name=name, parser=parser.name, parser_version=parser.version, error=message,
                     transactions=len(result.rows), preset=result.preset)
     cat.record(sha, parser=parser.name, parser_version=parser.version, status="loaded", error=None)
     return _out(sha, "loaded", name=name, parser=parser.name, parser_version=parser.version, counts=counts,
@@ -158,7 +158,7 @@ def _ingest_zip(hub, cat: catalog.Catalog, sha: str, *, account: str | None, ins
         if _is_zip(cat.get(child)):
             cat.record(child, status="failed", error="a nested zip is refused")
             refused.append(f"intake: the entry {Path(str(entry_name)).name[:80]!r} is a nested zip")
-            entries.append(_out(child, "failed", name=entry_name))
+            entries.append(_out(child, "failed", name=entry_name, error="a nested zip is refused"))
             continue
         row = cat.entry(child) or {}
         if not force and row.get("status") and row["status"] != "new":
@@ -180,9 +180,12 @@ def _ingest_zip(hub, cat: catalog.Catalog, sha: str, *, account: str | None, ins
     statuses = {e["status"] for e in entries}
     status = "loaded" if "loaded" in statuses else ("failed" if "failed" in statuses else (
         "parsed" if "parsed" in statuses else ("needs_manual" if "needs_manual" in statuses else "unsupported")))
-    cat.record(sha, status=status, error=None)
+    # a zip that did not load says which file in it stopped it, and why
+    why = next((f"{e['name']}: {e['error']}" for e in entries if e["status"] == status and e.get("error")), None) \
+        if status in ("failed", "needs_manual") else None
+    cat.record(sha, status=status, error=why)
     row = cat.entry(sha) or {}
-    out = _out(sha, status, name=row.get("original_name"), counts=counts, transactions=transactions)
+    out = _out(sha, status, name=row.get("original_name"), counts=counts, transactions=transactions, error=why)
     out["entries"] = entries
     out["refused"] = refused
     return out

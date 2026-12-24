@@ -166,7 +166,7 @@ def fetch_changes(client: Plaid, access_token: str, cursor: str | None, item_id:
     restarts = pages = 0
     deadline = time.monotonic() + MAX_SYNC_SECONDS
     while True:
-        added, modified, removed, cur = [], [], [], cursor
+        added, modified, removed, cur = {}, {}, {}, cursor
         seen = {cursor}
         try:
             while True:
@@ -178,13 +178,22 @@ def fetch_changes(client: Plaid, access_token: str, cursor: str | None, item_id:
                     raise net.Incomplete()
                 if any(not isinstance(page.get(k), list) for k in ("added", "modified", "removed")):
                     raise net.Incomplete()
+                quiet = not (page["has_more"] or page["added"] or page["modified"] or page["removed"])
+                if quiet and not cur and page.get("next_cursor") == "":
+                    # A new bank whose history is not ready yet. The next sync asks again.
+                    break
                 nxt = _required(page, "next_cursor")
-                if nxt in seen and (page["has_more"] or nxt != cur or page["added"] or page["modified"] or page["removed"]):
+                if nxt in seen and (nxt != cur or not quiet):
                     raise net.Incomplete()
                 seen.add(nxt)
-                added.extend(parse_txn(t, item_id) for t in page["added"])
-                modified.extend(parse_txn(t, item_id) for t in page["modified"])
-                removed.extend(_required(r, "transaction_id") for r in page["removed"])
+                # The latest word on a charge wins, also when it goes and comes back.
+                for new, out in ((page["added"], added), (page["modified"], modified)):
+                    for t in new:
+                        row = parse_txn(t, item_id)
+                        for older in (added, modified, removed):
+                            older.pop(t["transaction_id"], None)
+                        out[t["transaction_id"]] = row
+                removed.update((_required(r, "transaction_id"), None) for r in page["removed"])
                 cur = nxt
                 if not page["has_more"]:
                     break
@@ -193,5 +202,5 @@ def fetch_changes(client: Plaid, access_token: str, cursor: str | None, item_id:
                 restarts += 1
                 continue
             raise
-        return {"added": added, "modified": modified, "removed": removed, "cursor": cur,
+        return {"added": list(added.values()), "modified": list(modified.values()), "removed": list(removed), "cursor": cur,
                 "restarts": restarts, "status": page.get("transactions_update_status")}

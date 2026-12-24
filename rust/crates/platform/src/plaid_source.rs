@@ -1,7 +1,8 @@
 use crate::{Result, bank::Store, credentials::TokenCipher, net, sources};
+use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::Path};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 use views::py::Get;
 
@@ -145,9 +146,10 @@ fn read_changes(
     deadline: Instant,
     mut fetch: impl FnMut(Option<&str>) -> net::Result<Value>,
 ) -> std::result::Result<Value, Failure> {
+    let rows = |found: IndexMap<String, Value>| found.into_values().collect::<Vec<_>>();
     let mut restarts = 0;
     'restart: loop {
-        let (mut added, mut modified, mut removed) = (vec![], vec![], vec![]);
+        let (mut added, mut modified, mut removed) = (IndexMap::<String, Value>::new(), IndexMap::<String, Value>::new(), BTreeSet::new());
         let mut current = cursor.map(str::to_owned);
         let mut seen: HashSet<_> = current.iter().cloned().collect();
         loop {
@@ -163,27 +165,37 @@ fn read_changes(
                 result => result?,
             };
             let more = page.at("has_more").as_bool().ok_or(Failure::Incomplete)?;
-            let next = sources::required(&page, "next_cursor").map_err(|_| Failure::Incomplete)?;
             let list = |key| sources::rows(&page, key).map_err(|_| Failure::Incomplete);
             let (new, changed, deleted) = (list("added")?, list("modified")?, list("removed")?);
             // A quiet final page may return the cursor we already have.
             let quiet = !more && new.is_empty() && changed.is_empty() && deleted.is_empty();
+            if quiet && current.as_deref().is_none_or(str::is_empty) && page.at("next_cursor") == "" && Instant::now() < deadline {
+                // A new bank whose history is not ready yet. The next sync asks again.
+                return Ok(json!({"added":rows(added),"modified":rows(modified),"removed":removed,
+                    "cursor":null,"restarts":restarts,"status":page.at("transactions_update_status")}));
+            }
+            let next = sources::required(&page, "next_cursor").map_err(|_| Failure::Incomplete)?;
             if Instant::now() >= deadline
                 || (!seen.insert(next.to_owned()) && !(quiet && current.as_deref() == Some(next)))
             {
                 return Err(Failure::Incomplete);
             }
-            for (rows, output) in [(new, &mut added), (changed, &mut modified)] {
+            // The latest word on a charge wins, also when it goes and comes back.
+            for (rows, first) in [(new, true), (changed, false)] {
                 for row in rows {
-                    output.push(sources::plaid_transaction(row, item).map_err(|_| Failure::Incomplete)?);
+                    let (id, row) = (row.s("transaction_id").to_owned(), sources::plaid_transaction(row, item).map_err(|_| Failure::Incomplete)?);
+                    removed.remove(&id);
+                    added.shift_remove(&id);
+                    modified.shift_remove(&id);
+                    if first { &mut added } else { &mut modified }.insert(id, row);
                 }
             }
             for row in deleted {
                 let id = sources::required(row, "transaction_id").map_err(|_| Failure::Incomplete)?;
-                removed.push(id.to_owned());
+                removed.insert(id.to_owned());
             }
             if !more {
-                return Ok(json!({"added":added,"modified":modified,"removed":removed,
+                return Ok(json!({"added":rows(added),"modified":rows(modified),"removed":removed,
                     "cursor":next,"restarts":restarts,"status":page.at("transactions_update_status")}));
             }
             current = Some(next.to_owned());
@@ -234,6 +246,7 @@ pub fn one(
     let changes = client.changes(&token, cursor.as_deref(), item)?;
     let bank = info.at("item");
     let status = info.at("status").at("transactions");
+    let counts = store.transaction(|| {
     store.upsert_item(&json!({"item_id":item,"env":client.env,"token_item":blob,"institution_id":bank.at("institution_id"),"institution_name":bank.at("institution_name"),"item_error_code":bank.at("error").at("error_code"),"bank_last_success":status.at("last_successful_update"),"bank_last_failure":status.at("last_failed_update")}))?;
     store.upsert_accounts(item, &accounts, &crate::now())?;
     let removed = values(&changes, "removed")
@@ -241,14 +254,15 @@ pub fn one(
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect::<Vec<_>>();
-    let counts = store.apply_sync(
+    store.apply_sync(
         item,
         &values(&changes, "added"),
         &values(&changes, "modified"),
         &removed,
         changes.at("cursor").as_str(),
         cursor.is_none(),
-    )?;
+    )
+    })?;
     store.record_run(item, start, true, Some(&counts), None)?;
     Ok(counts)
 }
@@ -341,7 +355,11 @@ pub fn sync(path: &Path) -> Result<Value> {
                 store.record_run(id, &start, false, None, Some(&code))?;
                 failed.push(code);
             }
-            Err(Failure::Data(error)) => return Err(error),
+            Err(Failure::Data(error)) => {
+                // Nothing of this bank was saved. The next bank may still work.
+                store.record_run(id, &start, false, None, Some("SAVE_FAILED")).map_err(|_| error)?;
+                failed.push("SAVE_FAILED".to_string());
+            }
         }
     }
     if !items.is_empty() && failed.len() == items.len() {
@@ -375,7 +393,35 @@ mod tests {
             bad.as_object_mut().unwrap().remove(key);
             assert!(!ok(vec![bad]));
         }
+        assert!(!ok(vec![page("", false)]));
+        let first = |page: Value| read_changes(None, "i", 3, Instant::now() + MAX_SYNC_TIME, |_| Ok(page.clone()));
+        assert!(first(page("", false)).is_ok_and(|got| got["cursor"].is_null()), "a new bank's history is not ready");
+        assert!(first(page("", true)).is_err());
         assert!(read(vec![page("b", true)], 1, MAX_SYNC_TIME).is_err());
         assert!(read(vec![], 3, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn a_charge_removed_on_one_page_and_added_on_a_later_one_is_kept() {
+        let row = |id: &str| json!({"transaction_id":id,"account_id":"a","date":"2030-06-01","amount":4});
+        let mut pages = vec![
+            json!({"added":[],"modified":[],"removed":[row("t"),row("u")],"has_more":true,"next_cursor":"b"}),
+            json!({"added":[row("t")],"modified":[],"removed":[],"has_more":false,"next_cursor":"c"}),
+        ].into_iter();
+        let got = read_changes(Some("a"), "i", 3, Instant::now() + MAX_SYNC_TIME, |_| Ok(pages.next().unwrap())).ok().unwrap();
+        assert_eq!((got["removed"].clone(), got["added"][0]["transaction_id"].clone()), (json!(["u"]), json!("t")));
+    }
+
+    #[test]
+    fn a_charge_changed_removed_and_added_again_ends_with_the_last_amount() {
+        let row = |amount: i64| json!([{"transaction_id":"t","account_id":"a","date":"2030-06-01","amount":amount}]);
+        let page = |key: &str, rows: Value, next: &str| {
+            let mut page = json!({"added":[],"modified":[],"removed":[],"has_more":next != "z","next_cursor":next});
+            page[key] = rows;
+            page
+        };
+        let mut pages = vec![page("modified", row(13), "b"), page("removed", row(13), "c"), page("added", row(40), "z")].into_iter();
+        let got = read_changes(Some("a"), "i", 3, Instant::now() + MAX_SYNC_TIME, |_| Ok(pages.next().unwrap())).ok().unwrap();
+        assert_eq!((&got["modified"], &got["removed"], &got["added"][0]["amount_cents"]), (&json!([]), &json!([]), &json!(4000)));
     }
 }

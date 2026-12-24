@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import os
 import re
@@ -14,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
-from moneyhub_oss import engine, fixture, notify, webpush
+from moneyhub_oss import cli, engine, fixture, notify, webpush
 from moneyhub_oss.api import Hub
 from moneyhub_oss.config import Config
 from moneyhub_oss.server import make_server
@@ -116,6 +118,45 @@ class Rfc8291AndVapid(unittest.TestCase):
         for bad in ("", "not base64 !", webpush.b64u(b"\x00" * 31), webpush.b64u(b"\xff" * 32)):
             with self.assertRaises(webpush.PushUnavailable):
                 webpush.public_from_private(bad)
+
+
+class PushKeyCommand(unittest.TestCase):
+    def run_cli(self, *args, **env):
+        out, err = io.StringIO(), io.StringIO()
+        keep = {k: v for k, v in os.environ.items() if not k.startswith("MONEYHUB_")}
+        with mock.patch.dict(os.environ, {**keep, "MONEYHUB_DATA_DIR": self.dir, **env}, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["push-key", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_generate_makes_a_working_key_and_never_a_second_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.dir = str(Path(tmp) / "data")
+            code, out, err = self.run_cli("--generate")
+            self.assertEqual(code, 0, err)
+            lines = dict(ln.split("=", 1) for ln in out.splitlines() if ln and not ln.startswith("#"))
+            self.assertEqual((list(lines), lines["MONEYHUB_NOTIFIER"]), (["MONEYHUB_NOTIFIER", "MONEYHUB_VAPID_KEY"], "webpush"))
+            key = lines["MONEYHUB_VAPID_KEY"]
+            self.assertEqual(notify.public_key(Path(self.dir)), webpush.public_from_private(key))
+            self.assertNotIn(key, err)
+            self.assertIn("plainbook restart", err)
+            for env in ({}, {"MONEYHUB_VAPID_KEY": key}):
+                code, out, err = self.run_cli("--generate", **env)
+                self.assertEqual((code, out), (1, ""), "nothing may be added to the settings file")
+                self.assertIn("STOP: ", err)
+            self.assertEqual(notify.public_key(Path(self.dir)), webpush.public_from_private(key))
+            self.assertEqual(self.run_cli("--write-public", MONEYHUB_VAPID_KEY=key)[0], 0)
+            self.assertNotIn("replaces", err)
+
+    def test_generate_says_what_it_replaces_and_what_went_wrong(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.dir = str(Path(tmp) / "data")
+            self.assertIn("replaces MONEYHUB_NOTIFIER=webhook", self.run_cli("--generate", MONEYHUB_NOTIFIER="webhook")[2])
+            self.dir = str(Path(tmp) / "other")
+            with mock.patch.object(notify, "write_public_key", side_effect=OSError(28, "No space left on device")):
+                code, _, err = self.run_cli("--generate")
+            self.assertEqual(code, 1)
+            self.assertIn("--write-public", err)
 
 
 class Allowlist(unittest.TestCase):
@@ -608,7 +649,7 @@ class PushRoutes(unittest.TestCase):
         (self.cfg.data_dir / notify.PUBLIC_FILE).unlink(missing_ok=True)
         st, body = self.req("GET", "/api/push")
         self.assertEqual((st, body["ready"], body["public_key"]), (200, False, None))
-        self.assertIn("push-key --write-public", body["reason"])
+        self.assertIn("push-key --generate", body["reason"])
         self.assertEqual(self.req("POST", "/api/push/subscribe", {"subscription": self.SUB})[0], 409)
         notify.write_public_key(self.cfg.data_dir, Rfc8291AndVapid.AS_PUBLIC)
         st, body = self.req("GET", "/api/push")

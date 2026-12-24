@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import threading
+import socket
 import unittest
 from datetime import date
 from pathlib import Path
@@ -147,6 +148,15 @@ class RefusalLog(SignedIn):
         self.assertNotIn("private", line)
         self.assertNotIn("https://", line)
         self.assertNotIn("Referer", line)
+
+    def test_a_refused_request_cannot_put_control_codes_in_the_log(self):
+        def ask():
+            with socket.create_connection(("127.0.0.1", self.port), timeout=10) as c:
+                c.sendall(f"POST /api/no\x1b[2Jthing HTTP/1.1\r\nHost: localhost\r\nCookie: {self.cookie}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}".encode())
+                c.recv(4096)
+        line = self.captured(ask)
+        self.assertIn("refused POST /api/no[2Jthing", line)
+        self.assertNotIn("\x1b", line)
 
     def test_a_refused_sign_in_is_logged_too(self):
         line = self.captured(lambda: self.post_json("/api/login", {"Sec-Fetch-Site": "cross-site"}))
@@ -391,6 +401,24 @@ class BruteForce(SignedIn):
         self.srv.app.lockout.reset()
         codes = [self.attempt("wrong")[0] for _ in range(9)]
         self.assertIn(429, codes)
+
+
+class SignInOff(SignedIn):
+    def setUp(self):
+        self.srv.app.cfg.no_auth = True
+        self.addCleanup(setattr, self.srv.app.cfg, "no_auth", False)
+
+    def test_only_direct_local_requests_are_answered(self):
+        for host in ("127.0.0.1:8151", "localhost", "LOCALHOST:8151", "[::1]:8151"):
+            self.assertEqual(self.req("GET", "/api/accounts", headers={"Host": host}, cookie=False)[0], 200, host)
+        refused = [{"Host": h} for h in ("evil.example", "evil.example:8151", "localhost.evil.example", "192.0.2.9:8151", "")]
+        refused.append({"Host": "localhost", "X-Forwarded-For": "192.0.2.1"})
+        for headers in refused:
+            for path in ("/api/accounts", "/logos/0123456789abcdef.png", "/"):
+                self.assertEqual(self.req("GET", path, headers=headers, cookie=False)[0], 403, (headers, path))
+        same = {"Host": "evil.example", "Origin": "http://evil.example", "Content-Type": "application/json"}
+        self.assertEqual(self.req("POST", "/api/goals", "{}", same, cookie=False)[0], 403)
+        self.assertEqual(self.req("GET", "/api/health", headers={"Host": "evil.example"}, cookie=False)[0], 200)
 
 
 if __name__ == "__main__":

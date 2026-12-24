@@ -307,7 +307,7 @@ def status(conn, data_dir: Path) -> dict:
     now = datetime.now(timezone.utc)
     midnight = datetime.combine(datetime.now().astimezone().date(), dtime(0)).astimezone()
     return {"ready": pub is not None, "public_key": pub,
-            "reason": None if pub else "The server has no push key yet: run `plainbook push-key --write-public` once, with MONEYHUB_VAPID_KEY set.",
+            "reason": None if pub else "The server has no push key yet: run `plainbook push-key --generate` and follow its steps.",
             "prefs": prefs(conn), "devices": devices, "last_run": last,
             "queued": conn.execute("SELECT count(*) FROM push_events WHERE state='queued' AND expires_at > ?", (_utc(now),)).fetchone()[0],
             "sent_today": conn.execute("SELECT count(*) FROM push_events WHERE state='sent' AND kind != 'test' AND sent_at >= ?", (_utc(midnight),)).fetchone()[0],

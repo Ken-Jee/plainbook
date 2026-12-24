@@ -70,13 +70,15 @@ pub const ALL_FAILURES: i64 = 20;
 pub const ALL_QUIET_S: i64 = 600;
 pub const ALL_GAP_S: i64 = 5;
 
-fn wait(conn:&Connection,key:&str,now:i64)->i64{let until:Option<String>=conn.query_row("SELECT locked_until FROM login_attempts WHERE ip=?",[key],|r|r.get(0)).unwrap_or(None);until.and_then(|s|epoch(&s)).map_or(0,|t|(t-now).max(0))}
+/// No lock lasts longer. One that seems to was saved while the clock was wrong, and must not keep the owner out.
+const MAX_LOCK_S: i64 = 900;
+fn wait(conn:&Connection,key:&str,now:i64)->i64{let until:Option<String>=conn.query_row("SELECT locked_until FROM login_attempts WHERE ip=?",[key],|r|r.get(0)).unwrap_or(None);until.and_then(|s|epoch(&s)).map(|t|t-now).filter(|left|(0..=MAX_LOCK_S).contains(left)).unwrap_or(0)}
 fn record(conn:&Connection,key:&str,now:i64)->Result<()>{
     let old:Option<(i64,String,String)>=conn.query_row("SELECT failures,first_at,last_at FROM login_attempts WHERE ip=?",[key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok();
     let quiet=if key==ALL{ALL_QUIET_S}else{3600};
     let fresh=old.as_ref().is_none_or(|r|now-epoch(&r.2).unwrap_or(0)>quiet);
     let failures=if fresh{1}else{old.as_ref().map_or(0,|r|r.0).saturating_add(1)};let first=if fresh{stamp(now)?}else{old.map(|r|r.1).unwrap_or_default()};
-    let delay=if key==ALL{(failures>=ALL_FAILURES).then_some(ALL_GAP_S)}else{(failures>=5).then(||30i64.saturating_mul(2i64.saturating_pow((failures-5).min(30)as u32)).min(900))};
+    let delay=if key==ALL{(failures>=ALL_FAILURES).then_some(ALL_GAP_S)}else{(failures>=5).then(||30i64.saturating_mul(2i64.saturating_pow((failures-5).min(30)as u32)).min(MAX_LOCK_S))};
     let locked=delay.map(|d|stamp(now+d)).transpose()?;
     conn.execute("INSERT INTO login_attempts(ip,failures,first_at,last_at,locked_until) VALUES(?,?,?,?,?) ON CONFLICT(ip) DO UPDATE SET failures=excluded.failures,first_at=excluded.first_at,last_at=excluded.last_at,locked_until=excluded.locked_until",params![key,failures,first,stamp(now)?,locked]).map_err(|e|e.to_string())?;Ok(())
 }
@@ -133,6 +135,15 @@ mod tests {
         let salty=hash_with("pw",16384,b"tiny",32);
         assert!(parse(&salty).unwrap_err().contains("salt"));
         assert!(parse("scrypt$1048576$16$1$MDEyMzQ1Njc4OWFiY2RlZg==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap_err().contains("memory"));
+    }
+
+    #[test]
+    fn a_lock_saved_while_the_clock_was_a_year_ahead_does_not_keep_the_owner_out(){
+        let c=store();let t=1_900_000_000;let year=365*86400;
+        for _ in 0..12{fail_at(&c,"192.0.2.1",t+year).unwrap();}
+        assert_eq!(retry_at(&c,"192.0.2.1",t+year),MAX_LOCK_S);
+        assert_eq!(retry_at(&c,"192.0.2.1",t),0);
+        assert!(fail_at(&c,"192.0.2.1",t).unwrap()>0,"the next wrong password locks again");
     }
 
     #[test]

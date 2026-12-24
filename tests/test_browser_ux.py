@@ -123,16 +123,20 @@ class _Server(unittest.TestCase):
         self.assertLess(st, 400, out)
         return out
 
-    def page(self, p, engine="chromium", scheme="light"):
+    def page(self, p, engine="chromium", scheme="light", **context):
         from tests.native_browser_fixture import ensure_native
         ensure_native(type(self))
         b = _launch(p, engine)
-        ctx = b.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True, color_scheme=scheme)
+        ctx = b.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True, color_scheme=scheme, **context)
         page = ctx.new_page()
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text and "interactive-widget" not in m.text else None)
         return b, ctx, page, errors
+
+
+# The chart moves its readout in the next animation frame.
+PAINTED = "() => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))"
 
 
 class _Charts:
@@ -168,7 +172,7 @@ class _Charts:
                 for s in range(1, 5):
                     x = c[k - 1][0] + (c[k][0] - c[k - 1][0]) * s / 4
                     self.touch(page, "move", [(x, c[k][1])]); page.wait_for_timeout(16)
-                seen.append(self.readout(page))
+                page.evaluate(PAINTED); seen.append(self.readout(page))
             y_during = page.evaluate("scrollY")
             self.touch(page, "end", [c[-1]]); page.wait_for_timeout(300)
             self.assertTrue(all(r[0] for r in seen), seen[:2])
@@ -567,6 +571,37 @@ class FileUploadUI(_Server):
             self.assertEqual(errors, [])
             b.close()
 
+    def test_the_dashboard_says_when_backups_have_stopped(self):
+        import json
+
+        state = Path(self.srv.app.hub.cfg.data_dir) / "schedule.json"
+        before = state.read_bytes() if state.exists() else None
+        state.write_text(json.dumps({"jobs": {"backup": {"at": "2030-06-15T03:00:00+00:00", "state": "failed", "ok_at": "2020-06-10T03:00:00+00:00",
+                                                          "error": "RuntimeError: No space left on device (os error 28)"}}}))
+        try:
+            with sync_playwright() as p:
+                b, ctx, page, errors = self.page(p)
+                page.goto(self.base + "/#/dashboard")
+                text = page.wait_for_selector("#view [data-backup-warning]").inner_text()
+                self.assertIn("last backed up", text)
+                self.assertIn("The last try failed: No space left on device", text)
+                path = "/home/someone/" + "HouseholdPapersAndReceipts2030/" * 3 + "receipts"
+                row = json.loads(state.read_text())
+                row["jobs"]["backup"]["error"] = f"RuntimeError: symlink refused: {path}"
+                state.write_text(json.dumps(row))
+                page.set_viewport_size({"width": 320, "height": 640})
+                page.reload()
+                banner = page.wait_for_selector("#view [data-backup-warning]")
+                self.assertTrue(banner.evaluate("""b => { const r = document.createRange(); r.selectNodeContents(b);
+                    const box = b.getBoundingClientRect(); return [...r.getClientRects()].every(x => x.left >= box.left && x.right <= box.right + 0.5 && x.right <= innerWidth); }"""),
+                    "the whole path can be read on a small phone")
+                page.goto(self.base + "/#/networth")
+                page.wait_for_selector("#view [data-backup-warning]", state="detached")
+                self.assertEqual(errors, [])
+                b.close()
+        finally:
+            state.write_bytes(before) if before is not None else state.unlink()
+
     def test_upload_a_bank_file_and_pick_a_layout(self):
         banks = Path(__file__).parent / "data" / "banks"
         import json
@@ -722,7 +757,9 @@ class _InkAndPaper:
         meta: document.querySelector('meta[name=theme-color]').content })"""
 
     def home(self, page, q=""):
-        page.goto("about:blank"); page.goto(self.base + "/" + q + "#/dashboard"); page.wait_for_selector(".hero"); page.wait_for_timeout(500)
+        page.goto("about:blank"); page.goto(self.base + "/" + q + "#/dashboard"); page.wait_for_selector(".hero")
+        page.wait_for_timeout(300)  # WebKit's first page of a run starts the page's slide-in late: measure after it
+        page.wait_for_function("() => document.getAnimations().every((a) => a.playState === 'finished' || a.effect.getComputedTiming().endTime === Infinity)")
         return page.evaluate(self.STATE), page.evaluate(self.BOXES)
 
     def test_ink_and_paper_only(self):

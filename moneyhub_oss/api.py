@@ -10,7 +10,7 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import bills as billsmod, catbars, connections as conns, engine, entries as entriesmod, folders as foldersmod, hubdb, notify, paysuggest, periods as periodsmod, planner as plannermod, plugins as pluginmod, statements, syncer, trials as trialsmod, webpush
+from . import backup, bills as billsmod, catbars, connections as conns, engine, entries as entriesmod, folders as foldersmod, hubdb, notify, paysuggest, periods as periodsmod, planner as plannermod, plugins as pluginmod, search as searchmod, statements, syncer, trials as trialsmod, webpush
 from .agents import audit as agent_audit, scopes as agent_scopes, tokens as agent_tokens
 from .config import Config
 from .receipts import categorize as rcat, match as rmatch, store as rstore, upload as rupload
@@ -367,10 +367,12 @@ class Hub:
                 "stale": stale_h is None or stale_h > self.cfg.stale_hours, "sync_ok": s.get("last_sync_ok"),
                 "error": s.get("error_code"), "institution": s.get("institution"), "transactions": s.get("transactions"),
                 "currency_excluded_count": len(self.money.currency_exclusions()),
+                "unusable_count": self.money.unusable_count(),
                 "today": _today().isoformat(),
                 "categories": tax.as_list(), "roles": [{"id": r, "label": ROLE_LABEL[r]} for r in ROLES],
                 "sync": syncer.state(self.hub), "checks_ok": last.get("ok"), "checks_at": last.get("at"),
-                "receipts": bool(self.cfg.receipts)}
+                "receipts": bool(self.cfg.receipts),
+                "backup": backup.health(self.cfg.data_dir)}
 
     def home(self, q: dict | None = None) -> dict:
         q = q or {}
@@ -484,7 +486,7 @@ class Hub:
         last = len(total) - 1
         return [{"date": l, "cents": c, "partial": i < last} for i, (l, c) in enumerate(zip(labels or [], total))]
 
-    def _filter(self, items: list[dict], q: dict, tax) -> list[dict]:
+    def _filter(self, items: list[dict], q: dict, tax, names: dict) -> list[dict]:
         text = (q.get("q") or "").strip().lower()
         cat = q.get("category")
         if cat:
@@ -514,17 +516,12 @@ class Hub:
         if q.get("unconfirmed") == "1":
             items = [t for t in items if not t.get("confirmed")]
         if text:
-            amt = None
-            try:
-                amt = int(round(float(text.replace("$", "").replace(",", "")) * 100))
-            except ValueError:
-                pass
+            find = searchmod.Search(text)
 
             def hit(t):
-                if amt is not None and abs(t["amount_cents"]) == amt:
-                    return True
-                hay = f"{t['merchant']} {t.get('name') or ''} {t.get('merchant_name') or ''} {tax.path(t['category'])} {t.get('note') or ''}".lower()
-                return text in hay
+                account = names.get(t["account_id"]) or ("Your entries" if t["account_id"] == entriesmod.ENTRY_ACCOUNT else "")
+                hay = f"{t['merchant']} {t.get('name') or ''} {t.get('merchant_name') or ''} {tax.path(t['category'])} {t.get('note') or ''} {' '.join(t.get('tags') or [])}\n{account}".lower()
+                return find.hit(t["date"], t["amount_cents"], hay)
             items = [t for t in items if hit(t)]
         return items
 
@@ -534,12 +531,12 @@ class Hub:
         if q.get("folder"):
             ids = set(d["folders"]["membership"][self._folder(d, q["folder"], viewer)["id"]])
             items = [t for t in items if t["transaction_id"] in ids]
-        items = self._filter(items, q, d["tax"])
+        names = {a["account_id"]: a["name"] for a in d["accounts"]}
+        items = self._filter(items, q, d["tax"], names)
         total = len(items)
         offset = max(0, _qint(q, "offset", 0))
         limit = min(500, max(1, _qint(q, "limit", 100)))
         page = items[offset:offset + limit]
-        names = {a["account_id"]: a["name"] for a in d["accounts"]}
         filtered = any(q.get(k) for k in FILTER_KEYS)
         months_on, days_on = {t["date"][:7] for t in page}, {t["date"][:10] for t in page}
         months, days = {}, {}
@@ -1864,7 +1861,9 @@ class Hub:
             model = m["source"] == "model"
             guess = {"action": "confirm", "category": m["category"], "label": tax.label(m["category"]), "path": tax.path(m["category"]),
                      "confidence": meta.get("confidence") if model else None, "source": "model" if model else m["source"]}
-            options = [{"action": "confirm", "category": m["category"], "label": f"Yes, {tax.label(m['category'])}"}]
+            unsorted = m["category"] == "other"
+            options = [{"action": "category", "category": None, "label": "Choose a category"} if unsorted
+                       else {"action": "confirm", "category": m["category"], "label": f"Yes, {tax.label(m['category'])}"}]
             if m["plaid"] != m["category"]:
                 options.append({"action": "category", "category": m["plaid"], "label": tax.label(m["plaid"]), "basis": "the bank's category"})
             like = _like(similar, key)
@@ -1875,7 +1874,7 @@ class Hub:
                           "reason": meta.get("reason"), "source": m["source"],
                           "impact_cents": m["abs"], "impact_basis": f"{m['count']} unconfirmed charge{'s' if m['count'] != 1 else ''}, all time",
                           "guess": guess, "options": options[:3],
-                          "question": f"Is {m['merchant']} {tax.label(m['category'])}?" if meta.get("what") else f"What is {m['merchant']}?"})
+                          "question": f"Is {m['merchant']} {tax.label(m['category'])}?" if meta.get("what") and not unsorted else f"What is {m['merchant']}?"})
         for s in d["bills"]["unlisted_series"]:
             if f"series:{s['series_key']}" in marks or s.get("status") in ("keep", "cancelled", "notbill"):
                 continue
@@ -2741,7 +2740,7 @@ class Hub:
         if not self.cfg.receipts:
             raise ApiError(404, "not found")
         action = _str(body, "action", 20)
-        m = re.fullmatch(r"(\d{1,12})(?::([A-Za-z0-9_\-]{1,250}))?", _str(body, "id", 300) or "")
+        m = re.fullmatch(r"(\d{1,12})(?::(.{1,250}))?", _str(body, "id", 300) or "")
         if not m:
             raise ApiError(404, "no such receipt")
         rid, tid = int(m.group(1)), m.group(2)
@@ -3054,7 +3053,8 @@ class Hub:
             hist = [] if a.get("currency_excluded") else engine.daily_balances(a.get("current_cents") or 0, own, as_of, 90, credit=a["type"] == "credit")
             out.append({**a, "history": [{"date": h[0], "cents": h[1]} for h in hist], "txn_count": len(own)})
         return {"accounts": out, "utilization": engine.utilization(d["accounts"]),
-                "net_worth": engine.net_worth(d["accounts"]), "manual_assets": [], "manual_debts": [],
+                "net_worth": engine.net_worth(d["accounts"]), "net_worth_history": self._net_worth_history(d["accounts"], txns, as_of, 90),
+                "manual_assets": [], "manual_debts": [],
                 "manual_history": [], "valuation_snapshots": [], "reconcile": {"ok": d["reconcile"]["ok"]}}
 
     def account(self, aid: str) -> dict:
@@ -3289,10 +3289,13 @@ class Hub:
 
     def receipts(self, q: dict) -> dict:
         limit = min(200, max(1, _qint(q, "limit", 50)))
+        before = _qint(q, "before", 0)
         out = hubdb.rows(self.hub, "SELECT r.id, r.status, r.source, r.store, r.purchased_at, r.total_cents, r.created_at, r.updated_at, r.duplicate_of, "
                                    "coalesce(r.item_count, (SELECT count(*) FROM receipt_items i WHERE i.receipt_id=r.id)) AS item_count, "
                                    "(SELECT count(*) FROM receipt_files f WHERE f.receipt_id=r.id) AS photos "
-                                   "FROM receipts r WHERE r.status != 'deleted' ORDER BY r.id DESC LIMIT ?", (limit,))
+                                   "FROM receipts r WHERE r.status != 'deleted' AND (? <= 0 OR r.id < ?) ORDER BY r.id DESC LIMIT ?",
+                          (before, before, limit + 1))
+        more, out = len(out) > limit, out[:limit]
         rank = {"linked": 3, "pending_hint": 2, "asked": 1}
         best: dict[int, str] = {}
         for ln in hubdb.rows(self.hub, "SELECT receipt_id, state FROM receipt_links WHERE state != 'rejected'"):
@@ -3300,7 +3303,13 @@ class Hub:
                 best[ln["receipt_id"]] = ln["state"]
         for r in out:
             r["link_state"] = best.get(r["id"])
-        return {"items": out, "count": len(out)}
+        # Totals over every receipt, not only the rows on this page.
+        to_check = self.hub.execute("SELECT count(*) FROM receipts WHERE status IN ('asked','needs_look')").fetchone()[0]
+        marks = ",".join("?" * len(rmatch.COUNTING))
+        months = {r["month"]: {"count": r["n"], "cents": r["cents"]} for r in hubdb.rows(
+            self.hub, "SELECT substr(purchased_at,1,7) AS month, count(*) AS n, coalesce(sum(total_cents),0) AS cents "
+                      f"FROM receipts WHERE coalesce(purchased_at,'')!='' AND status IN ({marks}) GROUP BY 1 ORDER BY 1 DESC", rmatch.COUNTING)}
+        return {"items": out, "count": len(out), "next_before": out[-1]["id"] if more else None, "to_check": to_check, "months": months}
 
     def receipt(self, rid: int) -> dict:
         row = self.hub.execute("SELECT * FROM receipts WHERE id=?", (rid,)).fetchone()

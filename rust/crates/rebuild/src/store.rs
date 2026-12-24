@@ -11,7 +11,8 @@ pub fn rows<P: Params>(conn: &Connection, sql: &str, params: P) -> Result<Vec<Va
 pub fn rows_then<P: Params>(conn: &Connection, sql: &str, params: P, then: &[&str]) -> Result<Vec<Value>, Error> {
     let mut st = conn.prepare_cached(sql)?;
     let names: Vec<String> = st.column_names().into_iter().map(str::to_string).collect();
-    let mut template = Obj::with_capacity(names.len() + then.len() + 4);
+    // Every row is a copy of this: one more field than fits doubles the size of them all.
+    let mut template = Obj::with_capacity(names.len() + then.len());
     for n in &names {
         template.insert(n.clone(), Value::Null);
     }
@@ -65,6 +66,28 @@ pub fn balance_order(conn: &Connection) -> rusqlite::Result<&'static str> {
     } else {
         "fetched_at DESC"
     })
+}
+
+/// The largest amount or balance shown: $100 billion. Bigger ones are bank or file mistakes, and
+/// adding them up would overflow every total.
+pub const MAX_CENTS: i64 = 10_000_000_000_000;
+
+/// Transactions with a real date and a believable amount. One bad row must not stop every page, so
+/// readers leave the others out and `unusable` counts them.
+pub const USABLE: &str = "(amount_cents BETWEEN -10000000000000 AND 10000000000000 AND date>='1900-01-01' AND date(date) IS date)";
+
+pub fn unusable(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(&format!("SELECT count(*) FROM transactions WHERE NOT {USABLE}"), [], |r| r.get(0))
+}
+
+/// Blanks a balance too large to add up; the account then shows its balance as unavailable.
+pub fn blank_huge(account: &mut Obj) {
+    let huge = |v: &Value| v.as_i64().is_some_and(|c| c.unsigned_abs() > MAX_CENTS as u64);
+    for key in ["current_cents", "available_cents", "limit_cents"] {
+        if account.get(key).is_some_and(huge) {
+            account.insert(key.into(), Value::Null);
+        }
+    }
 }
 
 pub fn has_col(conn: &Connection, table: &str, col: &str) -> Result<bool, Error> {

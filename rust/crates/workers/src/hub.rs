@@ -54,7 +54,7 @@ impl Hub {
 
     pub fn view_on(&self, money: &Connection) -> Result<Arc<View>, PyErr> {
         let stores = rebuild::Stores { money, hub: &self.hub };
-        let data = rebuild::rebuild_value(&stores, today()?, true)?;
+        let data = rebuild::rebuild_shared(&stores, today()?, true)?;
         Ok(Arc::new(View::from_value(data, &self.hub).map_err(|e| PyErr("ValueError", e))?))
     }
 

@@ -1,21 +1,49 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, alphabet, engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig, general_purpose::STANDARD}};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 use views::py::Get;
+/// Reads a token that was cut short, too.
+const STANDARD_NO_PAD_LOOSE: GeneralPurpose = GeneralPurpose::new(&alphabet::STANDARD, GeneralPurposeConfig::new()
+    .with_decode_allow_trailing_bits(true).with_decode_padding_mode(DecodePaddingMode::Indifferent));
 #[derive(Debug)]
 pub enum Error {
     Refused(String),
     Network(String),
+    /// The request never reached the other side: no name, no connection or no secure one.
+    NotSent(String),
     Plaid {
         status: u16,
         info: Value,
         path: String,
     },
+    /// SimpleFIN answered with a status that isn't 200.
+    SimpleFin(u16),
+    /// SimpleFIN could not be reached or read, in words for people.
+    Bridge(&'static str),
+    /// Another request today would be more than SimpleFIN allows. False when the clock can't tell.
+    Limit(bool),
+}
+const UNREADABLE: &str = "SimpleFIN sent an answer that can't be read. Try again later.";
+const NO_ANSWER: &str = "SimpleFIN did not answer. Check the internet connection, or wait for the next sync.";
+/// What a failed request means when it went to SimpleFIN.
+fn bridge(error: Error) -> Error {
+    match error {
+        Error::Network(what) if what.contains("could not be read") => Error::Bridge(UNREADABLE),
+        Error::Network(_) => Error::Bridge(NO_ANSWER),
+        Error::NotSent(_) => Error::NotSent(NO_ANSWER.into()),
+        Error::Refused(_) => Error::Bridge("SimpleFIN pointed to another address, so Plainbook stopped. Try again later, or connect SimpleFIN again."),
+        other => other,
+    }
 }
 impl Error {
     pub fn code(&self) -> &str {
         match self {
+            Self::SimpleFin(401) => "SIMPLEFIN_401",
+            Self::SimpleFin(402) => "SIMPLEFIN_402",
+            Self::SimpleFin(403) => "SIMPLEFIN_403",
+            Self::SimpleFin(429) => "SIMPLEFIN_429",
+            Self::Limit(_) => "SIMPLEFIN_LIMIT",
             Self::Plaid { info, .. } => info
                 .at("error_code")
                 .as_str()
@@ -28,10 +56,19 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(s) | Self::Network(s) => f.write_str(s),
+            Self::Refused(s) | Self::Network(s) | Self::NotSent(s) => f.write_str(s),
+            Self::Bridge(s) => f.write_str(s),
+            Self::Limit(true) => f.write_str("SimpleFIN allows 24 requests a day, and Plainbook sent them in the last 24 hours. It tries again later."),
+            Self::Limit(false) => f.write_str("This computer's clock jumped, so Plainbook can't tell how many of SimpleFIN's 24 requests a day are left. \
+                Check the clock. Plainbook tries again within a day."),
             Self::Plaid { status, info, path } => {
                 write!(f, "Plaid {path} {status}: {}", info.s("error_code"))
             }
+            Self::SimpleFin(402) => f.write_str("SimpleFIN needs a payment before it sends more bank data. Check your SimpleFIN account."),
+            Self::SimpleFin(401 | 403) => f.write_str("SimpleFIN refused the saved connection. Connect SimpleFIN again."),
+            Self::SimpleFin(429) => f.write_str("SimpleFIN was asked too often today. Try again tomorrow."),
+            Self::SimpleFin(500..) => f.write_str("SimpleFIN isn't working right now. Try again later."),
+            Self::SimpleFin(status) => write!(f, "SimpleFIN did not accept the request ({status}). Try again later."),
         }
     }
 }
@@ -251,6 +288,18 @@ pub fn public_agent(config: ureq::config::Config, loopback: bool) -> ureq::Agent
     )
 }
 
+/// Whether a request failed before it was out.
+fn unsent(error: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match error {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Tls(_) | ureq::Error::Rustls(_)
+        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
+        // rustls reports a certificate it does not trust as invalid data.
+        ureq::Error::Io(e) => matches!(e.kind(), ConnectionRefused | HostUnreachable | NetworkUnreachable | NetworkDown | AddrNotAvailable | InvalidData),
+        _ => false,
+    }
+}
+
 pub fn send(
     method: &str,
     url: &str,
@@ -282,7 +331,7 @@ pub fn send(
         request.send(body.unwrap_or(&[]))
     };
     let mut response =
-        response.map_err(|_| Error::Network(format!("{method}: network request failed")))?;
+        response.map_err(|e| (if unsent(&e) { Error::NotSent } else { Error::Network })(format!("{method}: network request failed")))?;
     let status = response.status().as_u16();
     if (300..400).contains(&status) {
         return Err(refused("redirects are refused"));
@@ -315,7 +364,8 @@ pub fn plaid_post(
             ("PLAID-SECRET", secret),
         ],
     )?;
-    let payload = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    let mut payload = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    mask_answer(&mut payload, &[client.to_owned(), secret.to_owned()]);
     if status != 200 {
         let mut info = json!({});
         for key in [
@@ -423,11 +473,9 @@ pub fn simplefin_claim(url: &str) -> Result<String> {
             "the SimpleFIN setup token must be redeemed over https",
         ));
     }
-    let (status, body) = send("POST", url, Some(b""), &[("Content-Length", "0")])?;
+    let (status, body) = send("POST", url, Some(b""), &[("Content-Length", "0")]).map_err(bridge)?;
     if status != 200 {
-        return Err(Error::Network(format!(
-            "SimpleFIN claim: the bridge answered {status}"
-        )));
+        return Err(Error::Bridge("SimpleFIN did not accept the setup token. It works once: make a new one and connect again."));
     }
     let access = String::from_utf8_lossy(&body).trim().to_string();
     simplefin_parts(&access)?;
@@ -455,23 +503,85 @@ pub fn simplefin_get(access: &str, path: &str, params: &[(&str, String)]) -> Res
             ("Accept", "application/json"),
             ("Authorization", &format!("Basic {auth}")),
         ],
-    )?;
+    ).map_err(bridge)?;
     if status != 200 {
-        return Err(Error::Network(format!(
-            "SimpleFIN {path}: the bridge answered {status}"
-        )));
+        return Err(Error::SimpleFin(status));
     }
-    let value = serde_json::from_slice::<Value>(&body)
-        .map_err(|_| Error::Network(format!("SimpleFIN {path}: the bridge did not answer JSON")))?;
-    if !value.is_object() {
-        return Err(Error::Network(format!(
-            "SimpleFIN {path}: the bridge did not answer a JSON object"
-        )));
-    }
+    let mut value = serde_json::from_slice::<Value>(&body).ok().filter(Value::is_object).ok_or(Error::Bridge(UNREADABLE))?;
+    mask_answer(&mut value, &simplefin_secrets(access));
     Ok(value)
 }
+/// The access URL and the parts of it that open the bank data, as a message could show them.
+pub fn simplefin_secrets(access: &str) -> Vec<String> {
+    let Ok((_, auth)) = simplefin_parts(access) else { return vec![access.to_owned()] };
+    let raw = access.split_once("://").and_then(|(_, rest)| rest.split('/').next()?.rsplit_once('@')).map_or("", |(user, _)| user);
+    let plain = STANDARD.decode(&auth).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let mut known = vec![access.trim_end_matches('/').to_owned(), auth.trim_end_matches('=').to_owned()];
+    for pair in [raw, plain.as_str()] {
+        known.push(pair.to_owned());
+        if let Some((user, password)) = pair.split_once(':') {
+            // A short user name like "demo" is also an ordinary word, in names and in account IDs.
+            known.extend([(user, 16), (password, 6)].into_iter().filter(|(s, least)| s.len() >= *least).map(|(s, _)| s.to_owned()));
+        }
+    }
+    known
+}
+/// Text from outside without passwords: the known ones, any in a web address, and Basic or Bearer headers.
+/// Everything else stays as it is, so this is safe for names and descriptions too.
+fn mask(raw: &str, known: Option<&Regex>) -> String {
+    static RULES: LazyLock<[Regex; 4]> = LazyLock::new(|| [
+        r#"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#"'<>]*@"#,
+        r#"(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:basic|bearer)\s+)[^\s"',;]+"#,
+        r"(?i)\b(basic\s+)([a-z0-9+/_-]{4,}=*)",
+        r"(?i)\b(bearer\s+)([a-z0-9._~+/-]{8,}=*)",
+    ].map(|rule| Regex::new(rule).unwrap()));
+    let mut text = known.map_or_else(|| raw.to_owned(), |known| known.replace_all(raw, "[REDACTED]").into_owned());
+    let [address, header, basic, bearer] = &*RULES;
+    text = address.replace_all(&text, "${1}[REDACTED]@").into_owned();
+    text = header.replace_all(&text, "${1}[REDACTED]").into_owned();
+    // "Basic Checking" is an account; "Basic dXNlcjpwYXNz" hides a user and password.
+    text = basic.replace_all(&text, |c: &regex::Captures| {
+        let token = c[2].trim_end_matches('=').replace('-', "+").replace('_', "/");
+        let token = &token[..token.len() - usize::from(token.len() % 4 == 1)];
+        let hidden = STANDARD_NO_PAD_LOOSE.decode(token).is_ok_and(|b| b.contains(&b':') && b.iter().all(|c| (32..127).contains(c)));
+        if hidden { format!("{}[REDACTED]", &c[1]) } else { c[0].to_owned() }
+    }).into_owned();
+    bearer.replace_all(&text, |c: &regex::Captures| {
+        if c[2].bytes().any(|b| b.is_ascii_digit()) { format!("{}[REDACTED]", &c[1]) } else { c[0].to_owned() }
+    }).into_owned()
+}
+/// Finds the known passwords in any letter case, the longest first.
+fn known_rule(known: &[String]) -> Option<Regex> {
+    let mut known: Vec<_> = known.iter().filter(|s| !s.is_empty()).collect();
+    known.sort_by_key(|s| (std::cmp::Reverse(s.chars().count()), *s));
+    let rule = known.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
+    (!known.is_empty()).then(|| Regex::new(&format!("(?i){rule}")).unwrap())
+}
+/// `mask` on every text in a bank's answer, before anything reads it. A password can go on over a line break;
+/// only then the lines are joined.
+fn mask_answer(value: &mut Value, known: &[String]) {
+    static BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]*[\r\n]+[ \t]*").unwrap());
+    fn walk(value: &mut Value, known: Option<&Regex>) {
+        match value {
+            Value::String(s) => {
+                let (mut shown, line) = (mask(s, known), BREAK.replace_all(s, ""));
+                if line != *s {
+                    let joined = mask(&line, known);
+                    if joined != line && joined != BREAK.replace_all(&shown, "") {
+                        shown = joined;
+                    }
+                }
+                *s = shown;
+            }
+            Value::Array(rows) => rows.iter_mut().for_each(|v| walk(v, known)),
+            Value::Object(o) => o.values_mut().for_each(|v| walk(v, known)),
+            _ => {}
+        }
+    }
+    walk(value, known_rule(known).as_ref());
+}
 pub fn redact(raw: &str, known: &[&str]) -> String {
-    let mut text = raw.to_string();
+    let mut text = mask(raw, None);
     let mut known = known.to_vec();
     known.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for secret in known.into_iter().filter(|s| s.len() >= 6) {
@@ -518,6 +628,40 @@ pub fn redact(raw: &str, known: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_never_gets_through_but_ordinary_names_do() {
+        let secrets = simplefin_secrets("https://demo:p%40ssword-9@bridge.example/simplefin");
+        let known = known_rule(&secrets);
+        let known = known.as_ref();
+        let auth = STANDARD.encode("someone:else");
+        for (raw, shown) in [
+            ("cannot read https://demo:p%40ssword-9@bridge.example/simplefin/accounts".to_owned(), "cannot read [REDACTED]/accounts".to_owned()),
+            ("refused p@ssword-9".into(), "refused [REDACTED]".into()),
+            ("refused P@SSWORD-9".into(), "refused [REDACTED]".into()),
+            ("see ftp://me:pw-1@x.example/a now".into(), "see ftp://[REDACTED]@x.example/a now".into()),
+            (format!("Authorization: Basic {auth}"), "Authorization: Basic [REDACTED]".into()),
+            (format!("sent basic {auth}"), "sent basic [REDACTED]".into()),
+            (format!("sent Basic {}", &auth[..13]), "sent Basic [REDACTED]".into()),
+            ("Bearer abc123def456".into(), "Bearer [REDACTED]".into()),
+        ] {
+            assert_eq!(mask(&raw, known), shown);
+        }
+        for name in ["Basic Checking", "BASIC FITNESS 12345678", "BEARER BONDS FUND", "PRE-AUTHORIZATION: HOTEL", "demo savings", "shop@example.com", "https://example.com/@shop", "AMZN*12345678901"] {
+            assert_eq!(mask(name, known), name);
+        }
+    }
+
+    #[test]
+    fn a_password_over_two_lines_is_hidden_and_other_lines_stay() {
+        let secrets = simplefin_secrets("https://demo:p%40ssword-9@bridge.example/simplefin");
+        for (raw, shown) in [("refused p@ss\r\n  word-9 today", "refused [REDACTED] today"), ("see https://me:pw\n-1@x.example/a", "see https://[REDACTED]@x.example/a"),
+            ("first p@ssword-9\nsecond", "first [REDACTED]\nsecond"), ("Bean Cafe\n12 Main St", "Bean Cafe\n12 Main St")] {
+            let mut value = json!({"msg": raw});
+            mask_answer(&mut value, &secrets);
+            assert_eq!(value["msg"], shown);
+        }
+    }
 
     #[test]
     fn loopback_stand_ins_need_a_debug_build_or_the_test_flag() {

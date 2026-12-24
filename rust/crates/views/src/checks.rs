@@ -326,7 +326,12 @@ pub fn checks_value(ctx: &Ctx, v: &View) -> Res {
         let cat = m.t.s("category");
         let guess = json!({"action": "confirm", "category": m.t.at("category"), "label": tax.label(cat), "path": tax.path(cat),
             "confidence": if model { mget("confidence") } else { Value::Null }, "source": if model { Value::from("model") } else { source.clone() }});
-        let mut options = vec![json!({"action": "confirm", "category": m.t.at("category"), "label": format!("Yes, {}", tax.label(cat))})];
+        let unsorted = cat == "other";
+        let mut options = vec![if unsorted {
+            json!({"action": "category", "category": null, "label": "Choose a category"})
+        } else {
+            json!({"action": "confirm", "category": m.t.at("category"), "label": format!("Yes, {}", tax.label(cat))})
+        }];
         if m.plaid != cat {
             options.push(json!({"action": "category", "category": m.plaid, "label": tax.label(&m.plaid), "basis": "the bank's category"}));
         }
@@ -339,7 +344,7 @@ pub fn checks_value(ctx: &Ctx, v: &View) -> Res {
         }
         options.truncate(3);
         let merchant = m.t.at("merchant");
-        let question = if truthy(&mget("what")) {
+        let question = if truthy(&mget("what")) && !unsorted {
             format!("Is {} {}?", fstr(merchant), tax.label(cat))
         } else {
             format!("What is {}?", fstr(merchant))

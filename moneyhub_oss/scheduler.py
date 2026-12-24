@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from .backup import BUSY
+
 STATE = "schedule.json"
 TICK_S = 30.0
 
@@ -46,9 +48,23 @@ def _at(state: dict, name: str) -> float | None:
         return None
 
 
+def _past(raw, now: float) -> str | None:
+    """A saved time, unless it is from the future: that was saved while the clock was wrong."""
+    try:
+        return raw if raw and datetime.fromisoformat(raw).timestamp() <= now + 86400 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def due(job: Job, state: dict, now: float) -> bool:
     last = _at(state, job.name)
-    return last is None or now - last >= job.every
+    every = job.every
+    row = state.get("jobs", {}).get(job.name) or {}
+    if job.name == "backup" and row.get("state") == "failed":
+        # A backup that failed must not wait for tomorrow. One that met a running sync or import tries again in a minute.
+        every = min(every, 60 if BUSY in (row.get("error") or "") else 3600)
+    # A time far in the future comes from a clock that was wrong. Waiting for it could take years.
+    return last is None or abs(now - last) >= every
 
 
 def run_due(jobs: list[Job], data_dir: Path, *, now: float | None = None, dry_run: bool = False, state_file: str = STATE) -> dict:
@@ -66,14 +82,21 @@ def run_due(jobs: list[Job], data_dir: Path, *, now: float | None = None, dry_ru
             out[job.name] = {"state": "due"}
             continue
         started = time.time()
+        at = datetime.fromtimestamp(stamp, timezone.utc).replace(microsecond=0).isoformat()
+        if job.name == "backup" and state["jobs"].get(job.name):
+            # Saved before it runs: a worker that dies in the backup still tried it.
+            state["jobs"][job.name]["started"] = at
+            _save(path, state)
         try:
             out[job.name] = {"state": "ok", **(job.run() or {})}
         except Exception as e:
             out[job.name] = {"state": "failed", "error": f"{type(e).__name__}: {str(e)[:140]}"}
         out[job.name]["seconds"] = round(time.time() - started, 3)
-        state.setdefault("jobs", {})[job.name] = {
-            "at": datetime.fromtimestamp(stamp, timezone.utc).replace(microsecond=0).isoformat(),
-            "state": out[job.name]["state"], "error": out[job.name].get("error")}
+        ok, last = out[job.name]["state"] == "ok", state["jobs"].get(job.name) or {}
+        ok_at = at if ok else _past(last.get("ok_at"), stamp)
+        # The first of the tries that failed since the last good one.
+        since = None if ok else _past(last.get("since"), stamp) or (_past(last.get("at"), stamp) if last.get("state") == "failed" else None) or at
+        state["jobs"][job.name] = {"at": at, "state": out[job.name]["state"], "error": out[job.name].get("error"), "ok_at": ok_at, "since": since}
         _save(path, state)
     return out
 

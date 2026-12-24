@@ -10,6 +10,7 @@ import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..source import MAX_CENTS
 from . import presets
 from . import store
 from . import SourceNotConfigured
@@ -24,7 +25,6 @@ CURRENCY_NAME = "MONEYHUB_IMPORT_CURRENCY"
 ENV = "file"
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 20000
-MAX_CENTS = 2 ** 63 - 1
 FIELDS = ("date", "amount", "description")
 DEFAULT_MAP = {"date": "date", "amount": "amount", "description": "description"}
 _TAG = re.compile(r"<([A-Za-z0-9.]+)>([^<\r\n]*)")
@@ -81,9 +81,11 @@ def parse_amount(raw, decimal: str = ".") -> int | None:
 
 def parse_day(raw, fmt: str):
     try:
-        return datetime.strptime(str(raw or "").strip(), fmt).date()
+        day = datetime.strptime(str(raw or "").strip(), fmt).date()
     except ValueError:
         return None
+    # Two-digit years read with a four-digit format land in the first century.
+    return day if day.year >= 1900 else None
 
 
 def _declares_1252(data: bytes) -> bool:
@@ -107,7 +109,7 @@ def read_statement(path: Path) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except (FileNotFoundError, NotADirectoryError):
-        raise SourceNotConfigured("file: the import file does not exist") from None
+        raise SourceNotConfigured(f"file: the import file {path} does not exist") from None
     except OSError as e:
         if e.errno == errno.ELOOP:
             raise SourceError("file: the import file is a symlink") from None
@@ -178,8 +180,11 @@ def _stored_nickname(st, bank, account):
         original = key if item_id_for(bank, key) == item else name
         if original and folded(original) == folded(account) and item_id_for(bank, original) == item:
             matches.append(original)
+    if account in matches:
+        return account
     if len(matches) > 1:
-        raise SourceError("file: this nickname matches more than one account. Check the old statements before importing more.")
+        raise SourceError("file: this nickname matches more than one account. Type one of these exactly: "
+                          + ", ".join(f"“{name}”" for name in sorted(matches)) + ".")
     return matches[0] if matches else account
 
 

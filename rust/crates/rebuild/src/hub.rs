@@ -25,8 +25,8 @@ fn transactions(money: &Connection) -> Result<Vec<Value>, Error> {
     let sql = format!(
         "SELECT transaction_id, account_id, date, authorized_date, -amount_cents AS amount_cents, currency, name, merchant_name, pending, \
          pending_transaction_id, category_primary, category_detailed, payment_channel, updated_at, {} FROM transactions \
-         ORDER BY date DESC, transaction_id",
-        logo.join(", ")
+         WHERE {} ORDER BY date DESC, transaction_id",
+        logo.join(", "), crate::store::USABLE
     );
     rows_then(money, &sql, [], &engine::OVERLAY_KEYS)
 }
@@ -81,7 +81,9 @@ fn accounts(money: &Connection) -> Result<Vec<Value>, Error> {
          LEFT JOIN items i ON i.item_id = a.item_id LEFT JOIN balances b ON b.account_id = a.account_id \
          AND b.fetched_at = (SELECT fetched_at FROM balances WHERE account_id = a.account_id ORDER BY {order} LIMIT 1) ORDER BY a.type, a.subtype, a.name"
     );
-    rows(money, &sql, [])
+    let mut accounts = rows(money, &sql, [])?;
+    accounts.iter_mut().for_each(|a| crate::store::blank_huge(py::obj_mut(a)));
+    Ok(accounts)
 }
 
 fn sync_status(money: &Connection) -> Result<Value, Error> {
@@ -89,12 +91,16 @@ fn sync_status(money: &Connection) -> Result<Value, Error> {
                             FROM items ORDER BY last_sync_at DESC LIMIT 1", [])?.into_iter().next();
     let last_ok = money.query_row("SELECT MAX(finished_at) FROM sync_runs WHERE ok=1", [], |r| Ok(crate::store::cell(r.get_ref(0)?)))?;
     let counts: i64 = money.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?;
+    // The bank synced last can be fine while another one needs a sign-in.
+    let other = rows(money, "SELECT coalesce(item_error_code, last_error_code) AS code FROM items \
+                             WHERE item_error_code IS NOT NULL OR last_sync_ok=0 ORDER BY last_sync_at DESC LIMIT 1", [])?.into_iter().next();
+    let other = other.map_or(Value::Null, |i| i.at("code").clone());
     Ok(match item {
         Some(i) => json!({
             "institution": i.at("institution_name"), "last_sync_at": i.at("last_sync_at"),
             "last_sync_ok": if i.at("last_sync_ok").is_null() { Value::Null } else { json!(i.t("last_sync_ok")) },
             "last_ok_at": last_ok,
-            "error_code": if i.t("last_error_code") { i.at("last_error_code").clone() } else { i.at("item_error_code").clone() },
+            "error_code": if i.t("last_error_code") { i.at("last_error_code").clone() } else if i.t("item_error_code") { i.at("item_error_code").clone() } else { other },
             "transactions": counts}),
         None => json!({"institution": null, "last_sync_at": null, "last_sync_ok": null, "last_ok_at": last_ok, "error_code": null,
                        "transactions": counts}),
@@ -363,7 +369,8 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
     for a in &accounts {
         if a.t("currency_excluded") { continue; }
         let aid = value_str(a.at("account_id"));
-        let h = rows(money, &format!("SELECT {snapshot} AS fetched_at, current_cents, available_cents, limit_cents FROM balances WHERE account_id=? ORDER BY fetched_at, balances.fetched_at"), [&aid])?;
+        let mut h = rows(money, &format!("SELECT {snapshot} AS fetched_at, current_cents, available_cents, limit_cents FROM balances WHERE account_id=? ORDER BY fetched_at, balances.fetched_at"), [&aid])?;
+        h.iter_mut().for_each(|s| crate::store::blank_huge(py::obj_mut(s)));
         history.insert(aid, h);
     }
     let all_splits: Vec<Value> = splits.values().flatten().cloned().collect();
@@ -382,7 +389,11 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
         store_reconcile(hub, money, &recon)?;
     }
     let mut fdata = fdata;
-    if !shared_rows {
+    if shared_rows {
+        let fdata = py::obj_mut(&mut fdata);
+        let index = fdata.shift_remove("rows").unwrap_or_default();
+        fdata.insert("row_index".into(), index);
+    } else {
         for v in py::obj_mut(&mut py::obj_mut(&mut fdata)["rows"]).values_mut() {
             *v = txns[py::int_of(v) as usize].clone();
         }
@@ -392,7 +403,7 @@ pub fn data(stores: &Stores, as_of: Day, stamp: bool, shared_rows: bool) -> Resu
     let fields: [(&str, Value); 24] = [
         ("recurring_members", recurring_members),
         ("txns", Value::Array(txns)), ("accounts", Value::Array(accounts)), ("recurring", Value::Array(recurring)),
-        ("as_of", json!(as_of.iso())), ("tax", if shared_rows { Value::Null } else { Value::Array(tax.as_list()) }),
+        ("as_of", json!(as_of.iso())), ("tax", Value::Array(tax.as_list())),
         ("merchants", Value::Object(merchants.into_iter().collect())), ("sync", sync), ("bills", bills_v), ("paydays", paydays),
         ("safe", safe), ("ts", ts), ("reconcile", recon),
         ("bank_amounts", Value::Object(bank_amounts.into_iter().map(|(k, v)| (k, Value::from(v.0))).collect())),

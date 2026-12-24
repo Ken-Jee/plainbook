@@ -149,7 +149,7 @@ def bundled(pkgs: dict) -> list[tuple[str, str]]:
                     "public domain; see https://sqlite.org/copyright.html\n"))
     mimalloc = crate_dir(pkgs, "libmimalloc-sys")
     if mimalloc:
-        src = mimalloc / "c_src" / "mimalloc" / "v2"
+        src = mimalloc / "c_src" / "mimalloc" / "v3"  # the crate builds v3 unless asked for v2
         version = re.search(r"#define MI_MALLOC_VERSION (\d+)", (src / "include" / "mimalloc.h").read_text()).group(1)
         version = f"{int(version) // 10000}.{int(version) // 100 % 100}.{int(version) % 100}"
         out.append((f"mimalloc {version} (compiled in by {mimalloc.name}), MIT", read(src / "LICENSE")))

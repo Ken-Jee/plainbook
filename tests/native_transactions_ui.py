@@ -1,3 +1,4 @@
+import csv
 import hashlib
 import importlib.util
 import json
@@ -65,6 +66,9 @@ def run(binary, out):
                                 page.wait_for_timeout(300)
                                 # Measure a settled sheet: wait for finite animations (open, slide) to end.
                                 page.wait_for_function("() => document.getAnimations().every((a) => a.playState !== 'running' || a.effect.getComputedTiming().endTime === Infinity)")
+                                # WebKit calls an animation finished before it paints the last frame. Until then the sheet is still a few pixels
+                                # low and a 56px row reads 55.99994, so wait for two frames.
+                                page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
                                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'),state
                                 assert prefix not in page.locator('body').inner_text()
                                 if page.locator('#split-form').count(): assert page.locator('[data-split-add]').bounding_box()['height']<=64
@@ -148,14 +152,14 @@ def run(binary, out):
                             assert page.locator('#tag-create-form button').bounding_box()['height']<=64
                             shot('tags-create')
                             page.locator('#tag-create-form button').click()
-                            expect(page.get_by_label('Household',exact=True)).to_be_checked(); shot('tags-staged')
+                            expect(page.get_by_label('Household',exact=True)).to_be_checked(); expect(page.get_by_label('Household',exact=True)).to_be_focused(); shot('tags-staged')
                             close(); expect(page.locator('.txn-actions [data-act="t-tags"]')).to_be_focused()
                             assert api('/api/transactions/'+tid)['tags']==[]
                             other=next(t for t in items if t['id']!=tid and not t['split_of'] and not t['pending'])
                             api('/api/transactions/'+other['id'],{'tags':['Travel','Annual','Personal']})
                             tags()
                             for name in ['Household','Shared','Tax documents']:
-                                page.locator('#tag-search').fill(name); page.locator('#tag-create').click()
+                                page.locator('#tag-search').fill(name); page.locator('#tag-create').click(); expect(page.get_by_label(name,exact=True)).to_be_focused()
                             page.locator('#tag-apply').click()
                             expect(page.locator('.txn-tags')).to_contain_text('+1')
                             expect(page.locator('.txn-tags .txn-tag')).to_have_count(3)
@@ -188,15 +192,17 @@ def run(binary, out):
                             page.locator('[data-split-choice="equal"]').click()
                             page.locator('#split-mode-open').click(); shot('split-mode-list')
                             page.locator('[data-split-mode="amount"]').click(); shot('split'); close()
-                            for mode,parts in [('amount',2),('equal',3),('percent',2)]:
+                            for mode,parts in [('amount',2),('equal',3),('percent',3)]:
                                 detail(); split(mode)
                                 if mode=='equal':
                                     page.locator('[data-split-add]').click()
                                     values=page.locator('#parts input[name=amt]').evaluate_all('els=>els.map(el=>Math.round(Number(el.value)*100))')
                                     assert len(values)==3 and sum(values)==abs(amount) and max(values)-min(values)<=1
                                 if mode=='percent':
+                                    page.locator('[data-split-add]').click()
                                     page.locator('#parts input[name=amt]').nth(0).fill('33.32')
-                                    page.locator('#parts input[name=amt]').nth(1).fill('66.67')
+                                    page.locator('#parts input[name=amt]').nth(1).fill('33.33')
+                                    page.locator('#parts input[name=amt]').nth(2).fill('33.34')
                                     page.locator('#split-form button[type=submit]').click()
                                     expect(page.locator('#split-form [role="alert"]')).to_contain_text('100%'); shot('split-percent-error')
                                     page.locator('#parts input[name=amt]').nth(0).fill('33.33')
@@ -220,6 +226,7 @@ def run(binary, out):
                             page.locator('#tag-apply').click(); expect(page.locator('#csv-scope')).to_have_text('All 1 match'); shot('filtered')
                             with page.expect_download() as download: page.get_by_text('Export CSV',exact=True).click()
                             download.value.save_as(str(out/f'{prefix}.csv'))
+                            assert len(list(csv.reader((out/f'{prefix}.csv').open(newline='')))) == 2, 'the file holds the one match under its heading'
                             page.locator('#q').fill('No matching transaction')
                             expect(page.locator('.empty')).to_contain_text('Nothing matches'); shot('empty')
                             expect(page.locator('.search-clear')).to_have_count(1)

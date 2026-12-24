@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -32,6 +33,52 @@ def everything_to(cat: str, conf: float = 0.95):
     def classifier(clusters):
         return [{"key": c["key"], "category": cat, "confidence": conf, "what": "x", "reason": "x", "kind": "spend"} for c in clusters]
     return classifier
+
+
+class BadBankRows(unittest.TestCase):
+    """Rows a bank or file can get wrong are left out and counted; they must not stop or change any page."""
+
+    def read(self, root, edit=None):
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            hub = fresh_hub(Path(tmp))
+            try:
+                if edit:
+                    with sqlite3.connect(hub.money.path) as db:
+                        edit(db)
+                pages = {k: json.loads(json.dumps(getattr(hub, k)())) for k in ("home", "accounts", "reconcile", "insights")}
+                return pages, pages["home"].pop("meta")["unusable_count"]
+            finally:
+                hub.close()
+
+    def test_impossible_dates_and_amounts_change_nothing_else(self):
+        top = 2**63 - 1
+        rows = [("0001-01-01", 500), ("0026-06-01", 500), ("1899-12-31", 500), ("2030-02-31", 500), ("", 500), ("soon", 500),
+                (AS_OF.isoformat(), top), (AS_OF.isoformat(), -top), (AS_OF.isoformat(), 10**13 + 1)]
+
+        def add(db):
+            aid, iid = db.execute("SELECT account_id, item_id FROM accounts ORDER BY account_id LIMIT 1").fetchone()
+            for i, (day, cents) in enumerate(rows):
+                db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,name,pending,updated_at)"
+                           " VALUES(?,?,?,?,?,'USD','Bad row',0,?)", (f"bad-{i}", aid, iid, day, cents, AS_OF.isoformat()))
+
+        with tempfile.TemporaryDirectory() as root:
+            before, none = self.read(root)
+            after, count = self.read(root, add)
+        self.assertEqual((none, count), (0, len(rows)))
+        self.assertEqual(after, before)
+
+    def test_a_huge_balance_is_unavailable_and_the_rest_still_counts(self):
+        def add(db):
+            item = db.execute("SELECT item_id FROM accounts LIMIT 1").fetchone()[0]
+            db.execute("INSERT INTO accounts(account_id,item_id,name,type,updated_at) VALUES('huge',?,'Huge','depository','x')", (item,))
+            db.execute("INSERT INTO balances VALUES('huge',?,?,?,NULL,'USD')", (AS_OF.isoformat(), 2**63 - 1, 2**63 - 1))
+
+        with tempfile.TemporaryDirectory() as root:
+            before, _ = self.read(root)
+            after, _ = self.read(root, add)
+        was, now = before["accounts"]["net_worth"], after["accounts"]["net_worth"]
+        self.assertEqual(now["total_cents"], was["total_cents"])
+        self.assertEqual([a["current_cents"] for a in after["accounts"]["accounts"] if a["account_id"] == "huge"], [None])
 
 
 class InsightsTellTheTruth(unittest.TestCase):

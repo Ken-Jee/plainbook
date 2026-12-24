@@ -18,6 +18,13 @@ def run(binary, browser=False):
         env = {k: v for k, v in os.environ.items() if not k.startswith("MONEYHUB_")}
         env.update(MONEYHUB_DATA_DIR=str(root / "hub"), MONEYHUB_BANK_DB=str(root / "bank.sqlite"), MONEYHUB_NO_AUTH="1", MONEYHUB_TODAY="2030-06-15", MONEYHUB_NOTIFIER="none", MONEYHUB_AGENT_RATE="10000", MONEYHUB_STATIC=str(Path(__file__).resolve().parents[1] / "moneyhub_oss/static"))
         subprocess.run([binary, "fixture", env["MONEYHUB_BANK_DB"], "--as-of", "2030-06-15"], env=env, check=True, stdout=subprocess.DEVNULL)
+        with sqlite3.connect(env["MONEYHUB_BANK_DB"]) as db:
+            saved, item = db.execute("SELECT account_id,item_id FROM accounts WHERE subtype='savings'").fetchone()
+            for name, cents in [("Riverbend Rent", 90000), ("Riverbend Loan", 80000)]:
+                for month in range(1, 6):
+                    db.execute("INSERT INTO transactions(transaction_id,account_id,item_id,date,amount_cents,currency,name,merchant_name,pending,category_primary,category_detailed,updated_at) VALUES(?,?,?,?,?,'USD',?,?,0,'RENT_AND_UTILITIES','RENT_AND_UTILITIES_RENT','2030-06-15')",
+                               (f"{name}-{month}", saved, item, f"2030-{month:02d}-17", cents, name, name))
+            db.execute("UPDATE balances SET current_cents=100000,available_cents=100000 WHERE account_id=?", (saved,))
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -45,6 +52,10 @@ def run(binary, browser=False):
 
         proc = start()
         try:
+            due = [b for b in api("GET", "/api/home")["safe"]["bills"] if b["merchant"].startswith("Riverbend ")]
+            assert sum(b["bill_cents"] for b in due) == 170000, due
+            assert sum(b["covered_cents"] for b in due) == 100000, "savings pays its 1,000 once, not for each bill"
+
             def plan(month):
                 return api("GET", "/api/plan?month=2030-" + month)
 
@@ -59,6 +70,7 @@ def run(binary, browser=False):
             assert api("DELETE", "/api/plan/dining?month=2030-03")["deleted"] == 0
             api("PUT", "/api/plan", {"category": "dining", "month_from": "2030-03", "amount_cents": 0})
             assert plan("03")["rows"][0]["planned_cents"] == 0
+            assert plan("03")["left_cents"] < 0 and plan("04")["carried_cents"] == 0, "overspending is not carried on as a debt"
             assert api("DELETE", "/api/plan/dining?month=2030-05")["deleted"] == 1
             assert plan("04")["has_plan"] and not plan("05")["has_plan"]
             assert plan("07")["planned_cents"] == 30000

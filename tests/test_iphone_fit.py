@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import unittest
 from datetime import date
 from pathlib import Path
@@ -139,6 +140,133 @@ class FitChromium(_Fit, _Server):
 
 @unittest.skipUnless(_available("webkit"), "Playwright WebKit not available")
 class FitWebKit(_Fit, _Server):
+    engine = "webkit"
+
+
+LONG = "Donaudampfschifffahrtselektrizitaetenhauptbetriebswerkbauunterbeamtengesellschaft"
+CUT = """() => [...document.querySelectorAll('.bal-cell b, .eq-cell b')].filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent)"""
+TAP = """(e) => { e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+  return [y - 21, y, y + 21].every((h) => { const q = document.elementFromPoint(x, h); return !!q && (q === e || e.contains(q)); }); }"""
+
+
+class _LongNames:
+    """The same small phone with very large amounts, long account names and one long word for a shop."""
+    engine = "chromium"
+
+    @classmethod
+    def edit_bank(cls, path):
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE transactions SET amount_cents = amount_cents * 4000")
+            db.execute("UPDATE balances SET current_cents = current_cents * 4000, available_cents = available_cents * 4000")
+            db.execute("UPDATE accounts SET name = name || ' Everyday Household Rewards Preferred Account'")
+            db.execute("UPDATE transactions SET name = name || ' OF THE NORTHUMBERLAND COOPERATIVE'")
+            db.execute("UPDATE transactions SET merchant_name = ?, name = ? WHERE rowid IN (SELECT rowid FROM transactions ORDER BY date DESC LIMIT 6)", (LONG, LONG))
+
+    def go(self, page, route, taps=()):
+        page.goto("about:blank"); page.goto(self.base + "/" + route)
+        page.wait_for_selector("#view .card, #view .empty, #view .txl")
+        for t in taps:
+            page.locator(t).first.click(); page.wait_for_timeout(300)
+
+    def fits(self, page, what):
+        got = page.evaluate(POKE)
+        inner = page.evaluate("(() => { const s = [...document.querySelectorAll('.sheet')].pop(); return s ? s.scrollWidth - s.clientWidth : 0; })()")
+        with self.subTest(what):
+            self.assertEqual((got["page"], got["body"], got["poke"], inner), (0, 0, [], 0))
+
+    def test_nothing_is_cut_or_pushed_off_a_360_px_phone(self):
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p, self.engine)
+            page.set_viewport_size({"width": 360, "height": 740})
+            self.go(page, "#/dashboard"); page.wait_for_selector(".eq-cell b")
+            self.assertEqual(page.evaluate(CUT), [], "an amount on Home is cut short")
+            self.fits(page, "Home")
+            for route in ("#/account?id=acc_chk_synthetic", "#/recurring", "#/recurring?view=paychecks", "#/networth"):
+                self.go(page, route); self.fits(page, route)
+            row = ".row[data-sheet=txn]"
+            self.go(page, "#/transactions", (row,)); self.fits(page, "one charge")
+            self.go(page, "#/transactions", (row, ".sheet [data-act=t-pick]")); self.fits(page, "category picker")
+            close = page.locator(".sheet.picker .close").bounding_box()
+            self.assertLessEqual(close["x"] + close["width"], 360, "Close is off the screen")
+            self.go(page, "#/recurring?view=paychecks")
+            if page.locator(".psugg").count():
+                self.assertTrue(page.locator(".psugg").first.evaluate(TAP), "the Move button is under 44 px tall")
+            b.close()
+
+    def test_a_row_of_amounts_changes_only_when_an_amount_would_be_cut(self):
+        # Even boxes, as the row always was, tell whether an amount fits. If all do, the row must look exactly like that.
+        ROWS = """() => [...document.querySelectorAll('#view .bal-row, #view .safe-eq')].map((row) => {
+          const spots = () => [...row.querySelectorAll('.bal-cell, .eq-cell, .eq-op')].map((e) => { const r = e.getBoundingClientRect(), o = row.getBoundingClientRect(); return [r.left - o.left, r.top - o.top, r.width, r.height].map((n) => Math.round(n * 10) / 10); });
+          const wide = (b) => { const t = document.createRange(); t.selectNodeContents(b); return t.getBoundingClientRect().width; };
+          const now = spots(), tops = [...row.querySelectorAll('.bal-cell, .eq-cell')].map((e) => Math.round(e.getBoundingClientRect().top));
+          const cut = () => [...row.querySelectorAll('b')].some((b) => wide(b) > b.getBoundingClientRect().width + 0.05), cutNow = cut();
+          const alone = [...row.querySelectorAll('.eq-op')].some((o) => { const n = o.nextElementSibling.getBoundingClientRect(), r = o.getBoundingClientRect(); return n.left < r.right || n.bottom < r.top || n.top > r.bottom; });
+          const had = row.className; row.classList.remove('tight'); const even = spots(), cutEven = cut(); row.className = had;
+          return { row: had, cutNow, alone, cutEven, same: JSON.stringify(now) === JSON.stringify(even), lines: new Set(tops).size }; })"""
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p, self.engine)
+            for width in (320, 344, 360, 390, 430):
+                page.set_viewport_size({"width": width, "height": 740})
+                self.go(page, "#/dashboard"); page.wait_for_selector(".eq-cell b"); page.wait_for_timeout(300)
+                got = page.evaluate(ROWS)
+                self.assertGreaterEqual(len(got), 2)
+                for row in got:
+                    with self.subTest(width=width, row=row["row"]):
+                        self.assertFalse(row["cutNow"], "an amount is cut"); self.assertFalse(row["alone"], "a sign is left at the end of a line")
+                        self.assertTrue(row["cutEven"] or row["same"], "the row changed though nothing was cut")
+            b.close()
+
+    def test_a_sheet_can_be_used_sideways_with_the_keyboard_up(self):
+        # Android shrinks the page to what the keyboard leaves: about 190 px on a phone held sideways.
+        shown = """(e) => { e.scrollIntoView({ block: 'center', behavior: 'instant' }); const r = e.getBoundingClientRect(), q = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!q && (q === e || e.contains(q)); }"""
+        row = ".row[data-sheet=txn]"
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p, self.engine)
+            for route, taps, wants in (("#/spending?view=plan", ("[data-sheet=goal]",), ("#goal-name", "#goal-target", "#goal-form .primary")),
+                                       ("#/transactions", (row, ".sheet [data-act=t-pick]"), (".cs-q", ".cs-row[data-cat=groceries]", ".sheet.picker .close"))):
+                page.set_viewport_size({"width": 740, "height": 360})
+                self.go(page, route, taps)
+                page.set_viewport_size({"width": 740, "height": 190}); page.wait_for_timeout(200)
+                for want in wants:
+                    with self.subTest(want):
+                        self.assertTrue(page.locator(want).first.evaluate(shown), "out of reach under the keyboard")
+            b.close()
+
+    def test_the_bills_tabs_all_show_at_twice_the_text_size(self):
+        double = "[...document.querySelectorAll('.band-tabs')].forEach((e) => e.style.setProperty('--fs-callout', '26px'))"
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p, self.engine)
+            page.set_viewport_size({"width": 360, "height": 740})
+            self.go(page, "#/recurring"); page.evaluate(double)
+            boxes = page.evaluate("[...document.querySelectorAll('.band-tabs button')].map((e) => [e.getBoundingClientRect().left, e.getBoundingClientRect().right])")
+            self.assertEqual(len(boxes), 4)
+            self.assertTrue(all(left >= -0.5 and right <= 360.5 for left, right in boxes), boxes)
+            b.close()
+
+
+class _Amounts:
+    engine = "chromium"
+    go = _LongNames.go
+    test_a_row_of_amounts_changes_only_when_an_amount_would_be_cut = _LongNames.test_a_row_of_amounts_changes_only_when_an_amount_would_be_cut
+
+
+@unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
+class AmountsChromium(_Amounts, _Server):
+    pass
+
+
+@unittest.skipUnless(_available("webkit"), "Playwright WebKit not available")
+class AmountsWebKit(_Amounts, _Server):
+    engine = "webkit"
+
+
+@unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
+class LongNamesChromium(_LongNames, _Server):
+    pass
+
+
+@unittest.skipUnless(_available("webkit"), "Playwright WebKit not available")
+class LongNamesWebKit(_LongNames, _Server):
     engine = "webkit"
 
 

@@ -40,7 +40,7 @@ test("only the app shell can answer offline navigation", async () => {
 
 for (const [tab, query] of [["account", "id=B"], ["receipt", "id=2"], ["transactions", "month=2030-02"]]) {
   test("offline " + tab + " never renders a saved record from another URL", async () => {
-    const view = {}, app = source("app.js");
+    const view = { textContent: "" }, app = source("app.js");
     const storage = new Map([["mh-signed-in", "true"], ["mh-last-" + tab,
       JSON.stringify({at: "2030-01-01", html: '<button data-id="A">January receipt 1</button>'})]]);
     const offline = async () => { throw Error("offline"); };
@@ -48,7 +48,7 @@ for (const [tab, query] of [["account", "id=B"], ["receipt", "id=2"], ["transact
       location: { hash: "#/" + tab + "?" + query }, URLSearchParams, clearTimeout, view,
       document: {body: {classList: {toggle() {}, remove() {}}}, querySelectorAll: () => []},
       $: () => view, localStorage: {getItem: key => storage.get(key)}, fmt: {time: x => x}, esc: x => x,
-      receiptsOn: () => true, txnOpenT: null, searchT: null, connPoll: null,
+      receiptsOn: () => true, txnOpenT: null, searchT: null, connPoll: null, pinTitle() {},
     };
     for (const fn of ["home", "activity", "spend", "bills", "moreMenu", "accounts", "checks", "merchant",
       "category", "folder", "accountPage", "categories", "connections", "receiptsView", "receiptPage"]) sandbox[fn] = offline;

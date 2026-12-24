@@ -212,6 +212,57 @@ class _A11y:
             self.assertTrue(page.evaluate("getComputedStyle(document.querySelector('#view > :not(.band)')).animationName") == "enter")
             ctx.close(); b.close()
 
+    def test_a_control_is_named_with_the_text_it_shows(self):
+        # someone using voice control says what they see; each word and amount on the control must be in its name
+        ODD = """() => { const words = (s) => s.toLowerCase().replace(/[,.:;·](?=\\s|$)/g, ' ').split(/\\s+/).filter(Boolean), out = [];
+          for (const e of document.querySelectorAll('#view :is(a, button, [role=button])[aria-label]')) { if (!e.getClientRects().length) continue;
+            const c = e.cloneNode(true); c.querySelectorAll('[aria-hidden=true], svg, style').forEach((x) => x.remove());
+            const seen = [], w = document.createTreeWalker(c, NodeFilter.SHOW_TEXT); while (w.nextNode()) seen.push(w.currentNode.data);
+            const said = e.getAttribute('aria-label').toLowerCase(), lost = words(seen.join(' ')).filter((x) => /[a-z0-9]/.test(x) && !said.includes(x));
+            if (lost.length) out.push(`${e.className} shows "${lost.join(' ')}", named "${e.getAttribute('aria-label')}"`); }
+          return out; }"""
+        with sync_playwright() as p:
+            b, ctx, page = self.ctx(p, "light")
+            for route in ("#/dashboard", "#/recurring?view=subs", "#/recurring?view=all", "#/recurring?view=paychecks", "#/recurring?view=calendar"):
+                self.go(page, route)
+                with self.subTest(screen=route):
+                    self.assertEqual(page.evaluate(ODD), [])
+            self.assertEqual(page.locator(".cal-day[aria-label*=' 1 items']").count(), 0)
+            self.go(page, "#/dashboard")
+            self.assertIsNone(page.locator(".bal-tile").get_attribute("aria-label"))  # its name is all of its text
+            ctx.close(); b.close()
+
+    def test_hints_inside_fields_are_readable(self):
+        HINT = "() => {" + COLOR + """ return [...document.querySelectorAll('.sheet input[placeholder]')].filter((e) => e.placeholder && e.getClientRects().length).map((e) => {
+          const cs = getComputedStyle(e, '::placeholder'), fg = parse(cs.color); fg[3] *= +cs.opacity; const bg = behind(e); return [e.placeholder, ratio(over(fg, bg), bg)]; }); }"""
+        with sync_playwright() as p:
+            for scheme in ("light", "dark"):
+                b, ctx, page = self.ctx(p, scheme)
+                self.go(page, "#/spending?view=plan"); page.locator("[data-sheet=category][data-cat='']").first.click(); page.wait_for_selector(".sheet .cs-q")
+                got = page.evaluate(HINT)
+                page.locator(".sheet .cs-row").first.click(); page.wait_for_selector("#cat-form [name=amount]")
+                got += page.evaluate(HINT)
+                self.assertGreaterEqual(len(got), 2)
+                for text, ratio in got:
+                    with self.subTest(scheme=scheme, hint=text):
+                        self.assertGreaterEqual(ratio, 4.5)
+                ctx.close(); b.close()
+
+    def test_reduced_motion_stops_repeating_animations_and_smooth_scrolling(self):
+        with sync_playwright() as p:
+            b, ctx, page = self.ctx(p, "light", motion="reduce")
+            self.go(page, "#/dashboard")
+            left = page.evaluate("""async () => { const h = document.createElement('div');
+              h.innerHTML = '<div class="skeleton"></div><span class="asof busy"><span class="dot"></span></span>'; document.body.append(h);
+              for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
+              return [h.getAnimations({ subtree: true }).length, getComputedStyle(h.querySelector('.dot')).opacity]; }""")
+            self.assertEqual(left, [0, "1"])
+            page.add_init_script("window.how = []; const f = Element.prototype.scrollIntoView; Element.prototype.scrollIntoView = function (o) { how.push(o.behavior); return f.call(this, o); };")
+            page.goto(self.base + "/agents"); page.wait_for_selector("#label")
+            page.fill("#label", "Test"); page.click("#issue-form [type=submit]"); page.click("#done")
+            self.assertEqual(page.evaluate("how"), ["auto", "auto"])
+            ctx.close(); b.close()
+
 
 @unittest.skipUnless(_available("chromium"), "Playwright Chromium not available")
 class A11yChromium(_A11y, _Server):

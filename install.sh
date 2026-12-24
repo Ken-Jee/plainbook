@@ -416,10 +416,17 @@ service_pids() {
   done
 }
 
+upgrading() { (pid_alive "$data/upgrading"); }  # a new program is saving a copy of the data and upgrading it
+
 wait_healthy() {  # two consecutive healthy samples with the same app, sync and jobs processes
-  n=0 previous=''
+  n=0 previous='' waited=0
   while [ $n -lt 60 ]; do
-    if [ "$(http_status "http://127.0.0.1:$1/api/health")" = 200 ] && current=$(service_pids); then
+    if upgrading; then
+      # A large database on a slow computer takes a while. That time does not count.
+      [ $waited -gt 0 ] || say "Saving a copy of your data, then upgrading it. This can take a few minutes..."
+      [ $waited -lt "${PLAINBOOK_UPGRADE_WAIT:-900}" ] || return 1
+      waited=$((waited + 1)) n=$((n - 1)) previous=''
+    elif [ "$(http_status "http://127.0.0.1:$1/api/health")" = 200 ] && current=$(service_pids); then
       [ "$current" != "$previous" ] || return 0
       previous=$current
     else
@@ -447,13 +454,17 @@ write_command() {
     printf 'pb__prog=%s\npb__conf=%s\npb__port=%s\n' "$(shq "$prog")" "$(shq "$conf")" "$DEFAULT_PORT"
     cat <<'EOF'
 case "${1:-}" in
-  ''|-h|--help)
+  help) case "${2:-}" in ''|start|stop|restart|status|update|uninstall) ;; *) exec "$pb__prog/bin/plainbook" "$@" ;; esac ;;
+esac
+case "${1:-}" in
+  ''|-h|--help|help)
     echo 'plainbook start | stop | restart | status   control the app and its two background workers'
     echo 'plainbook update | uninstall                 run the installer again, or remove Plainbook'
     echo 'plainbook demo                               try it with made-up data on port 8152; your own data is not touched'
     echo "plainbook COMMAND ...                        any other Plainbook command, with this install's settings,"
     echo '                                             for example: plainbook setup-code, plainbook backup'
-    exit 0 ;;
+    echo
+    exec "$pb__prog/bin/plainbook" --help ;;
   start|stop|restart|status|update|uninstall) pb__action=$1; shift; exec sh "$pb__prog/install.sh" "--$pb__action" "$@" ;;
 esac
 
@@ -626,7 +637,14 @@ recover_install() {
     stop_services "$mode" || die "could not stop all new services. Keep $stage and stop them before retrying."
     # A different binary may already have migrated the databases.
     if [ ! -f "$prior/bin/moneyhub" ] || [ "$(sha256 "$prior/bin/moneyhub")" != "$binary_hash" ]; then
-      die "The new services are stopped. The data may have been upgraded. Keep $stage and check $(where_logs "$mode"). Retry version $new_version. Restore a pre-update backup before going back to an older program."
+      say "Plainbook $new_version is installed, but it is stopped. Your data is still in $data."
+      say "  Try again:     $(cmd_hint) start"
+      say "  See why:       $(where_logs "$mode")"
+      copy=$(ls -td "$data"/backups/moneyhub-before-v"$new_version"-* 2>/dev/null | head -n 1)
+      if [ -n "$copy" ]; then say "  Saved copy:    $copy"; fi
+      say "  Older program: $stage/previous. Restore the saved copy before you go back to it:"
+      say "                 https://github.com/$REPO/blob/main/docs/install.md#go-back-to-the-older-version"
+      exit 1
     fi
     phase=switching
   fi
@@ -735,7 +753,15 @@ install() {
   phase=starting
   start_services "$mode"
   url="http://127.0.0.1:$port"
-  wait_healthy "$port" || die "the app or a worker did not start. See $(where_logs "$mode")"
+  if ! wait_healthy "$port"; then
+    if upgrading; then
+      # Stopping it now would only make it start over.
+      switch_file VERSION "$prog/VERSION"
+      phase=''
+      die "Plainbook $new_version is installed and still upgrading your data. Leave it running, and open $url later. To check on it: $(cmd_hint) status"
+    fi
+    die "the app or a worker did not start. See $(where_logs "$mode")"
+  fi
   switch_file VERSION "$prog/VERSION"
   phase=''
 
@@ -751,8 +777,10 @@ install() {
   say "  Open:        $url"
   if [ -n "$code" ]; then
     say "  Setup code:  $code   (enter it once, to create your password)"
+  elif grep -q '^MONEYHUB_NO_AUTH=1' "$settings" 2>/dev/null; then
+    say "  Sign-in is off (MONEYHUB_NO_AUTH=1 in $settings): anyone who can use this computer can open it."
   elif printf '%s' "$code_line" | grep -q "server's settings"; then
-    say "  Sign in with the password in $settings"
+    say "  Sign in with the password or PIN in $settings"
   else
     say "  Sign in with your password."
   fi
@@ -904,7 +932,10 @@ main() {
       [ "$action" = start ] || stop_services "$mode"
       start_services "$mode"
       p=$(current_port)
-      wait_healthy "$p" || die "Plainbook did not answer on port $p. See $(where_logs "$mode")"
+      if ! wait_healthy "$p"; then
+        ! upgrading || die "Plainbook is still upgrading your data. Leave it running, and open http://127.0.0.1:$p later."
+        die "Plainbook did not answer on port $p. See $(where_logs "$mode")"
+      fi
       say "Plainbook is running at http://127.0.0.1:$p" ;;
     stop)
       mode=$(recorded_mode)

@@ -52,6 +52,58 @@ class Refused(NetError):
     pass
 
 
+class NotSent(NetError):
+    """The request never reached the other side: no name, no connection or no secure one."""
+
+
+class SimpleFinError(NetError):
+    """SimpleFIN answered with a status that isn't 200."""
+
+    def __init__(self, status: int):
+        self.code = f"SIMPLEFIN_{status}" if status in (401, 402, 403, 429) else "NETWORK"
+        super().__init__(
+            "SimpleFIN needs a payment before it sends more bank data. Check your SimpleFIN account." if status == 402
+            else "SimpleFIN refused the saved connection. Connect SimpleFIN again." if status in (401, 403)
+            else "SimpleFIN was asked too often today. Try again tomorrow." if status == 429
+            else "SimpleFIN isn't working right now. Try again later." if status >= 500
+            else f"SimpleFIN did not accept the request ({status}). Try again later.")
+
+
+class BridgeError(NetError):
+    """SimpleFIN could not be reached or read, in words for people."""
+
+
+class BridgeNotSent(BridgeError, NotSent):
+    pass
+
+
+UNREADABLE = "SimpleFIN sent an answer that can't be read. Try again later."
+
+
+def _bridge(method: str, url: str, headers: dict) -> tuple[int, bytes]:
+    try:
+        status, raw = _send(method, url, b"" if method == "POST" else None, headers)
+        if 300 <= status < 400:
+            raise Refused("redirect refused")
+        return status, raw
+    except Refused:
+        raise BridgeError("SimpleFIN pointed to another address, so Plainbook stopped. "
+                          "Try again later, or connect SimpleFIN again.") from None
+    except NetError as exc:
+        raise (BridgeNotSent if isinstance(exc, NotSent) else BridgeError)(
+            "SimpleFIN did not answer. Check the internet connection, or wait for the next sync.") from None
+
+
+class LimitReached(NetError):
+    code = "SIMPLEFIN_LIMIT"
+
+    def __init__(self, clear=True):
+        super().__init__(
+            "SimpleFIN allows 24 requests a day, and Plainbook sent them in the last 24 hours. It tries again later." if clear else
+            "This computer's clock jumped, so Plainbook can't tell how many of SimpleFIN's 24 requests a day are left. "
+            "Check the clock. Plainbook tries again within a day.")
+
+
 class PlaidError(NetError):
     def __init__(self, status: int, info: dict, path: str = ""):
         self.status = status
@@ -138,6 +190,7 @@ def plaid_post(env: str, path: str, body: dict, *, client_id: str, secret: str) 
         if status == 200:
             raise NetError(f"Plaid {path}: response is not JSON") from None
         payload = {}
+    payload = redact.answer(payload, (client_id, secret))
     if status != 200:
         info = {k: payload.get(k) for k in
                 ("error_type", "error_code", "error_message", "display_message", "request_id")
@@ -166,6 +219,16 @@ def simplefin_parts(access_url: str) -> tuple[str, str]:
     return base, base64.b64encode(raw.encode()).decode()
 
 
+def simplefin_secrets(access_url: str) -> set[str]:
+    """The access URL and the parts of it that open the bank data, as a message could show them."""
+    _, auth = simplefin_parts(access_url)
+    known = {access_url.rstrip("/"), auth.rstrip("=")}
+    for pair in (urllib.parse.urlsplit(access_url).netloc.rpartition("@")[0], base64.b64decode(auth).decode()):
+        # A short user name like "demo" is also an ordinary word, in names and in account IDs.
+        known |= {pair, *(part for part, least in zip(pair.split(":", 1), (16, 6)) if len(part) >= least)}
+    return known
+
+
 def simplefin_claim(claim_url: str) -> str:
     parts = urllib.parse.urlsplit(claim_url) if isinstance(claim_url, str) else None
     if (parts is None or parts.scheme not in ("https", "http") or parts.query or parts.fragment
@@ -173,9 +236,9 @@ def simplefin_claim(claim_url: str) -> str:
         raise Refused("the SimpleFIN setup token does not name a claim URL")
     if parts.scheme == "http" and (parts.hostname not in SIMPLEFIN_LOOPBACK or not loopback_stand_ins()):
         raise Refused("the SimpleFIN setup token must be redeemed over https")
-    status, raw = _send("POST", claim_url, b"", {"Content-Length": "0"})
+    status, raw = _bridge("POST", claim_url, {"Content-Length": "0"})
     if status != 200:
-        raise NetError(f"SimpleFIN claim: the bridge answered {status}")
+        raise BridgeError("SimpleFIN did not accept the setup token. It works once: make a new one and connect again.")
     access = raw.decode("utf-8", "replace").strip()
     simplefin_parts(access)
     return access
@@ -188,16 +251,16 @@ def simplefin_get(access_url: str, path: str, params: dict | None = None) -> dic
     url = base + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    status, raw = _send("GET", url, None, {"Accept": "application/json", "Authorization": "Basic " + auth})
+    status, raw = _bridge("GET", url, {"Accept": "application/json", "Authorization": "Basic " + auth})
     if status != 200:
-        raise NetError(f"SimpleFIN {path}: the bridge answered {status}")
+        raise SimpleFinError(status)
     try:
         payload = json.loads(raw)
     except ValueError:
-        raise NetError(f"SimpleFIN {path}: the bridge did not answer JSON") from None
+        raise BridgeError(UNREADABLE) from None
     if not isinstance(payload, dict):
-        raise NetError(f"SimpleFIN {path}: the bridge did not answer a JSON object")
-    return payload
+        raise BridgeError(UNREADABLE)
+    return redact.answer(payload, simplefin_secrets(access_url))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -223,4 +286,5 @@ def _send(method: str, url: str, data: bytes | None, headers: dict) -> tuple[int
         raise
     except (urllib.error.URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
-        raise NetError(redact.text(f"{method} {urllib.parse.urlsplit(url).hostname}: {reason}")) from None
+        # urllib wraps what goes wrong before the request is out; a missing answer comes as it is.
+        raise (NotSent if isinstance(exc, urllib.error.URLError) else NetError)(redact.text(f"{method} {urllib.parse.urlsplit(url).hostname}: {reason}")) from None

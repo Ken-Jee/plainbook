@@ -4,6 +4,20 @@ import sqlite3
 from pathlib import Path
 
 
+# The largest amount or balance shown: $100 billion. Bigger ones are bank or file mistakes.
+MAX_CENTS = 10_000_000_000_000
+# Transactions with a real date and a believable amount. One bad row must not stop every page, so
+# readers leave the others out and `unusable_count` counts them.
+USABLE = f"(amount_cents BETWEEN -{MAX_CENTS} AND {MAX_CENTS} AND date>='1900-01-01' AND date(date) IS date)"
+
+
+def _blank_huge(row: dict) -> dict:
+    for key in ("current_cents", "available_cents", "limit_cents"):
+        if abs(row[key] or 0) > MAX_CENTS:
+            row[key] = None
+    return row
+
+
 SYNC_ONLY = {("items", "token_item"), ("source_settings", "secret"), ("key_copies", "blob")}
 
 
@@ -61,7 +75,7 @@ class MoneySource:
                  LEFT JOIN balances b ON b.account_id = a.account_id
                    AND b.fetched_at = (SELECT fetched_at FROM balances WHERE account_id = a.account_id ORDER BY {self.balance_order()} LIMIT 1)
                  ORDER BY a.type, a.subtype, a.name"""
-        accounts = [dict(r) for r in self.conn.execute(sql)]
+        accounts = [_blank_huge(dict(r)) for r in self.conn.execute(sql)]
         excluded = self.currency_exclusions()
         for account in accounts:
             if account["account_id"] in excluded:
@@ -70,7 +84,7 @@ class MoneySource:
 
     def balance_history(self, account_id: str) -> list[dict]:
         snapshot = "COALESCE(observed_at, fetched_at)" if self._has_col("balances", "observed_at") else "fetched_at"
-        return [dict(r) for r in self.conn.execute(
+        return [_blank_huge(dict(r)) for r in self.conn.execute(
             f"SELECT {snapshot} AS fetched_at, current_cents, available_cents, limit_cents FROM balances "
             "WHERE account_id=? ORDER BY fetched_at, balances.fetched_at",
             (account_id,))]
@@ -85,13 +99,16 @@ class MoneySource:
         sql = f"""SELECT transaction_id, account_id, date, authorized_date, -amount_cents AS amount_cents, currency,
                         name, merchant_name, pending, pending_transaction_id, category_primary, category_detailed,
                         payment_channel, updated_at, {logo}
-                 FROM transactions"""
+                 FROM transactions WHERE {USABLE}"""
         args: tuple = ()
         if since:
-            sql += " WHERE date >= ?"
+            sql += " AND date >= ?"
             args = (since,)
         sql += " ORDER BY date DESC, transaction_id"
         return [dict(r) for r in self.conn.execute(sql, args)]
+
+    def unusable_count(self) -> int:
+        return self.conn.execute(f"SELECT count(*) FROM transactions WHERE NOT {USABLE}").fetchone()[0]
 
     def transaction_ids(self) -> set[str]:
         return {r[0] for r in self.conn.execute("SELECT transaction_id FROM transactions")}
@@ -102,11 +119,15 @@ class MoneySource:
             "FROM items ORDER BY last_sync_at DESC LIMIT 1").fetchone()
         last_ok = self.conn.execute("SELECT MAX(finished_at) FROM sync_runs WHERE ok=1").fetchone()[0]
         counts = self.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+        # The bank synced last can be fine while another one needs a sign-in.
+        problem = self.conn.execute(
+            "SELECT coalesce(item_error_code, last_error_code) FROM items "
+            "WHERE item_error_code IS NOT NULL OR last_sync_ok=0 ORDER BY last_sync_at DESC LIMIT 1").fetchone()
         return {
             "institution": item["institution_name"] if item else None,
             "last_sync_at": item["last_sync_at"] if item else None,
             "last_sync_ok": bool(item["last_sync_ok"]) if item and item["last_sync_ok"] is not None else None,
             "last_ok_at": last_ok,
-            "error_code": (item["last_error_code"] or item["item_error_code"]) if item else None,
+            "error_code": (item["last_error_code"] or item["item_error_code"] or (problem and problem[0])) if item else None,
             "transactions": counts,
         }

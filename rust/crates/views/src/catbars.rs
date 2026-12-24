@@ -379,7 +379,7 @@ fn basis(period: &str, n: usize, start: Option<Day>, end: Day) -> Value {
 fn all_time(rows: &[&Value], tax: &Taxonomy, as_of: Day, nodes: &[String], first: &HashMap<String, String>) -> Value {
     let cur = as_of.month();
     let ao = as_of.iso();
-    let total = rollup(&sum_by(rows, Day::from_ymd(1970, 1, 1).unwrap(), as_of), tax);
+    let total = rollup(&sum_by(rows, Day::from_ymd(1, 1, 1).unwrap(), as_of), tax);
     let mut by_month: IndexMap<String, IndexMap<String, i64>> = IndexMap::new();
     for t in rows {
         if date10(t) <= ao.as_str() {
@@ -534,7 +534,7 @@ fn folder_figures(period: &str, v: &View, live: &[&Value], sh: Option<&Shared>) 
             .iter()
             .filter_map(|i| i.as_str())
             .filter(|i| seen.insert(*i))
-            .map(|i| fd["rows"].get(i).ok_or(crash("KeyError")))
+            .map(|i| rebuild::folders::row(d, i).ok_or(crash("KeyError")))
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .filter(|t| is_spend(t))

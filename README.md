@@ -84,7 +84,8 @@ irm https://github.com/Ken-Jee/plainbook/releases/latest/download/install.ps1 | 
 
 **Already use Docker?** In an empty folder:
 `curl -fsSLO https://github.com/Ken-Jee/plainbook/releases/latest/download/compose.yaml && docker compose up -d`.
-The setup code is in `docker compose logs app`.
+Then open `http://localhost:8151` and create your password straight away. The setup code is in `docker compose logs app`.
+Docker runs on UTC: the [install guide](docs/install.md#already-use-docker) has two lines that set your time zone.
 
 New in 0.1.0. The [install guide](docs/install.md) has the details and how to install by hand.
 
@@ -92,7 +93,7 @@ New in 0.1.0. The [install guide](docs/install.md) has the details and how to in
 
 - **One folder on your machine.** Plainbook has no cloud account and no server of its own.
 - **Nothing leaves unless you turn it on:** bank sync, phone reminders, and store logos.
-- **Bank keys stay separate.** Only the sync helper holds your bank key and bank credentials. The web app cannot read them and refuses to start if given them.
+- **Bank keys stay separate.** Only the sync helper uses your bank key and bank credentials; the web app refuses to start if given them. Under Docker the web app cannot read them at all. Without Docker both run as you, so your own user account is what protects them.
 - **Daily backups under Docker:** one file a day, keeping the last 7 daily and 4 weekly copies. Restores check every file before writing. Backups are not encrypted.
 
 ## AI assistants

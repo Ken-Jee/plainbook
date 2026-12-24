@@ -31,7 +31,7 @@ pub struct Inputs<'a> {
 static ITEM_ID: std::sync::LazyLock<Rx> =
     std::sync::LazyLock::new(|| Rx::full(r"(\d{1,12}):(\d{1,5})"));
 static RECEIPT_ID: std::sync::LazyLock<Rx> =
-    std::sync::LazyLock::new(|| Rx::full(r"(\d{1,12})(?::([A-Za-z0-9_\-]{1,250}))?"));
+    std::sync::LazyLock::new(|| Rx::full(r"(\d{1,12})(?::(.{1,250}))?"));
 
 fn int_of(d: &str) -> i64 {
     d.chars()

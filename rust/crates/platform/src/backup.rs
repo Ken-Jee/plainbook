@@ -20,8 +20,15 @@ const FILES: &[&str] = &[
     "sync-request",
     "schedule.json",
 ];
+const KEPT_DIRS: &[&str] = &["receipts", "intake", "logos"];
 const DIRS: &[&str] = &["receipts", "receipts-inbox", "intake", "logos", crate::intake::uploads::INBOX];
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+const SETUP_CODE: &str = "setup-code.json";
+const JOURNAL: &str = "restore-journal.json";
+pub(crate) const BUSY: &str = "background job active; retry checkpoint after it finishes";
+const TAKEN: &str = "backup already exists";
+const DAY: std::time::Duration = std::time::Duration::from_secs(86400);
 
 fn manifest_bytes(manifest: &Value, limit: u64) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
@@ -40,13 +47,6 @@ fn manifest_limit_counts_the_serialized_bytes() {
     assert!(manifest_bytes(&manifest, size - 1).is_err());
 }
 
-fn free_bytes(dir: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0)
-        .then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
-}
 // Extraction has already consumed its space. Add all remaining copies on each
 // filesystem, including external bank files whose rollback copies go under data.
 #[derive(Default)]
@@ -66,9 +66,10 @@ impl CopySpace {
         for file in files {
             *need = need.saturating_add(file.metadata().map_err(|e| e.to_string())?.len());
         }
-        let free = free_bytes(disk).ok_or("cannot check free space for restore")?;
+        let free = hub_store::hubdb::free_bytes(disk).ok_or("cannot check free space for restore")?;
         if *need > free {
-            return Err(format!("restore needs {need} bytes for new and previous files on {}. You have {free} bytes free.", disk.display()));
+            return Err(format!("restore needs {} for new and previous files on {}. You have {} free.",
+                crate::size_text(*need, true), disk.display(), crate::size_text(free, false)));
         }
         Ok(())
     }
@@ -87,8 +88,8 @@ fn rollback_and_destination_copies_share_one_budget_per_disk() {
     assert_eq!(budget.0[&device], 20);
     budget.0.insert(device, u64::MAX);
     let message = budget.add(&file, &temp.0).unwrap_err();
-    assert!(message.contains(&format!("needs {} bytes", u64::MAX)));
-    assert!(message.contains("bytes free"));
+    assert!(message.contains(" GB for new and previous files"), "{message}");
+    assert!(message.contains("B free") && !message.contains("bytes"), "{message}");
 }
 
 pub struct Paths {
@@ -118,6 +119,29 @@ impl Paths {
             _ => self.data.join(name),
         }
     }
+    /// Everything a restore may replace: databases with their sidecars, then files, then folders.
+    fn roles(&self) -> Vec<String> {
+        STORES
+            .iter()
+            .flat_map(|name| SIDECARS.map(|suffix| format!("{name}{suffix}")))
+            .chain(STORES.iter().chain(FILES).chain(DIRS).map(|name| name.to_string()))
+            .collect()
+    }
+    fn destination(&self, role: &str) -> PathBuf {
+        for name in STORES {
+            if let Some(suffix) = role.strip_prefix(name).filter(|s| SIDECARS.contains(s)) {
+                return PathBuf::from(format!("{}{suffix}", self.role(name).display()));
+            }
+        }
+        self.role(role)
+    }
+    fn folders(&self) -> BTreeSet<PathBuf> {
+        [Some(self.data.as_path()), self.bank.parent(), self.statements.parent()]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::from)
+            .collect()
+    }
     fn validate(&self) -> Result<()> {
         let mut used = BTreeSet::new();
         for name in STORES.iter().chain(FILES).chain(DIRS) {
@@ -131,7 +155,7 @@ impl Paths {
             }
         }
         for name in STORES {
-            for suffix in ["-wal", "-shm", "-journal"] {
+            for suffix in SIDECARS {
                 let sidecar = PathBuf::from(format!("{}{suffix}", self.role(name).display()));
                 if used.contains(&sidecar) {
                     return Err("configured role overlaps a SQLite sidecar".into());
@@ -285,7 +309,7 @@ pub fn create_paths(
         None
     };
     let _heavy = hub_store::heavylock::hold(data, false)
-        .map_err(|_| "background job active; retry checkpoint after it finishes")?;
+        .map_err(|_| BUSY)?;
     let _uploads = hub_store::heavylock::hold_file(&data.join("uploads.lock"), true)
         .map_err(|e| e.to_string())?;
     let hub = data.join("hub.sqlite");
@@ -305,8 +329,11 @@ pub fn create_paths(
     let identity_lock = hub_store::heavylock::hold_file(&data.join("identity.lock"), true)
         .map_err(|e| e.to_string())?;
     hub_store::heavylock::refuse_unfinished_restore(data).map_err(|error| error.to_string())?;
+    // The migration lock keeps other backups of this data out, so a hidden folder in its own backups was left by a stopped one.
+    sweep(&output, ".backup-", if output == data.join("backups") { std::time::Duration::ZERO } else { DAY });
     let staging = Temp::new(&output, "backup")?;
     let temp = Temp::new(&staging.0, "snapshot")?;
+    let linked = Temp::new(&staging.0, "linked")?;
     let mut writers = vec![];
     for name in STORES {
         let source = paths.role(name);
@@ -325,18 +352,12 @@ pub fn create_paths(
             writers.push(conn);
         }
     }
+    // Every store is read as it is at this moment, while saving goes on.
+    let mut snapshots = vec![];
     for name in STORES {
         let source = paths.role(name);
         if source.is_file() {
-            let conn = hub_store::source::connect_ro(&source).map_err(|e| e.to_string())?;
-            conn.busy_timeout(std::time::Duration::from_secs(5))
-                .map_err(|e| e.to_string())?;
-            let mut dest = Connection::open(temp.0.join(name)).map_err(|e| e.to_string())?;
-            rusqlite::backup::Backup::new(&conn, &mut dest)
-                .map_err(|e| e.to_string())?
-                .run_to_completion(100, std::time::Duration::from_millis(250), None)
-                .map_err(|e| e.to_string())?;
-            private(&temp.0.join(name))?;
+            snapshots.push((*name, read_snapshot(&source)?));
         }
     }
     for name in FILES {
@@ -349,6 +370,7 @@ pub fn create_paths(
             private(&temp.0.join(name))?;
         }
     }
+    let mut links = vec![];
     if with_files {
         for name in DIRS {
             for source in walk(&data.join(name))? {
@@ -360,16 +382,34 @@ pub fn create_paths(
                 let relative = source.strip_prefix(data).map_err(|e| e.to_string())?;
                 let dest = temp.0.join(relative);
                 hub_store::hubdb::private_dir(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-                fs::copy(source, &dest).map_err(|e| e.to_string())?;
-                private(&dest)?;
+                // A link is instant and outlives a photo deleted meanwhile. Not every folder can have one.
+                let link = linked.0.join(links.len().to_string());
+                if fs::hard_link(&source, &link).is_ok() {
+                    links.push((link, dest));
+                } else {
+                    copy_private(&source, &dest)?;
+                }
             }
         }
     }
-    let identity_complete = validate_identity(&temp.0, true)?;
+    // Sign-in data is small. A save to it would wait for its reader.
+    snapshots.sort_by_key(|(name, _)| *name != "passkeys.sqlite");
+    let mut snapshots = snapshots.into_iter().peekable();
+    while let Some((name, conn)) = snapshots.next_if(|(name, _)| *name == "passkeys.sqlite") {
+        copy_store(&conn, &temp.0.join(name))?;
+    }
     drop(writers);
     drop(identity_lock);
     drop(_uploads);
+    for (name, conn) in snapshots {
+        copy_store(&conn, &temp.0.join(name))?;
+    }
     drop(_heavy);
+    for (link, dest) in links {
+        copy_private(&link, &dest)?;
+    }
+    drop(linked);
+    let identity_complete = validate_identity(&temp.0, true)?;
     let mut entries = vec![];
     for file in walk(&temp.0)? {
         entries.push(json!({"name":file.strip_prefix(&temp.0).unwrap().to_string_lossy(),"bytes":file.metadata().map_err(|e|e.to_string())?.len(),"sha256":hash(&file)?}));
@@ -385,7 +425,7 @@ pub fn create_paths(
     let archive = output.join(format!("moneyhub-{stamp}.tar.gz"));
     let partial = staging.0.join("archive.part");
     if archive.exists() {
-        return Err("backup already exists".into());
+        return Err(TAKEN.into());
     }
     let file = OpenOptions::new()
         .write(true)
@@ -414,8 +454,13 @@ pub fn create_paths(
     // Free the snapshot before reading the archive back through the restore checks.
     drop(temp);
     read_checked(&partial, &staging.0)?;
-    fs::hard_link(&partial, &archive).map_err(|e| e.to_string())?;
-    fs::remove_file(&partial).map_err(|e| e.to_string())?;
+    match fs::hard_link(&partial, &archive) {
+        Ok(()) => fs::remove_file(&partial).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(TAKEN.into()),
+        // USB sticks and many network folders have no hard links.
+        Err(_) => fs::rename(&partial, &archive).map_err(|e| e.to_string())?,
+    }
+    sync_dir(&output)?;
     Ok(
         json!({"file":archive.to_string_lossy(),"bytes":archive.metadata().map_err(|e|e.to_string())?.len(),"files":entries.len(),"schema":manifest.at("schema"),"created_at":manifest.at("created_at"),"checkpoint":manifest.at("checkpoint")}),
     )
@@ -508,17 +553,27 @@ fn validate_stores(root: &Path, manifest: &Value) -> Result<()> {
     Ok(())
 }
 fn archive(path: &Path) -> Result<tar::Archive<GzDecoder<File>>> {
-    let file = File::open(path).map_err(|e| format!("not a Plainbook backup: {e}"))?;
+    let file = File::open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("there is no file {}", path.display()),
+        _ => format!("not a Plainbook backup: {e}"),
+    })?;
     Ok(tar::Archive::new(GzDecoder::new(file)))
+}
+/// The reader's own words can hold raw bytes from the file. A disk error keeps its message.
+fn damaged(error: std::io::Error) -> String {
+    if error.raw_os_error().is_some() {
+        return error.to_string();
+    }
+    "the backup file is damaged or incomplete. Use another backup.".into()
 }
 pub fn inspect(path: &Path) -> Result<Value> {
     let mut tar = archive(path)?;
     let mut manifest = None;
     for entry in tar
         .entries()
-        .map_err(|e| format!("not a Plainbook backup: {e}"))?
+        .map_err(damaged)?
     {
-        let mut entry = entry.map_err(|e| e.to_string())?;
+        let mut entry = entry.map_err(damaged)?;
         if entry.path().map_err(|e| e.to_string())?.as_ref() == Path::new("manifest.json") {
             if manifest.is_some() {
                 return Err("the archive repeats manifest.json".into());
@@ -534,7 +589,7 @@ pub fn inspect(path: &Path) -> Result<Value> {
                 .by_ref()
                 .take(MAX_MANIFEST + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
+                .map_err(damaged)?;
             if bytes.len() as u64 > MAX_MANIFEST {
                 return Err("the backup manifest is too large".into());
             }
@@ -599,16 +654,17 @@ fn read_checked(path: &Path, parent: &Path) -> Result<(Temp, Value)> {
         .values()
         .map(|e| e.at("bytes").as_u64().ok_or("invalid manifest size"))
         .try_fold(0u64, |sum, n| n.map(|n| sum.saturating_add(n)))?;
-    let free = free_bytes(&temp.0).ok_or("cannot check free temporary space")?;
+    let free = hub_store::hubdb::free_bytes(&temp.0).ok_or("cannot check free temporary space")?;
     if declared > free {
         return Err(format!(
-            "restore needs {declared} bytes of temporary space. You have {free} bytes free."
+            "restore needs {} of temporary space. You have {} free.",
+            crate::size_text(declared, true), crate::size_text(free, false)
         ));
     }
     let mut seen = BTreeSet::new();
     let mut tar = archive(path)?;
-    for entry in tar.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
+    for entry in tar.entries().map_err(damaged)? {
+        let mut entry = entry.map_err(damaged)?;
         let name = entry
             .path()
             .map_err(|e| e.to_string())?
@@ -639,7 +695,7 @@ fn read_checked(path: &Path, parent: &Path) -> Result<(Temp, Value)> {
             .open(&dest)
             .map_err(|e| e.to_string())?;
         let copied = std::io::copy(&mut entry.by_ref().take(size.saturating_add(1)), &mut out)
-            .map_err(|e| e.to_string())?;
+            .map_err(damaged)?;
         if copied > size {
             return Err(format!("{name} does not match the manifest (the archive is damaged)"));
         }
@@ -737,30 +793,19 @@ pub fn restore_paths(
         .at("files")
         .as_array()
         .ok_or("manifest files must be an array")?;
-    let mut roles = vec![];
-    for name in STORES {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            roles.push(format!("{name}{suffix}"));
-        }
+    let mut roles = paths.roles();
+    if manifest.s("checkpoint") == "database-only" {
+        // The backup never held these, so the ones here stay. Waiting uploads still belong to the old databases.
+        roles.retain(|role| !KEPT_DIRS.contains(&role.as_str()));
     }
-    roles.extend(STORES.iter().chain(FILES).chain(DIRS).map(|name| name.to_string()));
     if access == RestoredAccess::Reset {
         // Never import a setup code. Retire the destination's code with its old stores.
-        if [paths.bank.as_path(), paths.statements.as_path()].contains(&data.join("setup-code.json").as_path()) {
+        if [paths.bank.as_path(), paths.statements.as_path()].contains(&data.join(SETUP_CODE).as_path()) {
             return Err("a configured file overlaps the setup code".into());
         }
-        roles.push("setup-code.json".into());
+        roles.push(SETUP_CODE.into());
     }
-    let destination = |role: &str| -> PathBuf {
-        for name in STORES {
-            if let Some(suffix) = role.strip_prefix(name) {
-                if ["-wal", "-shm", "-journal"].contains(&suffix) {
-                    return PathBuf::from(format!("{}{suffix}", paths.role(name).display()));
-                }
-            }
-        }
-        paths.role(role)
-    };
+    let destination = |role: &str| paths.destination(role);
     let check_space = || -> Result<()> {
         let mut copies = CopySpace::default();
         for role in &roles {
@@ -778,6 +823,9 @@ pub fn restore_paths(
         );
     }
     hub_store::hubdb::private_dir(data).map_err(|e| e.to_string())?;
+    if let Some(note) = recover(paths)? {
+        println!("{note}");
+    }
     let _offline = hub_store::heavylock::hold_file(&data.join("running.lock"), false)
         .map_err(|_| "stop the running app before restore")?;
     let _heavy = hub_store::heavylock::hold(data, false)
@@ -788,13 +836,7 @@ pub fn restore_paths(
         .map_err(|_| "stop migrations before restore")?;
     let _identity = hub_store::heavylock::hold_file(&data.join("identity.lock"), false)
         .map_err(|_| "stop identity writers before restore")?;
-    if data.join("restore-journal.json").exists()
-        || data.join("restore-journal.json.pending").exists()
-    {
-        return Err(
-            "unfinished restore: recover using restore-journal.json before continuing".into(),
-        );
-    }
+    hub_store::heavylock::refuse_unfinished_restore(data).map_err(|e| e.to_string())?;
     let mut present = vec![];
     for role in &roles {
         let dest = destination(role);
@@ -825,8 +867,7 @@ pub fn restore_paths(
         if !parent.is_dir() {
             hub_store::hubdb::private_dir(parent).map_err(|e| e.to_string())?;
         }
-        let new = parent.join(format!(".restore-{token}-{role}-new"));
-        let old = parent.join(format!(".restore-{token}-{role}-old"));
+        let (new, old) = staged_names(parent, &token, role);
         if incoming.exists() {
             staged.0.push(new.clone());
             copy_role(&incoming, &new)?;
@@ -858,8 +899,11 @@ pub fn restore_paths(
     if let Err(error) = current_valid {
         return Err(format!("current generation could not be verified ({error}); originals retained, unverified copy at {}. Stop all apps and jobs, then restore using new empty data, bank and statements destinations in the explicit configuration. Keep the damaged originals and every sidecar until the recovered installation is verified.", aside.display()));
     }
-    let journal = data.join("restore-journal.json");
-    let recovery = json!({"format":1,"state":"installing","generation":aside,"moves":moves,"recovery":"Stop app/jobs. A lone pending journal with no published journal means installation has not begun; retain and inspect it and staged siblings. State committed: keep all installed dest files and finish old/new cleanup; do not partially roll back. State installing: for every move whose old exists, remove dest if present then rename old to dest. For had_old=false, remove dest only if new is absent (installed). Leave untouched dest where had_old=true and old absent. Retain generation and journal until all roles are recovered. Never start a mixed generation. For a full undo after committed, restore every canonical role from generation using the explicit current configuration."});
+    let journal = data.join(JOURNAL);
+    // The swap must not reach the disk before the copies it puts in place.
+    unsafe { libc::sync() };
+    let recovery = json!({"format":1,"state":"installing","generation":aside,"moves":moves,"recovery":"Start Plainbook, or run the restore again: either one finishes this by itself. By hand, with every app and job stopped: in state installing, for every move whose old exists, remove dest and rename old to dest; where had_old is false and new is gone, remove dest. In state committed, keep every dest and remove what is left of old. Remove this journal last. generation keeps a full copy of the files from before the restore."});
+
     write_journal(&journal, &recovery)?;
     let mut moved = vec![];
     let mut installed = vec![];
@@ -927,9 +971,336 @@ fn write_journal(path: &Path, value: &Value) -> Result<()> {
         .map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     fs::rename(&pending, path).map_err(|e| e.to_string())?;
-    File::open(path.parent().unwrap())
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())
+    sync_dir(path.parent().unwrap())
+}
+fn sync_dir(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    File::open(dir).and_then(|f| f.sync_all()).map_err(|e| e.to_string())
+}
+fn staged_names(parent: &Path, token: &str, role: &str) -> (PathBuf, PathBuf) {
+    let name = |kind: &str| parent.join(format!(".restore-{token}-{role}-{kind}"));
+    (name("new"), name("old"))
+}
+fn there(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+struct Move {
+    dest: PathBuf,
+    new: PathBuf,
+    old: PathBuf,
+    had_old: bool,
+    has_new: bool,
+}
+
+/// The moves a journal lists, or `None` when it does not describe exactly these paths.
+fn journal_moves(journal: &Value, paths: &Paths) -> Option<Vec<Move>> {
+    let known: Vec<_> = paths.roles().into_iter().chain([SETUP_CODE.to_string()]).collect();
+    if journal.at("format").as_i64() != Some(1) {
+        return None;
+    }
+    let rows = journal.at("moves").as_array()?;
+    let mut moves = vec![];
+    for row in rows {
+        let role = row.s("role");
+        let dest = known.iter().any(|r| r == role).then(|| paths.destination(role))?;
+        let parent = dest.parent()?;
+        let new = PathBuf::from(row.s("new"));
+        let token = new.file_name()?.to_str()?.strip_prefix(".restore-")?.strip_suffix(&format!("-{role}-new"))?;
+        let (want_new, want_old) = staged_names(parent, token, role);
+        if token.is_empty() || Path::new(row.s("dest")) != dest || new != want_new || Path::new(row.s("old")) != want_old {
+            return None;
+        }
+        moves.push(Move { dest, new, old: want_old, had_old: row.at("had_old").as_bool()?, has_new: row.at("has_new").as_bool()? });
+    }
+    (!moves.is_empty()).then_some(moves)
+}
+
+/// Copies a stopped restore made next to the files it was about to replace. Nothing else uses these names.
+fn orphans(paths: &Paths) -> Vec<PathBuf> {
+    let roles = paths.roles();
+    paths
+        .folders()
+        .iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".restore-")).is_some_and(|rest| {
+                roles.iter().any(|role| rest.strip_suffix(&format!("-{role}-new")).is_some_and(|token| !token.is_empty()))
+            })
+        })
+        .collect()
+}
+
+/// Temporary folders from a backup or restore that was stopped at least `age` ago.
+fn sweep(dir: &Path, prefix: &str, age: std::time::Duration) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().is_ok_and(|m| {
+            m.is_dir() && (age.is_zero() || m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e > age)))
+        });
+        if old && entry.file_name().to_string_lossy().starts_with(prefix) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Settle a restore that was stopped partway, before anything opens the data. One that was still swapping
+/// files is undone, one that had swapped them all is finished. Returns what happened, for the owner.
+pub fn recover(paths: &Paths) -> Result<Option<String>> {
+    let data = &paths.data;
+    let journal = data.join(JOURNAL);
+    let pending = journal.with_extension("json.pending");
+    let waiting = || there(&journal) || there(&pending);
+    if !waiting() && orphans(paths).is_empty() {
+        sweep(data, ".moneyhub-restore-", DAY);
+        return Ok(None);
+    }
+    // A running restore holds this lock until it ends.
+    let _offline = match hub_store::heavylock::hold_file(&data.join("running.lock"), false) {
+        Ok(held) => held,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && waiting() => {
+            return Err("unfinished restore: another Plainbook program is using this data. If a restore is running, wait for it. If not, stop Plainbook and start it again.".into());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !there(&journal) {
+        let staged = orphans(paths);
+        if staged.is_empty() && !there(&pending) {
+            return Ok(None);
+        }
+        // A journal that is not one of ours needs a person.
+        if there(&pending) && staged.is_empty() {
+            return Err(unreadable(&pending));
+        }
+        for path in staged {
+            remove_role(&path)?;
+        }
+        if there(&pending) {
+            fs::remove_file(&pending).map_err(|e| e.to_string())?;
+        }
+        return Ok(Some("Plainbook: a restore was stopped before it changed anything. Your data is as it was. To use the backup, run the restore again.".into()));
+    }
+    let state = fs::read(&journal).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()).unwrap_or(Value::Null);
+    let moves = journal_moves(&state, paths).ok_or_else(|| unreadable(&journal))?;
+    for row in &moves {
+        for path in [&row.dest, &row.new, &row.old] {
+            no_links(path)?;
+        }
+    }
+    let committed = match state.s("state") {
+        "committed" => true,
+        "installing" => false,
+        _ => return Err(unreadable(&journal)),
+    };
+    // Each step can be repeated, so being stopped here again is safe too.
+    for row in &moves {
+        if committed {
+            remove_role(&row.old)?;
+        } else if there(&row.old) {
+            remove_role(&row.dest)?;
+            fs::rename(&row.old, &row.dest).map_err(|e| e.to_string())?;
+        } else if !row.had_old && row.has_new && !there(&row.new) {
+            remove_role(&row.dest)?;
+        }
+    }
+    for folder in paths.folders() {
+        sync_dir(&folder)?;
+    }
+    for row in &moves {
+        remove_role(&row.new)?;
+    }
+    if there(&pending) {
+        fs::remove_file(&pending).map_err(|e| e.to_string())?;
+    }
+    fs::remove_file(&journal).map_err(|e| e.to_string())?;
+    let aside = Path::new(state.s("generation"));
+    if aside.parent() == Some(data.as_path()) {
+        let _ = fs::remove_dir(aside); // Only when it is empty: there was nothing to keep.
+    }
+    Ok(Some(if committed {
+        "Plainbook: a restore was stopped while it cleaned up. The restored data is in place.".into()
+    } else {
+        "Plainbook: a restore was stopped partway, so your data from before it was put back. To use the backup, run the restore again.".into()
+    }))
+}
+fn unreadable(journal: &Path) -> String {
+    format!("unfinished restore: {} does not match this data folder. Nothing was changed. See \"If a restore is interrupted\" in docs/install.md.", journal.display())
+}
+
+/// This program's version, as `plainbook --version` prints it.
+pub fn program() -> &'static str {
+    include_str!("../../server/Cargo.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+        .expect("the server crate has a version")
+}
+
+/// Which program last opened the app's database. Older programs do not write it.
+const OPENED_BY: &str = "app.version";
+/// Holds the process ID while a program saves and upgrades the data. install.sh waits for it.
+const UPGRADING: &str = "upgrading";
+/// The copy made for an upgrade that has not finished yet.
+const UPGRADE: &str = "upgrade.json";
+const UPGRADE_COPIES: usize = 3;
+
+struct Marker(PathBuf);
+impl Drop for Marker {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Open the app's database. When another version of the program used it last, back the databases up
+/// before anything changes them, so the owner can go back to that program.
+pub fn open_hub(cfg: &hub_store::config::Config) -> Result<Connection> {
+    let db = cfg.hub_db();
+    let explain = |e: std::io::Error| hub_store::hubdb::explain(&cfg.data_dir, &e.to_string());
+    hub_store::heavylock::refuse_unfinished_restore(&cfg.data_dir).map_err(|e| e.to_string())?;
+    hub_store::hubdb::private_dir(&cfg.data_dir).map_err(explain)?;
+    let held = hub_store::heavylock::hold_file(&db.with_file_name("hub.sqlite.lock"), true).map_err(explain)?;
+    Ok(upgrade(cfg, None, false, false, &held)?.0)
+}
+
+/// Bring the app's database to this program's version, or only to `target`. Returns the copy it saved first, if any.
+pub fn upgrade(
+    cfg: &hub_store::config::Config, target: Option<i64>, baseline: bool, with_files: bool, held: &hub_store::heavylock::Held,
+) -> Result<(Connection, Option<PathBuf>)> {
+    let db = cfg.hub_db();
+    let (have, opened_by) = if db.is_file() { hub_store::hubdb::version(&db, OPENED_BY)? } else { (0, None) };
+    let head = *hub_store::hubdb::SCHEMA.end();
+    let same = opened_by.as_deref() == Some(program());
+    let mut saved = None;
+    let mut _marker = None;
+    if have > 0 && (have < head || have == head && !same) {
+        let marker = cfg.data_dir.join(UPGRADING);
+        fs::write(&marker, format!("{}\n", std::process::id())).map_err(|e| hub_store::hubdb::explain(&cfg.data_dir, &e.to_string()))?;
+        _marker = Some(Marker(marker));
+        let copy = before_upgrade(cfg, have, with_files, held).map_err(|e| {
+            format!("Plainbook did not upgrade your data, because it could not save a copy first ({e}). Your data is unchanged. Fix that and start Plainbook again.")
+        })?;
+        eprintln!("Plainbook: saved a copy of your databases before the upgrade: {}", copy.display());
+        saved = Some(copy);
+    } else if same {
+        // Left by a program that was stopped just after it finished the upgrade.
+        for name in [UPGRADING, UPGRADE] {
+            let _ = fs::remove_file(cfg.data_dir.join(name));
+        }
+    }
+    let hub = hub_store::hubdb::migrate_locked(&db, target, baseline, held)?;
+    if !same && target.is_none_or(|stop| stop >= head) {
+        hub_store::hubdb::set_setting(&hub, OPENED_BY, program()).map_err(|e| hub_store::hubdb::explain(&db, &e.to_string()))?;
+    }
+    if saved.is_some() && target.is_none_or(|stop| stop >= head) {
+        let _ = fs::remove_file(cfg.data_dir.join(UPGRADE));
+    }
+    Ok((hub, saved))
+}
+
+/// Size and time of every store, to tell whether another program wrote to one.
+fn store_marks(paths: &Paths) -> Value {
+    use std::os::unix::fs::MetadataExt;
+    let mark = |path: PathBuf| fs::metadata(path).ok().filter(|m| m.len() > 0).map(|m| json!([m.len(), m.mtime(), m.mtime_nsec()]));
+    json!(STORES.iter().flat_map(|name| ["", "-wal"].map(|end| mark(paths.destination(&format!("{name}{end}"))))).collect::<Vec<_>>())
+}
+
+fn before_upgrade(cfg: &hub_store::config::Config, have: i64, with_files: bool, held: &hub_store::heavylock::Held) -> Result<PathBuf> {
+    let paths = Paths::configured(cfg);
+    let backups = cfg.data_dir.join("backups");
+    let record = cfg.data_dir.join(UPGRADE);
+    // An upgrade that failed starts again with every restart. Its first copy is still the right one, unless
+    // the owner went back to the older program and used it. That program refuses data past its own version.
+    if let Some(last) = views::json::read_state(&record) {
+        let copy = PathBuf::from(last.s("copy"));
+        let from = last.at("from").as_i64();
+        if last.s("to") == program()
+            && copy.exists()
+            && (from.is_some_and(|from| from < have) || from == Some(have) && *last.at("stores") == store_marks(&paths))
+        {
+            return Ok(copy);
+        }
+    }
+    // The daily clean-up leaves this name alone.
+    let stamp = || format!("before-v{}-{}", program(), timestamp());
+    let mut tries = 0;
+    let made = loop {
+        // An upgrade changes only the databases, and a restore of this backup leaves the photos in place.
+        match create_paths(&paths, Some(&backups), with_files, Some(&stamp()), Some(held)) {
+            // Another service may still be finishing a job. Or a try that was stopped made a copy this same second.
+            Err(e) if (e == BUSY || e == TAKEN) && tries < 20 => tries += 1,
+            made => break made.map(|made| PathBuf::from(made.s("file"))),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    // A full backup refuses some folders that work otherwise, such as linked ones. Those must not block an update.
+    let copy = made.or_else(|error| copy_folder(&paths, &backups, &stamp).map_err(|_| error))?;
+    crate::link_job::write_json(&record, &json!({"to":program(),"from":have,"copy":copy,"stores":store_marks(&paths)}))?;
+    drop_old_copies(&backups, &copy);
+    Ok(copy)
+}
+/// Plain copies of the databases. The folder gets its name only when it is complete.
+fn copy_folder(paths: &Paths, backups: &Path, stamp: &dyn Fn() -> String) -> Result<PathBuf> {
+    hub_store::hubdb::private_dir(backups).map_err(|e| e.to_string())?;
+    sweep(backups, ".backup-", std::time::Duration::ZERO);
+    let part = Temp::new(backups, "backup")?;
+    for name in STORES {
+        let source = paths.role(name);
+        if source.is_file() {
+            copy_store(&read_snapshot(&source)?, &part.0.join(name))?;
+        }
+    }
+    let name = || backups.join(format!("moneyhub-{}", stamp()));
+    let mut copy = name();
+    while there(&copy) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        copy = name();
+    }
+    fs::rename(&part.0, &copy).map_err(|e| e.to_string())?;
+    sync_dir(backups)?;
+    Ok(copy)
+}
+/// Keep the newest few copies made before upgrades, and always the one just made.
+fn drop_old_copies(backups: &Path, made: &Path) {
+    let mut copies = fs::read_dir(backups)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let stamp = name.strip_prefix("moneyhub-before-v")?.trim_end_matches(".tar.gz").rsplit_once('-')?.1.to_string();
+            NaiveDateTime::parse_from_str(&stamp, "%Y%m%dT%H%M%SZ").ok()?;
+            (entry.path() != made).then(|| (stamp, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    copies.sort();
+    copies.reverse();
+    for (_, path) in copies.iter().skip(UPGRADE_COPIES - 1) {
+        let _ = remove_role(path);
+    }
+}
+/// A connection that keeps reading the store as it is now. In WAL mode nobody waits for it.
+fn read_snapshot(source: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    conn.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master").map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+/// Copy the whole store in one go. A pause would only make whoever waits for it wait longer.
+fn copy_store(conn: &Connection, dest: &Path) -> Result<()> {
+    let mut out = Connection::open(dest).map_err(|e| e.to_string())?;
+    let done = rusqlite::backup::Backup::new(conn, &mut out).and_then(|copy| copy.step(-1)).map_err(|e| e.to_string())?;
+    if !matches!(done, rusqlite::backup::StepResult::Done) {
+        return Err("a database was busy; try again".into());
+    }
+    drop(out);
+    private(dest)
+}
+fn copy_private(source: &Path, dest: &Path) -> Result<()> {
+    fs::copy(source, dest).map_err(|e| e.to_string())?;
+    private(dest)
 }
 struct Staged(Vec<PathBuf>);
 impl Drop for Staged {
@@ -977,7 +1348,40 @@ fn archive_time(path: &Path) -> Option<NaiveDateTime> {
         .ok()
         .filter(|d| d.year() >= 1)
 }
+/// When a backup's date was found to be wrong, or `None` for a right one. A clock that was ahead dates backups
+/// in the future. The file's own time is then set to now, so it stays known as one of those after that date has passed.
+fn misdated(path: &Path, date: &NaiveDateTime, now: i64) -> Option<i64> {
+    const DAY_S: i64 = 86400;
+    let date = date.and_utc().timestamp();
+    let file = File::open(path).ok()?;
+    let at = file.metadata().ok()?.modified().ok()?;
+    let at = at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    if date > now + DAY_S {
+        if at > now {
+            let _ = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64));
+        }
+        return Some(at.min(now));
+    }
+    (date > at + DAY_S).then_some(at)
+}
+/// The newest backup, the last one of each of the newest `daily` days, and of each of the newest `weekly` weeks.
+fn newest(entries: &[(NaiveDateTime, PathBuf)], daily: usize, weekly: usize) -> BTreeSet<PathBuf> {
+    let days = entries.iter().map(|(d, _)| d.date()).collect::<BTreeSet<_>>();
+    let weeks = entries.iter().map(|(d, _)| d.iso_week()).collect::<BTreeSet<_>>();
+    let last = |same: &dyn Fn(&NaiveDateTime) -> bool| entries.iter().rev().find(|(d, _)| same(d)).map(|(_, p)| p.clone());
+    entries
+        .last()
+        .map(|(_, p)| p.clone())
+        .into_iter()
+        .chain(days.iter().rev().take(daily).filter_map(|day| last(&|d| d.date() == *day)))
+        .chain(weeks.iter().rev().take(weekly).filter_map(|week| last(&|d| d.iso_week() == *week)))
+        .collect()
+}
 pub fn prune(dir: &Path, daily: usize, weekly: usize) -> Result<Value> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    prune_at(dir, daily, weekly, now)
+}
+fn prune_at(dir: &Path, daily: usize, weekly: usize, now: i64) -> Result<Value> {
     let mut entries = if dir.is_dir() {
         fs::read_dir(dir)
             .map_err(|e| e.to_string())?
@@ -990,42 +1394,76 @@ pub fn prune(dir: &Path, daily: usize, weekly: usize) -> Result<Value> {
         vec![]
     };
     entries.sort();
-    if entries.is_empty() {
-        return Ok(json!({"kept":[],"removed":[]}));
-    }
-    let mut keep = BTreeSet::from([entries
-        .last()
-        .unwrap()
-        .1
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .to_string()]);
-    let days = entries
-        .iter()
-        .map(|(d, _)| d.date())
-        .collect::<BTreeSet<_>>();
-    let weeks = entries
-        .iter()
-        .map(|(d, _)| d.iso_week())
-        .collect::<BTreeSet<_>>();
-    for day in days.iter().rev().take(daily) {
-        if let Some((_, path)) = entries.iter().rev().find(|(d, _)| d.date() == *day) {
-            keep.insert(path.file_name().unwrap().to_string_lossy().to_string());
+    let (mut real, mut ahead) = (vec![], vec![]);
+    for (date, path) in &entries {
+        match misdated(path, date, now) {
+            Some(found) => ahead.push((found, (*date, path.clone()))),
+            None => real.push((*date, path.clone())),
         }
     }
-    for week in weeks.iter().rev().take(weekly) {
-        if let Some((_, path)) = entries.iter().rev().find(|(d, _)| d.iso_week() == *week) {
-            keep.insert(path.file_name().unwrap().to_string_lossy().to_string());
-        }
-    }
+    // Wrong dates never compete with right ones. Those backups go once a full set of daily ones is newer.
+    ahead.retain(|(found, _)| {
+        real.iter().filter(|(d, _)| d.and_utc().timestamp() >= *found).map(|(d, _)| d.date()).collect::<BTreeSet<_>>().len() < daily
+    });
+    let ahead = ahead.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>();
+    // A date that has passed may be right after all: a clock that was behind makes right ones look wrong.
+    let past = entries.iter().filter(|(d, _)| d.and_utc().timestamp() <= now).cloned().collect::<Vec<_>>();
+    let keep = [&real, &ahead, &past].into_iter().flat_map(|e| newest(e, daily, weekly)).collect::<BTreeSet<_>>();
     let mut removed = vec![];
     for (_, path) in entries {
-        if !keep.contains(path.file_name().unwrap().to_string_lossy().as_ref()) {
+        if !keep.contains(&path) {
             fs::remove_file(&path).map_err(|e| e.to_string())?;
             removed.push(path.to_string_lossy().to_string());
         }
     }
     removed.sort();
-    Ok(json!({"kept":keep,"removed":removed}))
+    let kept = keep.iter().filter_map(|p| Some(p.file_name()?.to_string_lossy().to_string())).collect::<Vec<_>>();
+    Ok(json!({"kept":kept,"removed":removed}))
+}
+
+#[test]
+fn a_clock_that_was_ahead_never_costs_a_new_backup() {
+    let temp = Temp::new(&std::env::temp_dir(), "prune-test").unwrap();
+    let epoch = std::time::UNIX_EPOCH;
+    let add = |at: i64| {
+        let name = chrono::DateTime::from_timestamp(at, 0).unwrap().format("moneyhub-%Y%m%dT%H%M%SZ.tar.gz").to_string();
+        let path = temp.0.join(name);
+        File::create(&path).unwrap().set_modified(epoch + std::time::Duration::from_secs(at as u64)).unwrap();
+        path
+    };
+    let day = |n: i64| 1_900_000_000 + n * 86400;
+    // 40 backups made with the clock ahead. Then the clock is right again.
+    (5..45).for_each(|n| drop(add(day(n))));
+    let mut made = vec![];
+    for n in 0..80 {
+        // An hour earlier in the day than the one with the wrong date.
+        made.push(add(day(n) - 3600));
+        prune_at(&temp.0, 7, 4, day(n) - 3590).unwrap();
+        for new in made.iter().rev().take(7) {
+            assert!(new.exists(), "day {n} lost {}", new.display());
+        }
+    }
+    let left = fs::read_dir(&temp.0).unwrap().count();
+    assert!(left <= 11, "the ones with a wrong date go in the end: {left}");
+}
+
+#[test]
+fn one_backup_by_a_clock_that_was_behind_costs_no_older_ones() {
+    let temp = Temp::new(&std::env::temp_dir(), "prune-behind").unwrap();
+    let day = |n: i64| 1_900_000_000 + n * 86400;
+    let add = |at: i64| {
+        let name = chrono::DateTime::from_timestamp(at, 0).unwrap().format("moneyhub-%Y%m%dT%H%M%SZ.tar.gz").to_string();
+        let path = temp.0.join(name);
+        File::create(&path).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64)).unwrap();
+        path
+    };
+    let old = (0..7).chain([-10]).map(|n| add(day(n))).collect::<Vec<_>>();
+    add(3600);
+    prune_at(&temp.0, 7, 4, 3600).unwrap();
+    assert!(old.iter().all(|p| p.exists()));
+    for n in 7..14 {
+        add(day(n));
+        prune_at(&temp.0, 7, 4, day(n)).unwrap();
+    }
+    assert!(old[7].exists() && old[..7].iter().any(|p| p.exists()), "the weekly one went");
 }

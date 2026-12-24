@@ -215,13 +215,19 @@ mod net_worth_tests {
     }
 }
 
-pub fn txn_view(t: &Value, names: &HashMap<String, Value>, tax: &Taxonomy) -> Value {
+/// The name of a transaction's account.
+pub fn account_of(t: &Value, names: &HashMap<String, Value>) -> Value {
     let acct = t.s("account_id");
-    let account = match names.get(acct) {
+    match names.get(acct) {
         Some(n) if truthy(n) => n.clone(),
         _ if acct == ENTRY_ACCOUNT => Value::from("Your entries"),
         _ => Value::Null,
-    };
+    }
+}
+
+pub fn txn_view(t: &Value, names: &HashMap<String, Value>, tax: &Taxonomy) -> Value {
+    let acct = t.s("account_id");
+    let account = account_of(t, names);
     let cat = t.s("category");
     json!({
         "id": t.at("transaction_id"), "account_id": t.at("account_id"), "account": account, "entry": acct == ENTRY_ACCOUNT,

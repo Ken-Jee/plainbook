@@ -213,7 +213,7 @@ fn flush(current: &mut String, lines: &mut Vec<String>) {
 }
 pub fn text(data: &[u8], max_pages: usize) -> Result<Vec<String>> {
     if data.len() > INPUT {
-        return Err(limit(format!("OCR: the PDF is larger than {INPUT} bytes")));
+        return Err(limit(format!("OCR: the PDF is larger than {}", crate::size_text(INPUT as u64, false))));
     }
     if !data.starts_with(b"%PDF-") {
         return Err(error("OcrError", "OCR: the file is not a PDF"));
@@ -273,7 +273,7 @@ pub fn text(data: &[u8], max_pages: usize) -> Result<Vec<String>> {
                 used += line.chars().count() + 1;
                 if used > OUTPUT {
                     return Err(limit(format!(
-                        "OCR: the PDF text is larger than {OUTPUT} bytes"
+                        "OCR: the PDF text is larger than {}", crate::size_text(OUTPUT as u64, false)
                     )));
                 }
                 lines.push(line);

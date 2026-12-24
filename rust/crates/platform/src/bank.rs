@@ -28,6 +28,8 @@ pub const TXN_COLS: &[&str] = &[
     "logo_url",
     "website",
 ];
+/// SimpleFIN allows this many requests in 24 hours.
+pub const DAY_REQUESTS: usize = 24;
 pub struct Store {
     pub db: Connection,
     pub dir: PathBuf,
@@ -61,6 +63,9 @@ impl Store {
         }
         for (table, column) in [
             ("accounts", "mask"),
+            // The days an account has listed its transactions for, without a gap.
+            ("accounts", "listed_from"),
+            ("accounts", "listed_to"),
             ("transactions", "logo_url"),
             ("transactions", "website"),
         ] {
@@ -99,6 +104,70 @@ impl Store {
             })
             .unwrap_or(None))
     }
+    /// How many requests SimpleFIN got in the last 24 hours, at `at` seconds, and whether the clock can say so.
+    /// It can when it never stepped back since the 24th request before this one. Else no step counts for more than
+    /// the four hours between two syncs, and a step back takes as much away. There is still room for one request
+    /// when all the others are a day away, before or after: a clock that jumps must not stop every sync.
+    pub fn requests_today(&self, at: i64) -> Result<(usize, bool)> {
+        const SYNC_GAP: i64 = 4 * 3600;
+        /// A clock set back by less than this can still count the last 24 hours well enough.
+        const CLOCK_SLACK: i64 = 3600;
+        let rows = rows(&self.db, "SELECT at,sent FROM simplefin_requests ORDER BY id DESC", []).map_err(err)?;
+        let (mut sent, mut before, mut clear) = (vec![], at, true);
+        for row in &rows {
+            clear &= before - row.i("at") >= -CLOCK_SLACK;
+            before = row.i("at");
+            if row.i("sent") != 0 {
+                sent.push(before);
+                if sent.len() == DAY_REQUESTS {
+                    break;
+                }
+            }
+        }
+        if clear {
+            return Ok((sent.iter().filter(|when| at - **when < 86400).count(), true));
+        }
+        let (mut count, mut total, mut age, mut now) = (0, 0, 0, at);
+        for row in &rows {
+            age = (age + (now - row.i("at")).clamp(-SYNC_GAP, SYNC_GAP)).max(-SYNC_GAP);
+            now = row.i("at");
+            total += row.i("sent") as usize;
+            if age < 86400 {
+                // Nothing newer than this one can be older than a day, whatever its own clock said.
+                count = total;
+            }
+        }
+        if sent.iter().all(|when| (at - when).abs() >= 86400) {
+            count = count.min(DAY_REQUESTS - 1);
+        }
+        Ok((count, false))
+    }
+    /// Written down before the request leaves, so a crash can't forget it. A sync that may not ask is written
+    /// down too: only the steps between them show that time goes by.
+    pub fn count_request(&self, at: i64, sent: bool) -> Result<()> {
+        self.transaction(|| {
+            self.db.execute("INSERT INTO simplefin_requests(at,sent) VALUES(?,?)", [at, sent as i64]).map_err(err)?;
+            self.db.execute("DELETE FROM simplefin_requests WHERE id <= (SELECT max(id) FROM simplefin_requests) - 1000", []).map_err(err)?;
+            Ok(())
+        })
+    }
+    /// The last request never left this computer.
+    pub fn forget_request(&self) -> Result<()> {
+        self.db.execute("UPDATE simplefin_requests SET sent=0 WHERE id=(SELECT max(id) FROM simplefin_requests)", []).map_err(err)?;
+        Ok(())
+    }
+    /// Holds the bank no longer lists, kept apart so that a charge that comes later can still be matched to one.
+    pub fn remember_holds<'a>(&self, went: impl Iterator<Item = &'a Value>, today: &str, back: impl Iterator<Item = &'a str>, oldest: &str) -> Result<()> {
+        for h in went {
+            self.db.execute("INSERT OR REPLACE INTO simplefin_holds VALUES(?,?,?,?,?,?)", params![h.s("transaction_id"), h.s("account_id"),
+                h.s("date"), h.i("amount_cents"), h.at("name").as_str(), today]).map_err(err)?;
+        }
+        for id in back {
+            self.db.execute("DELETE FROM simplefin_holds WHERE transaction_id=?", [id]).map_err(err)?;
+        }
+        self.db.execute("DELETE FROM simplefin_holds WHERE date<?", [oldest]).map_err(err)?;
+        Ok(())
+    }
     pub fn apply_sync(
         &self,
         item: &str,
@@ -114,7 +183,8 @@ impl Store {
         let sql=format!("INSERT INTO transactions({cols},updated_at) VALUES({marks}) ON CONFLICT(transaction_id) DO UPDATE SET {update},updated_at=excluded.updated_at WHERE {changed}");
         for(kind,rows)in[("added",added),("modified",modified)]{for row in rows{let mut args:Vec<_>=TXN_COLS.iter().map(|k|sql_value(row.at(k))).collect();args.push(sql_value(&json!(stamp)));let n=self.db.execute(&sql,params_from_iter(args)).map_err(err)?;counts[kind]=json!(counts.i(kind)+n as i64);}}
         for id in removed{let n=self.db.execute("DELETE FROM transactions WHERE transaction_id=? AND item_id=?",params![id,item]).map_err(err)?;counts["removed"]=json!(counts.i("removed")+n as i64);}
-        if replace{let keep:BTreeSet<_>=added.iter().chain(modified).map(|r|r.s("transaction_id")).collect();for row in rows(&self.db,"SELECT transaction_id FROM transactions WHERE item_id=?",[item]).map_err(err)?{if !keep.contains(row.s("transaction_id")){self.db.execute("DELETE FROM transactions WHERE transaction_id=?",[row.s("transaction_id")]).map_err(err)?;counts["removed"]=json!(counts.i("removed")+1);}}}
+        // Without a cursor the bank has not sent its history yet.
+        if replace&&cursor.is_some_and(|c|!c.is_empty()){let keep:BTreeSet<_>=added.iter().chain(modified).map(|r|r.s("transaction_id")).collect();for row in rows(&self.db,"SELECT transaction_id FROM transactions WHERE item_id=?",[item]).map_err(err)?{if !keep.contains(row.s("transaction_id")){self.db.execute("DELETE FROM transactions WHERE transaction_id=?",[row.s("transaction_id")]).map_err(err)?;counts["removed"]=json!(counts.i("removed")+1);}}}
         self.db.execute("UPDATE items SET cursor=? WHERE item_id=?",params![cursor.filter(|s|!s.is_empty()),item]).map_err(err)?;Ok(counts)
     })
     }
@@ -124,10 +194,11 @@ impl Store {
             return f();
         }
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
-        let result = f();
-        self.db
-            .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
-            .map_err(err)?;
+        let result = f().and_then(|got| self.db.execute_batch("COMMIT").map_err(err).map(|()| got));
+        // A commit that fails can leave the transaction open, and later writes would join it.
+        if result.is_err() && !self.db.is_autocommit() {
+            let _ = self.db.execute_batch("ROLLBACK");
+        }
         result
     }
     pub fn record_run(
@@ -215,7 +286,7 @@ fn stored_nickname(store: &Store, bank: &str, supplied: &str) -> Result<String> 
     let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let item_for = |s: &str| format!("imp_{}", &crate::hash(format!("{bank}\0{s}"))[..16]);
     let name = fold(supplied);
-    let mut found = None;
+    let mut found = Vec::new();
     for row in rows(
         &store.db,
         "SELECT item_id, account_id, name FROM accounts JOIN items USING(item_id)
@@ -226,13 +297,18 @@ fn stored_nickname(store: &Store, bank: &str, supplied: &str) -> Result<String> 
         let key = row.s("account_id");
         let original = if item_for(key) == item { key } else { row.s("name") };
         if fold(original) == name && item_for(original) == item {
-            if found.is_some() {
-                return Err("file: this nickname matches more than one account. Check the old statements before importing more.".into());
+            if original == supplied {
+                return Ok(supplied.to_owned());
             }
-            found = Some(original.to_owned());
+            found.push(original.to_owned());
         }
     }
-    Ok(found.unwrap_or_else(|| supplied.to_owned()))
+    if found.len() > 1 {
+        found.sort();
+        return Err(format!("file: this nickname matches more than one account. Type one of these exactly: {}.",
+            found.iter().map(|name| format!("“{name}”")).collect::<Vec<_>>().join(", ")));
+    }
+    Ok(found.pop().unwrap_or_else(|| supplied.to_owned()))
 }
 
 fn save_statement(
@@ -347,4 +423,24 @@ fn save_statement(
         counts["new_account"] = details.at("name").clone();
     }
     Ok((counts, item))
+}
+
+#[test]
+fn a_commit_that_fails_does_not_swallow_the_next_write() {
+    let dir = std::env::temp_dir().join(crate::random_token("commit-").unwrap());
+    let path = dir.join("bank.sqlite");
+    let store = Store::open(&path).unwrap();
+    store.db.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+    let write = |id: &str| store.transaction(|| store.db.execute("INSERT INTO source_settings VALUES(?,'plaid','x','now')", [id]).map_err(err));
+    // A page that is still reading keeps SQLite from finishing the commit.
+    let page = Connection::open(&path).unwrap();
+    page.execute_batch("BEGIN; SELECT count(*) FROM items").unwrap();
+    page.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert!(write("first").unwrap_err().contains("locked"));
+    page.execute_batch("COMMIT").unwrap();
+    write("second").unwrap();
+    drop(store);
+    let saved: Vec<String> = page.prepare("SELECT * FROM source_settings").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(saved, ["second"]);
+    std::fs::remove_dir_all(dir).unwrap();
 }

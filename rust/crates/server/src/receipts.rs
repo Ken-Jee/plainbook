@@ -8,7 +8,7 @@ pub fn rfail(f: RFail) -> Out {
     match f {
         RFail::Api(status, msg) => Out::error(status, &msg),
         RFail::Py(name) => Out::crash(name),
-        RFail::Sql(_) => Out::crash("OperationalError"),
+        RFail::Sql(e) => crate::http::fail(e.into()),
     }
 }
 
@@ -29,12 +29,9 @@ fn is_live(hub: &Hub, rid: i64) -> Result<bool, RFail> {
 }
 
 fn detail(hub: &Hub, rid: i64) -> Result<Value, Out> {
-    let view = if is_live(hub, rid).map_err(rfail)? {
-        let d = hub.data().map_err(fail)?;
-        rr::View::from_json(&d.d["txns"], &d.d["accounts"], &d.d["bank_amounts"])
-    } else {
-        rr::View::from_json(&Value::Null, &Value::Null, &Value::Null)
-    };
+    let data = if is_live(hub, rid).map_err(rfail)? { Some(hub.data().map_err(fail)?) } else { None };
+    let part = |key: &str| data.as_ref().map_or(&Value::Null, |v| &v.d[key]);
+    let view = rr::View::from_json(part("txns"), part("accounts"), part("bank_amounts"));
     let t = tax(hub).map_err(rfail)?;
     rr::receipt(&hub.hub, rid, &view, &t).map_err(rfail)
 }

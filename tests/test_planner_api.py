@@ -353,6 +353,21 @@ class PlannerApi(ServerCase):
             self.req("PATCH", f"/api/pay-series/{h['pay_series']['id']}", {"active": False})
             self.req("POST", "/api/pay-series", {"series_key": det["key"], "active": True})
 
+    def test_a_paycheck_due_today_is_not_the_next_payday(self):
+        p = self.plan()
+        first, second = [c["payday"] for c in p["columns"][:2]]
+        self.assertEqual(self.rule(series_key=p["pay"][0]["key"], field="day", scope="one", from_date=first, value=p["as_of"])[0], 201)
+        self.assertEqual(self.plan()["current"]["until"], second)
+        self.assertEqual(self.req("GET", "/api/home")[1]["safe"]["until"], second)
+
+    def test_a_bill_on_the_last_day_of_the_month_is_still_to_come_this_month(self):
+        st, bill, _ = self.req("POST", "/api/bills", {"label": "Monthend lessons", "amount_cents": 5000, "kind": "bill", "cadence": "monthly",
+                                                      "category": "utilities", "next_date": "2030-06-30"})
+        self.assertLess(st, 300, bill)
+        self.addCleanup(self.req, "DELETE", f"/api/bills/{bill['id']}", {})
+        st, bars, _ = self.req("GET", "/api/category-bars?period=month")
+        self.assertIn(("Monthend lessons", "2030-06-30", 5000), [(x["label"], x["date"], x["cents"]) for x in bars["nodes"]["utilities"]["due"]])
+
     def test_paychecks_hand_entry_detected_off_and_carry(self):
         p = self.plan()
         det = next(x for x in p["pay"] if x["source"] == "detected" and x["active"])

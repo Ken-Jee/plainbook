@@ -358,13 +358,20 @@ class FeedbackApi(unittest.TestCase):
             self.assertTrue(i["impact_basis"])
             self.assertTrue(1 <= len(i["options"]) <= 3, i)
             if i["kind"] == "merchant":
-                self.assertEqual((i["guess"]["action"], i["guess"]["category"], i["options"][0]["action"]), ("confirm", i["category"], "confirm"))
+                self.assertEqual((i["guess"]["action"], i["guess"]["category"]), ("confirm", i["category"]))
+                first = i["options"][0]
+                if i["category"] == "other":  # saying yes to Unsorted would settle nothing
+                    self.assertEqual((first["label"], first["category"], i["question"]), ("Choose a category", None, f"What is {i['merchant']}?"))
+                    self.assertNotIn("Yes, Unsorted", [o["label"] for o in i["options"]])
+                else:
+                    self.assertEqual((first["action"], first["category"]), ("confirm", i["category"]))
                 self.assertEqual(i["guess"]["source"], "model" if i["source"] == "model" else i["source"])
             if i["kind"] == "series":
                 self.assertEqual([o["action"] for o in i["options"]], ["bill", "subscription", "not_bill"])
                 self.assertEqual(i["impact_cents"], i["cents"] * i["count"])
             if i["kind"] == "bill":
                 self.assertEqual(i["impact_cents"], i["cents"] * 12)
+        self.assertIn("other", {i["category"] for i in c["items"] if i["kind"] == "merchant"})
         p = c["progress"]
         self.assertEqual(p["total_cents"], p["done_cents"] + sum(impacts))
         renters = next(i for i in c["items"] if i["kind"] == "bill" and "Renters" in i["merchant"])

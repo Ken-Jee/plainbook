@@ -61,6 +61,10 @@ def run(reference, binary):
             for table, (cols, rows) in before.items():
                 new_cols, new_rows = after[table]
                 indices = [0, *(new_cols.index(col)+1 for col in cols)]
+                if table == 'settings':  # an upgrade notes which program did it, and nothing else
+                    noted = [row for row in new_rows if 'app.version' in row]
+                    assert len(noted) == 1, (version, noted)
+                    new_rows = [row for row in new_rows if row not in noted]
                 assert [tuple(row[i] for i in indices) for row in new_rows] == rows, (version, table)
             with sqlite3.connect(db) as c:
                 assert c.execute('SELECT version,name FROM schema_migrations ORDER BY version').fetchall() == [(v,n) for v,n,_ in migrations]

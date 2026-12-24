@@ -1,8 +1,10 @@
 use crate::py::fstr;
+use std::borrow::Cow;
 use crate::db::{self, Row};
 use crate::engine::{self, account_names, is_spend, txn_view, ENTRY_ACCOUNT};
 use crate::py::{truthy, Get, NULL};
 use crate::tax::{Taxonomy, OUTFLOW_ROLES, PLAID_MAP, ROLES};
+use crate::search::Search;
 use crate::{err, month_arg, periods, unicode, Ctx, Fail, Res, View, Q};
 use indexmap::IndexMap;
 use money_core::Day;
@@ -194,8 +196,37 @@ fn parse_day_arg(k: &str, v: &str) -> Result<String, Fail> {
     Day::parse_iso(v).map(|d| d.iso()).map_err(|_| err(400, format!("{k} must be YYYY-MM-DD")))
 }
 
-fn filter<'a>(items: Vec<&'a Value>, q: &Q, tax: &Taxonomy) -> Result<Vec<&'a Value>, Fail> {
-    let text = unicode::strip(q.get("q").unwrap_or("")).to_lowercase();
+/// All the text of a charge that a search can match, in lower case. `path` and `account` are in lower case already.
+pub(crate) fn search_text(t: &Value, path: &str, account: &str) -> String {
+    let (mut out, mut ascii) = (String::with_capacity(192), true);
+    let mut add = |s: &str| {
+        ascii &= s.is_ascii();
+        out.push_str(s);
+        out.push(' ');
+    };
+    for k in ["merchant", "name", "merchant_name"] {
+        add(t.text(k));
+    }
+    out.push_str(path);
+    out.push(' ');
+    let mut add = |s: &str| {
+        ascii &= s.is_ascii();
+        out.push_str(s);
+        out.push(' ');
+    };
+    add(t.text("note"));
+    arr(t.at("tags")).iter().filter_map(Value::as_str).for_each(add);
+    out.push('\n');
+    out.push_str(account);
+    if ascii {
+        out.make_ascii_lowercase();
+        out
+    } else {
+        out.to_lowercase()
+    }
+}
+
+fn filter<'a>(items: Vec<&'a Value>, q: &Q, tax: &Taxonomy, accounts: &[Value]) -> Result<Vec<&'a Value>, Fail> {
     let mut items = items;
     if let Some(tags) = q.get("tags") {
         let tags: Vec<String> = serde_json::from_str(tags).map_err(|_| err(400, "tags must be a JSON list"))?;
@@ -237,26 +268,14 @@ fn filter<'a>(items: Vec<&'a Value>, q: &Q, tax: &Taxonomy) -> Result<Vec<&'a Va
     if q.get("unconfirmed") == Some("1") {
         items.retain(|t| !t.is("confirmed"));
     }
-    if !text.is_empty() {
-        let amt = match py_float(&text.replace(['$', ','], "")) {
-            None => None,
-            Some(f) if f.is_nan() => None,
-            Some(f) => {
-                let x = (f * 100.0).round_ties_even();
-                if x.is_infinite() {
-                    return Err(crash("OverflowError"));
-                }
-                if x.abs() < 9.2e18 { Some(x as i64) } else { Some(i64::MIN) }
-            }
-        };
+    if let Some(search) = Search::new(q.get("q").unwrap_or("")) {
+        let names = account_names(accounts);
+        // Few categories and accounts, many charges: each one's text is made once.
+        let (mut paths, mut accts) = (HashMap::new(), HashMap::new());
         items.retain(|t| {
-            if let Some(a) = amt
-                && t.i("amount_cents").checked_abs() == Some(a) {
-                    return true;
-                }
-            let hay = format!("{} {} {} {} {} {}", fstr(t.at("merchant")), or_text(t, "name"), or_text(t, "merchant_name"),
-                tax.path(t.s("category")), or_text(t, "note"), arr(t.at("tags")).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).to_lowercase();
-            hay.contains(&text)
+            let path = paths.entry(t.s("category")).or_insert_with_key(|c| tax.path(c).to_lowercase());
+            let acct = accts.entry(t.s("account_id")).or_insert_with(|| engine::account_of(t, &names).as_str().unwrap_or("").to_lowercase());
+            search.hit(t.s("date"), t.i("amount_cents"), &search_text(t, path, acct))
         });
     }
     Ok(items)
@@ -264,7 +283,7 @@ fn filter<'a>(items: Vec<&'a Value>, q: &Q, tax: &Taxonomy) -> Result<Vec<&'a Va
 
 pub fn transactions(ctx: &Ctx, q: &Q) -> Res {
     let v = ctx.view()?;
-    v.memo(&format!("transactions?{}", q.key()), || transactions_now(ctx, q))
+    v.memo_list(&format!("transactions?{}", q.key()), || transactions_now(ctx, q))
 }
 
 fn selected_transactions<'a>(v: &'a View, q: &Q) -> Result<Vec<&'a Value>, Fail> {
@@ -276,7 +295,7 @@ fn selected_transactions<'a>(v: &'a View, q: &Q) -> Result<Vec<&'a Value>, Fail>
         let ids: HashSet<&str> = arr(&d["folders"]["membership"][f.i("id").to_string()]).iter().filter_map(|x| x.as_str()).collect();
         items.retain(|t| ids.contains(t.s("transaction_id")));
     }
-    filter(items, q, &v.tax)
+    filter(items, q, &v.tax, arr(&d["accounts"]))
 }
 
 pub fn transaction_tags(ctx: &Ctx) -> Res {
@@ -298,18 +317,24 @@ pub fn transactions_csv(ctx: &Ctx, q: &Q) -> Res {
     let v = ctx.view()?;
     let items = selected_transactions(&v, q)?;
     let names = account_names(arr(&v.d["accounts"]));
-    let cell = |s: &str| {
-        let safe = if s.trim_start().starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) || s.starts_with(['\t', '\r', '\n']) { format!("'{s}") } else { s.to_string() };
-        format!("\"{}\"", safe.replace('"', "\"\""))
-    };
     let mut csv = String::from("id,date,merchant,account,category,amount_cents,pending,role,note,tags,split_of,superseded_by\r\n");
+    let cell = |csv: &mut String, s: &str| {
+        let formula = s.trim_start().starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) || s.starts_with(['\t', '\r', '\n']);
+        csv.push_str(if formula { "\"'" } else { "\"" });
+        csv.push_str(&s.replace('"', "\"\""));
+        csv.push('"');
+    };
     for t in items {
-        let row = txn_view(t, &names, &v.tax);
-        let mut cells = Vec::new();
-        for k in ["id", "date", "merchant", "account", "category", "amount_cents", "pending", "role", "note", "tags", "split_of", "superseded_by"] {
-            cells.push(if k == "amount_cents" { row.i(k).to_string() } else if k == "pending" { row.is(k).to_string() } else if k == "tags" { cell(&row.at(k).to_string()) } else { cell(row.at(k).as_str().unwrap_or("")) });
+        let account = engine::account_of(t, &names);
+        for text in [t.s("transaction_id"), t.s("date"), t.s("merchant"), account.as_str().unwrap_or(""), t.s("category")] {
+            cell(&mut csv, text);
+            csv.push(',');
         }
-        csv.push_str(&cells.join(","));
+        csv.push_str(&format!("{},{}", t.i("amount_cents"), t.is("pending")));
+        for text in [t.s("role"), t.s("note"), &t.at("tags").to_string(), t.s("split_of"), t.s("superseded_by")] {
+            csv.push(',');
+            cell(&mut csv, text);
+        }
         csv.push_str("\r\n");
     }
     Ok(Value::String(csv))
@@ -416,16 +441,16 @@ pub fn transaction(ctx: &Ctx, tid: &str) -> Res {
     Ok(out)
 }
 
-pub(crate) fn merge_splits(items: &[&Value]) -> Vec<Value> {
+pub(crate) fn merge_splits<'a>(items: &[&'a Value]) -> Vec<Cow<'a, Value>> {
     if !items.iter().any(|t| t.is("split_of")) {
-        return items.iter().map(|t| (*t).clone()).collect();
+        return items.iter().map(|t| Cow::Borrowed(*t)).collect();
     }
-    let mut out: Vec<Value> = Vec::new();
+    let mut out: Vec<Cow<Value>> = Vec::new();
     let mut groups: HashMap<String, (usize, i64)> = HashMap::new();
     for t in items {
         let sid = t.at("split_of");
         if !truthy(sid) {
-            out.push((*t).clone());
+            out.push(Cow::Borrowed(*t));
             continue;
         }
         let sid_s = crate::py::fstr(sid);
@@ -437,13 +462,13 @@ pub(crate) fn merge_splits(items: &[&Value]) -> Vec<Value> {
                 o.insert("transaction_id".into(), sid.clone());
                 o.insert("amount_cents".into(), Value::from(0));
                 o.shift_remove("split_of");
-                out.push(g);
+                out.push(Cow::Owned(g));
                 groups.insert(sid_s.clone(), (out.len() - 1, 0));
                 out.len() - 1
             }
         };
         let a = t.i("amount_cents");
-        let g = out[idx].as_object_mut().unwrap();
+        let g = out[idx].to_mut().as_object_mut().unwrap();
         let cur = g.i("amount_cents");
         g.insert("amount_cents".into(), Value::from(cur + a));
         let big = groups.get_mut(&sid_s).unwrap();
@@ -553,7 +578,7 @@ pub fn merchant(ctx: &Ctx, key: &str, _q: &Q) -> Res {
     let months = &months[months.len().saturating_sub(24)..];
     let names = account_names(arr(&d["accounts"]));
     let whole = merge_splits(&items);
-    let wref: Vec<&Value> = whole.iter().collect();
+    let wref: Vec<&Value> = whole.iter().map(|t| &**t).collect();
     let stats = detail_stats(&wref, v.as_of);
     let due_day = {
         let a = bill.map(|b| b.at("real_due_day")).unwrap_or(&NULL);
@@ -1173,6 +1198,7 @@ pub fn accounts(ctx: &Ctx) -> Res {
         out.push(Value::Object(o));
     }
     Ok(json!({"accounts": out, "utilization": utilization(accts), "net_worth": valuation.at("net_worth"),
+        "net_worth_history": crate::home::net_worth_history(&v, valuation.at("net_worth"))?,
         "manual_assets":valuation.at("assets"),"manual_debts":valuation.at("debts"),
         "manual_history":valuation.at("manual_history"),"valuation_snapshots":crate::valuation::snapshots(ctx)?,
         "reconcile": {"ok": d["reconcile"]["ok"]}}))

@@ -111,6 +111,14 @@ class Amounts(FileCase):
         with self.assertRaises(file_source.SourceError):
             src.sync(self.cfg)
 
+    def test_a_two_digit_year_read_as_four_digits_is_refused(self):
+        def read(fmt):
+            return file_source.parse_csv("Date,Name,Amount\n06/01/26,Shop,-1\n", {"date": "Date", "description": "Name",
+                                         "amount": "Amount", "date_format": fmt}, "Daily", "USD", None)
+        with self.assertRaisesRegex(file_source.SourceError, "no usable date"):
+            read("%m/%d/%Y")
+        self.assertEqual(str(read("%m/%d/%y")["transactions"][0]["date"]), "2026-06-01")
+
     def test_a_comma_group_that_is_not_three_digits_is_refused(self):
         for raw in ("12,5", "1,23", "1,2345", "1,23,456", ",123", "1,,234"):
             with self.subTest(raw=raw):
@@ -133,6 +141,12 @@ class Amounts(FileCase):
         self.assertEqual(file_source.parse_amount("12,5", ","), 1250)
         self.assertIsNone(file_source.parse_amount("1,234.56", ","))
         self.assertIsNone(file_source.parse_amount("12.5,00", ","))
+
+    def test_an_amount_in_brackets_is_stored_as_money_out(self):
+        path = self.root / "brackets.csv"
+        path.write_text('Date,Description,Amount\n2030-06-01,Payroll,"1,500.00"\n2030-06-02,Bean Cafe,(4.25)\n')
+        file_source.FileSource(path=path, account="checking", mapping={"date": "Date", "amount": "Amount", "description": "Description"}).sync(self.cfg)
+        self.assertEqual(self.rows("SELECT name, amount_cents FROM transactions ORDER BY date"), [("Payroll", -150000), ("Bean Cafe", 425)])
 
     def test_a_non_finite_amount_in_a_csv_row_refuses_the_file(self):
         path = self.root / "nan.csv"

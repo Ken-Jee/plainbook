@@ -10,10 +10,10 @@ enforces the Rust side against the allow-list in [rust/deny.toml](rust/deny.toml
 | Component | Version | Where it ends up | How | License |
 |---|---|---|---|---|
 | SQLite | 3.54.1 | `moneyhub` binary | compiled from source and statically linked (`libsqlite3-sys`, `bundled` feature) | Public domain |
-| mimalloc | 2.3.2 | `moneyhub` binary | compiled from source and statically linked (`libmimalloc-sys`) | MIT |
+| mimalloc | 3.3.2 | `moneyhub` binary | compiled from source and statically linked (`libmimalloc-sys`); the memory allocator of the static Linux build | MIT |
 | ring (BoringSSL-derived C and assembly) | 0.17.14 | `moneyhub` binary | compiled from source and statically linked (TLS for `rustls`) | Apache-2.0 AND ISC |
 | zlib | system, or 1.4 bundled | `moneyhub` binary | `libz-sys` links the system zlib when `pkg-config` finds it (the Docker build does) and otherwise compiles its bundled copy statically | Zlib |
-| OpenSSL | Debian bookworm `libssl3` | `moneyhub` binary | dynamically linked from the OS (`openssl-sys`, no vendoring) | Apache-2.0 |
+| OpenSSL | 3.6.3 | `moneyhub` binary | release programs: compiled from source and statically linked (`openssl-src`, `vendored-openssl` feature); a plain local build links the system library | Apache-2.0 |
 | Mozilla CA root certificates | `webpki-roots` 1.0.11 | `moneyhub` binary | compiled in as data | CDLA-Permissive-2.0 |
 | Inter 4 (from Fontsource @fontsource-variable/inter 5.2.5) | latin variable subset | `moneyhub_oss/static/fonts`, embedded in the binary | bundled file | SIL Open Font License 1.1 ([OFL.txt](moneyhub_oss/static/fonts/OFL.txt)) |
 | Lucide icons | inline SVG paths | `moneyhub_oss/static`, embedded in the binary | copied into source | ISC, with portions from Feather under MIT ([LICENSE-lucide.txt](moneyhub_oss/static/LICENSE-lucide.txt)) |

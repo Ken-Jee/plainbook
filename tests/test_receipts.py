@@ -138,7 +138,7 @@ class Upload(ReceiptServer):
     def test_over_15_mb_is_413_before_a_byte_is_stored(self):
         before = self.leftovers()
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
-        s.sendall((f"POST /api/receipts/upload HTTP/1.1\r\nHost: x\r\nContent-Type: image/jpeg\r\nSec-Fetch-Site: same-origin\r\n"
+        s.sendall((f"POST /api/receipts/upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: image/jpeg\r\nSec-Fetch-Site: same-origin\r\n"
                    f"Content-Length: {rupload.MAX_BYTES + 1}\r\n\r\n").encode() + JPEG)
         head = s.recv(4096).decode("latin-1")
         s.close()
@@ -153,7 +153,7 @@ class Upload(ReceiptServer):
     def test_a_cut_short_upload_leaves_nothing(self):
         before = self.leftovers()
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
-        s.sendall(b"POST /api/receipts/upload HTTP/1.1\r\nHost: x\r\nContent-Type: image/jpeg\r\nSec-Fetch-Site: same-origin\r\n"
+        s.sendall(b"POST /api/receipts/upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: image/jpeg\r\nSec-Fetch-Site: same-origin\r\n"
                   b"Content-Length: 5000\r\n\r\n" + JPEG[:200])
         s.shutdown(socket.SHUT_WR)
         s.recv(4096)
@@ -179,7 +179,7 @@ class Upload(ReceiptServer):
 
     def test_no_length_or_chunked_or_empty_is_refused(self):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
-        s.sendall(b"POST /api/receipts/upload HTTP/1.1\r\nHost: x\r\nContent-Type: image/jpeg\r\nSec-Fetch-Site: same-origin\r\n"
+        s.sendall(b"POST /api/receipts/upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: image/jpeg\r\nSec-Fetch-Site: same-origin\r\n"
                   b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
         self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 411"))
         s.close()

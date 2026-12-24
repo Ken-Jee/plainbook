@@ -9,6 +9,7 @@ import stat
 import tarfile
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -119,6 +120,58 @@ class CreateAndRestore(Fixture):
         self.assertFalse(list(self.data.glob("*.part")))
         self.assertFalse(list(self.data.glob(".restore-*")))
 
+    def test_a_backup_without_files_leaves_the_photos_that_are_there(self):
+        archive = Path(backup.create(self.data, with_files=False)["file"])
+        inbox = self.data / "file-uploads"
+        inbox.mkdir(mode=0o700)
+        (inbox / "later.upload").write_bytes(b"x")
+        got = backup.restore(archive, self.data, force=True)
+        self.assertEqual((self.data / "receipts" / "shot.jpg").read_bytes(), PHOTO)
+        self.assertTrue((self.data / "intake" / "abc").is_file())
+        self.assertFalse(inbox.exists(), "a waiting upload belongs to the databases that were replaced")
+        self.assertTrue((Path(got["moved_aside"]) / "file-uploads" / "later.upload").is_file())
+
+    def test_a_backup_folder_without_hard_links_still_gets_its_backup(self):
+        with mock.patch("os.link", side_effect=PermissionError(1, "Operation not permitted")):
+            made = backup.create(self.data, self.root / "usb")
+        self.assertTrue(Path(made["file"]).is_file())
+        self.assertEqual([p.name for p in (self.root / "usb").iterdir()], [Path(made["file"]).name])
+
+    def test_health_tells_when_backups_stopped(self):
+        now = datetime(2030, 6, 15, 12, tzinfo=timezone.utc)
+        def job(at, state="ok", **kw):
+            (self.data / "schedule.json").write_text(json.dumps({"jobs": {"backup": {"at": at, "state": state, "error": None, **kw}}}))
+        self.assertIsNone(backup.health(self.data, now), "no background job has run here")
+        job("2030-06-15T03:00:00+00:00")
+        self.assertEqual(backup.health(self.data, now), {"last_ok_at": "2030-06-15T03:00:00+00:00", "late": False, "error": None})
+        job("2030-06-12T03:00:00+00:00")
+        self.assertTrue(backup.health(self.data, now)["late"], "the jobs themselves stopped")
+        job("2030-06-15T11:00:00+00:00", "failed", error="RuntimeError: No space left on device", ok_at="2030-06-14T03:00:00+00:00")
+        self.assertEqual(backup.health(self.data, now), {"last_ok_at": "2030-06-14T03:00:00+00:00", "late": False, "error": "No space left on device"})
+        job("2030-06-15T11:00:00+00:00", "failed", error="RuntimeError: No space left on device")
+        self.assertEqual(backup.health(self.data, now), {"last_ok_at": None, "late": True, "error": "No space left on device"})
+        archive = Path(backup.create(self.data)["file"])
+        archive = archive.rename(archive.with_name("moneyhub-20300614T090000Z.tar.gz"))
+        os.utime(archive, (datetime(2030, 6, 14, 9, tzinfo=timezone.utc).timestamp(),) * 2)
+        self.assertEqual(backup.health(self.data, now)["last_ok_at"], "2030-06-14T09:00:00+00:00", "a backup made by hand counts")
+        archive.with_name("moneyhub-20310614T090000Z.tar.gz").write_bytes(b"from a wrong clock")
+        self.assertEqual(backup.health(self.data, now)["last_ok_at"], "2030-06-14T09:00:00+00:00")
+
+    def test_health_is_quiet_about_a_running_sync_and_a_job_that_was_turned_off(self):
+        now = datetime(2030, 6, 15, 12, tzinfo=timezone.utc)
+        def health(**jobs):
+            (self.data / "schedule.json").write_text(json.dumps({"jobs": jobs}))
+            return backup.health(self.data, now)
+        busy = {"at": "2030-06-15T11:59:00+00:00", "state": "failed", "error": "BackupError: background job active; retry backup after it finishes"}
+        self.assertEqual(health(backup=busy), {"last_ok_at": None, "late": False, "error": None})
+        self.assertTrue(health(backup={**busy, "since": "2030-06-13T11:00:00+00:00"})["late"], "but not for days")
+        old = {"at": "2030-06-12T03:00:00+00:00", "state": "ok", "error": None, "ok_at": "2030-06-12T03:00:00+00:00"}
+        self.assertTrue(health(backup=old, push=old)["late"], "every job stopped")
+        self.assertFalse(health(backup=old, push={"at": "2030-06-15T11:58:00+00:00"})["late"], "the others run without it")
+        self.assertTrue(health(backup={**old, "started": "2030-06-15T03:00:00+00:00"}, push={"at": "2030-06-15T11:58:00+00:00"})["late"],
+                        "it is on the list, but never comes to an end")
+        self.assertTrue(health(backup=old, push={"at": "2031-06-15T11:58:00+00:00"})["late"], "a wrong clock saved that time")
+
     def test_a_restore_refuses_when_only_a_data_file_is_already_there(self):
         archive = Path(backup.create(self.data)["file"])
         target = self.fresh("partial")
@@ -203,7 +256,7 @@ class CreateAndRestore(Fixture):
         before = self.settings(self.data)
         with mock.patch.object(backup.shutil, "disk_usage", return_value=mock.Mock(free=1)):
             for dry in (True, False):
-                with self.assertRaisesRegex(backup.BackupError, r"needs [0-9]+ bytes of temporary space.*1 byte free"):
+                with self.assertRaisesRegex(backup.BackupError, r"needs [0-9.]+ KB of temporary space.*1 byte free"):
                     backup.restore(archive, self.data, force=True, dry_run=dry)
         self.assertEqual(self.settings(self.data), before)
         self.assertFalse(list(self.data.glob("pre-restore-*")))
@@ -391,6 +444,37 @@ class Retention(unittest.TestCase):
         got = backup.prune(self.out, daily=7, weekly=4)
         self.assertEqual(len(self.names()), 2)
         self.assertEqual(got["removed"], [])
+
+    def test_a_clock_that_was_ahead_never_costs_a_new_backup(self):
+        day = lambda n: 1_900_000_000 + n * 86400
+        def add(at: int) -> Path:
+            p = self.touch(datetime.fromtimestamp(at, timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+            os.utime(p, (at, at))
+            return p
+        for n in range(5, 45):
+            add(day(n))
+        made = []
+        for n in range(80):
+            made.append(add(day(n) - 3600))  # an hour earlier in the day than the one with the wrong date
+            backup.prune(self.out, now=day(n) - 3590)
+            self.assertEqual([p.name for p in made[-7:] if not p.exists()], [], f"day {n}")
+        self.assertLessEqual(len(self.names()), 11, "the ones with a wrong date go in the end")
+
+    def test_one_backup_by_a_clock_that_was_behind_costs_no_older_ones(self):
+        day = lambda n: 1_900_000_000 + n * 86400
+        def add(at: int) -> Path:
+            p = self.touch(datetime.fromtimestamp(at, timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+            os.utime(p, (at, at))
+            return p
+        weekly, daily = [add(day(-10))], [add(day(n)) for n in range(7)]
+        add(3600)  # a computer without a clock battery, before it gets the time
+        backup.prune(self.out, now=3600)
+        self.assertEqual([p.name for p in weekly + daily if not p.exists()], [])
+        for n in range(7, 14):
+            add(day(n))
+            backup.prune(self.out, now=day(n))
+        self.assertEqual([p.name for p in weekly if not p.exists()], [])
+        self.assertTrue(any(p.exists() for p in daily))
 
     def test_a_non_archive_and_a_bad_stamp_are_left_alone(self):
         self.touch("20100113T000000Z")

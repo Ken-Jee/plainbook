@@ -3,6 +3,13 @@ use platform::intake::{parsers::Options, pipeline, watch};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::Path};
 use views::py::Get;
+
+/// A refusal that names its file: several files can go in one command.
+fn refusal(path: &str, message: &str) -> String {
+    let reason = message.strip_prefix("intake: ").unwrap_or(message);
+    let reason = reason.split(" (os error").next().unwrap_or(reason);
+    format!("{path}: {reason}")
+}
 pub fn run(argv: &[String]) -> i32 {
     let mut flags = BTreeMap::<String, String>::new();
     let mut files = vec![];
@@ -69,7 +76,7 @@ pub fn run(argv: &[String]) -> i32 {
             preset: flags.get("preset").cloned(),
             grammar: std::env::var("MONEYHUB_RECEIPT_GRAMMAR").ok(),
         };
-        let conn = hub_store::hubdb::open(&cfg.hub_db(), true)?;
+        let conn = platform::backup::open_hub(&cfg)?;
         let mut host = platform::plugins::Host::start(&cfg, &[]);
         if let Some(folder) = flags.get("watch") {
             crate::oss_cli::signals();
@@ -126,7 +133,7 @@ pub fn run(argv: &[String]) -> i32 {
         for path in &files {
             match pipeline::ingest(&conn, &cfg, &mut host, Path::new(path), None, &options) {
                 Ok(result) => results.push(result),
-                Err(e) => refused.push(e.message),
+                Err(e) => refused.push(refusal(path, &e.message)),
             }
         }
         for result in &results {
@@ -204,6 +211,15 @@ pub fn run(argv: &[String]) -> i32 {
                     result.s("error")
                 );
             }
+        }
+        for result in results.iter().filter(|r| ["failed", "unsupported"].contains(&r.s("status"))) {
+            let name = Some(result.s("name")).filter(|s| !s.is_empty()).unwrap_or_else(|| &result.s("sha")[..16]);
+            let why = match (result.s("status"), result.s("error")) {
+                ("unsupported", _) => "no layout Plainbook knows fits this file",
+                (_, "") => "no reason was kept",
+                (_, why) => why,
+            };
+            println!("intake: {name} {}: {why}", result.s("status"));
         }
         for message in &refused {
             eprintln!("STOP: {message}");

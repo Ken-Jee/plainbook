@@ -665,6 +665,33 @@ class MoneyEntryChromium(_SubsServer):
             self.assertEqual(errors, [])
             browser.close()
 
+    def test_one_digit_after_the_point_is_tenths_of_a_dollar(self):
+        with sync_playwright() as pw:
+            browser, _, page, _ = self.page(pw)
+            page.goto(self.base + "/" + PLAN)
+            for action in ("adjust", "pick-pay", "add-pay"):
+                page.click(f"[data-sheet={action}]")
+            page.fill("#ap-date", "2030-06-26")
+            page.fill("#ap-amt", "12.5")
+            with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/pay-series")) as sent:
+                page.click("[data-addpay] button[type=submit]")
+            self.assertEqual(sent.value.post_data_json["amount_cents"], 1250)
+            browser.close()
+
+    def test_a_refused_save_says_so_and_keeps_the_form(self):
+        with sync_playwright() as pw:
+            browser, _, page, _ = self.page(pw)
+            page.goto(self.base + "/" + PLAN)
+            for action in ("adjust", "pick-pay", "add-pay"):
+                page.click(f"[data-sheet={action}]")
+            page.fill("#ap-date", "2030-06-26")
+            page.fill("#ap-amt", "1500")
+            page.route("**/api/pay-series", lambda r: r.fulfill(status=400, content_type="application/json", body='{"error": "Synthetic refusal"}'))
+            page.click("[data-addpay] button[type=submit]")
+            self.assertIn("Synthetic refusal", page.locator(NOTICE).first.inner_text(timeout=3000))
+            self.assertEqual(page.input_value("#ap-amt"), "1500")
+            browser.close()
+
     def test_edit_rollover_preserves_cents_and_removal_uses_the_selected_month(self):
         with sync_playwright() as pw:
             browser, _, page, errors = self.page(pw)

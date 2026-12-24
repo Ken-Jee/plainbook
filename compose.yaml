@@ -4,6 +4,7 @@
 # `docker compose up -d --build` builds it from source instead. PLAINBOOK_VERSION=0.1.0 pins a release.
 # An error about a missing Dockerfile means the image could not be downloaded: check the network and
 # PLAINBOOK_VERSION (`docker compose pull` shows the real reason).
+# Put your time zone in .env, such as TZ=America/New_York. Without it, days start and end on UTC time.
 # Your password is made in the app with the setup code from `docker compose logs app`; to keep it in a
 # file instead, add compose.password.yaml (see docs/install.md).
 services:
@@ -23,6 +24,7 @@ services:
         required: false
     environment:
       MONEYHUB_DATA_DIR: /data
+      TZ: ${TZ:-}
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
       MONEYHUB_HELPER_DIR: /helper
@@ -57,6 +59,7 @@ services:
         required: false
     environment:
       MONEYHUB_DATA_DIR: /data
+      TZ: ${TZ:-}
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
       MONEYHUB_BANK_KEY_FILE: /bank-key/bank.key
@@ -87,6 +90,7 @@ services:
         required: false
     environment:
       MONEYHUB_DATA_DIR: /data
+      TZ: ${TZ:-}
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
     volumes:
@@ -108,6 +112,7 @@ services:
     profiles: ["demo"]
     command: ["moneyhub", "demo"]
     environment:
+      TZ: ${TZ:-}
       MONEYHUB_BIND: 0.0.0.0
       MONEYHUB_PORT: "8151"
     ports:
@@ -136,6 +141,7 @@ services:
         required: false
     environment:
       MONEYHUB_DATA_DIR: /data
+      TZ: ${TZ:-}
       MONEYHUB_OCR: "1"
     volumes:
       - data:/data

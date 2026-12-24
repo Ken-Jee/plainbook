@@ -169,7 +169,7 @@ Scope: the `moneyhub` binary as the Dockerfile builds it
 | rusqlite | 0.41.1 | MIT | crates.io |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT | crates.io |
 | rusticata-macros | 4.1.0 | MIT OR Apache-2.0 | crates.io |
-| rustix | 1.1.5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | crates.io |
+| rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | crates.io |
 | rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT | crates.io |
 | rustls-native-certs | 0.8.5 | Apache-2.0 OR ISC OR MIT | crates.io |
 | rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 | crates.io |
@@ -183,7 +183,7 @@ Scope: the `moneyhub` binary as the Dockerfile builds it
 | serde | 1.0.229 | MIT OR Apache-2.0 | crates.io |
 | serde_cbor_2 | 0.13.0 | MIT OR Apache-2.0 | crates.io |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | crates.io |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | crates.io |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | crates.io |
 | servo_arc | 0.4.3 | MIT OR Apache-2.0 | crates.io |
 | sha2 | 0.11.1 | MIT OR Apache-2.0 | crates.io |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 | crates.io |

@@ -164,6 +164,19 @@ class _Browser:
                         self.assertEqual(cents(text), months[m]["spend_cents"])
                     self.assertEqual(len(page.query_selector_all(".mstrip")), len({t["date"][:7] for t in d["items"] + d2["items"]}))
                     self.assertEqual(len(page.query_selector_all(".dhead")), len({t["date"][:10] for t in d["items"] + d2["items"]}))
+                    first = page.query_selector(".txl .row.tx")
+                    while page.query_selector("[data-act=more]"):
+                        n = len(page.query_selector_all(".txl .row.tx"))
+                        page.click("[data-act=more]"); page.wait_for_function("(n) => document.querySelectorAll('.txl .row.tx').length > n", arg=n)
+                    self.assertEqual(len(page.query_selector_all(".txl .row.tx")), d["total"])
+                    days = page.eval_on_selector_all(".txl-day", "els => els.map(e => [e.previousElementSibling.dataset.day, [...e.querySelectorAll('.row.tx')].map(r => r.dataset.id)])")
+                    want = defaultdict(list)
+                    for t in Api.all_rows(self):
+                        want[t["date"][:10]].append(t["id"])
+                    self.assertEqual(days, [[k, ids] for k, ids in want.items()])
+                    strips = page.eval_on_selector_all(".mstrip", "els => els.map(e => e.dataset.month)")
+                    self.assertEqual(strips, list(dict.fromkeys(k[:7] for k in want)))
+                    self.assertTrue(first.evaluate("e => e.isConnected"), "Show more redrew the rows already shown")
                     day = heads[0][0]
                     page.click(f".dhead[data-day='{day}']"); page.wait_for_url(f"**from={day}&to={day}")
                     page.wait_for_selector(".mstrip span"); page.wait_for_timeout(300)

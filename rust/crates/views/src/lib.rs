@@ -11,6 +11,7 @@ mod pages;
 mod periods;
 pub mod py;
 mod recurring;
+mod search;
 pub mod status;
 pub mod tax;
 pub mod trials;
@@ -39,7 +40,11 @@ pub struct View {
     pub as_of: Day,
     pub recurring_annotated: AtomicBool,
     memo: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    lists: std::sync::Mutex<std::collections::VecDeque<(String, Value)>>,
 }
+
+/// The most transaction rows kept ready to send again. Every search and every "Show more" is a new list.
+const LIST_ROWS: usize = 2000;
 
 impl View {
     pub fn new(data: &HubData, hub: &Connection) -> Result<View, String> {
@@ -53,7 +58,7 @@ impl View {
     pub fn from_value(d: Value, hub: &Connection) -> Result<View, String> {
         let as_of = Day::parse_iso(d["as_of"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
         let tax = tax::Taxonomy::load(hub).map_err(|e| e.to_string())?;
-        Ok(View { d, tax, as_of, recurring_annotated: AtomicBool::new(false), memo: Default::default(),
+        Ok(View { d, tax, as_of, recurring_annotated: AtomicBool::new(false), memo: Default::default(), lists: Default::default(),
         })
     }
 }
@@ -69,6 +74,56 @@ impl View {
             m.insert(key.to_string(), v.clone());
         }
         Ok(v)
+    }
+
+    /// `memo` for a page of `items`: keeps the newest lists, up to `LIST_ROWS` rows.
+    pub fn memo_list<E>(&self, key: &str, f: impl FnOnce() -> Result<Value, E>) -> Result<Value, E> {
+        let lock = || self.lists.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, v)) = lock().iter().find(|(k, _)| k == key) {
+            return Ok(v.clone());
+        }
+        let v = f()?;
+        let size = |v: &Value| v["items"].as_array().map_or(0, Vec::len);
+        let mut lists = lock();
+        lists.push_back((key.to_string(), v.clone()));
+        let mut rows: usize = lists.iter().map(|(_, v)| size(v)).sum();
+        while rows > LIST_ROWS || lists.len() > 512 {
+            rows -= lists.pop_front().map_or(0, |(_, v)| size(&v));
+        }
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_browsing_keeps_only_the_newest_lists() {
+        let v = View { d: Value::Null, tax: tax::Taxonomy::new(vec![]), as_of: Day::parse_iso("2030-06-15").unwrap(),
+            recurring_annotated: AtomicBool::new(false), memo: Default::default(), lists: Default::default() };
+        let page = |n: usize| json!({"items": vec![n; 100], "offset": n});
+        for n in 0..167 {
+            assert_eq!(v.memo_list(&format!("offset={n}"), || Ok::<_, ()>(page(n))), Ok(page(n)));
+        }
+        let kept: usize = v.lists.lock().unwrap().iter().map(|(_, v)| v["items"].as_array().unwrap().len()).sum();
+        assert_eq!(kept, LIST_ROWS);
+        assert_eq!(v.memo_list("offset=166", || Err("made again")), Ok(page(166)));
+        assert_eq!(v.memo_list("offset=0", || Err("made again")), Err("made again"));
+        for n in 0..2000 {
+            v.memo_list(&format!("q={n}"), || Ok::<_, ()>(json!({"items": []}))).unwrap();
+        }
+        assert!(v.lists.lock().unwrap().len() <= 512);
+    }
+
+    #[test]
+    fn a_full_disk_is_said_plainly() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA max_page_count=2; CREATE TABLE t(x)").unwrap();
+        let refused = db.execute("INSERT INTO t VALUES(zeroblob(100000))", []).unwrap_err();
+        assert!(matches!(Fail::from(refused), Fail::Api(507, message, _) if message == DISK_FULL));
+        let other = db.execute("INSERT INTO missing VALUES(1)", []).unwrap_err();
+        assert!(matches!(Fail::from(other), Fail::Crash("OperationalError")));
     }
 }
 
@@ -105,8 +160,13 @@ pub enum Fail {
     Unavailable(String),
 }
 
+pub const DISK_FULL: &str = "The disk is full. Free some space, then try again.";
+
 impl From<rusqlite::Error> for Fail {
-    fn from(_: rusqlite::Error) -> Fail {
+    fn from(e: rusqlite::Error) -> Fail {
+        if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+            return err(507, DISK_FULL);
+        }
         Fail::Crash("OperationalError")
     }
 }

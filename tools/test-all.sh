@@ -84,7 +84,7 @@ for group in "${groups[@]}"; do
       for script in identity permissions; do
         step "native-$script" "$py" "tests/native_$script.py" "$bin" --baseline tests/data/pre-identity.sql
       done
-      for script in valuations money_paths alerts transactions long_history calendar_goals auth_hardening file_upload setup secrets; do
+      for script in valuations money_paths alerts transactions long_history bad_rows bank_sync upgrade_bank calendar_goals auth_hardening file_upload setup secrets; do
         step "native-$script" "$py" "tests/native_$script.py" "$bin"
       done
       for script in csrf publication widgets backup; do

@@ -19,7 +19,11 @@ pub fn money_sync(ctx: &Ctx) -> Result<Value, Fail> {
     let counts: i64 = ctx.money.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?;
     let f = |k: &str| item.as_ref().map_or(Value::Null, |i| i.at(k).clone());
     let ok = item.as_ref().filter(|i| !i.at("last_sync_ok").is_null()).map_or(Value::Null, |i| Value::from(truthy(i.at("last_sync_ok"))));
-    let err = item.as_ref().map_or(Value::Null, |i| crate::py::or(i.at("last_error_code"), i.at("item_error_code")).clone());
+    // The bank synced last can be fine while another one needs a sign-in.
+    let other = rows(ctx.money, "SELECT coalesce(item_error_code, last_error_code) AS code FROM items \
+                                 WHERE item_error_code IS NOT NULL OR last_sync_ok=0 ORDER BY last_sync_at DESC LIMIT 1", [])?.into_iter().next();
+    let other = other.map_or(Value::Null, |i| i.at("code").clone());
+    let err = item.as_ref().map_or(Value::Null, |i| crate::py::or(crate::py::or(i.at("last_error_code"), i.at("item_error_code")), &other).clone());
     Ok(json!({"institution": f("institution_name"), "last_sync_at": f("last_sync_at"), "last_sync_ok": ok, "last_ok_at": last_ok,
               "error_code": err, "transactions": counts}))
 }
@@ -42,13 +46,64 @@ pub fn sync_state(ctx: &Ctx) -> Res {
         let f = parse_dt(&fin)?.ok_or(Fail::Crash("ValueError"))?;
         let until = f.plus(10 * 60 * 1_000_000).ok_or(Fail::Crash("OverflowError"))?;
         let now = Dt::now_utc().drop_micros();
-        let cool = now.minus(&until).ok_or(Fail::Crash("TypeError"))? < 0;
+        // A finish in the future comes from a clock that was wrong.
+        let cool = (-10 * 60 * 1_000_000..0).contains(&now.minus(&until).ok_or(Fail::Crash("TypeError"))?);
         o.insert("cooldown_until".into(), Value::from(until.isoformat()));
         o.insert("cooldown".into(), Value::from(cool));
     } else {
         o.insert("cooldown".into(), Value::from(false));
     }
     Ok(st)
+}
+
+const BACKUP_LATE_H: i64 = 48;
+const HOUR: i64 = 3_600_000_000;
+/// How a backup says that a sync or import was running.
+pub const BACKUP_BUSY: &str = "background job active";
+
+/// The daily backup: null until the background jobs have tried one. `late` when none has worked for two days,
+/// also when the jobs themselves stopped. Not when other jobs still run without it: then the owner turned it off.
+fn backup_state(data_dir: &Path, now: &Dt) -> Value {
+    let state = crate::json::read_state(&data_dir.join("schedule.json")).unwrap_or(Value::Null);
+    let job = state.at("jobs").at("backup");
+    if !job.is_object() {
+        return Value::Null;
+    }
+    let parse = |v: &Value| v.as_str().and_then(Dt::parse).map(|d| d.with_utc());
+    // Files the owner made by hand count too. A date from the future was saved while the clock was wrong.
+    let files = std::fs::read_dir(data_dir.join("backups")).into_iter().flatten().flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let made = entry.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+        let s = name.to_str()?.strip_prefix("moneyhub-")?.strip_suffix("Z.tar.gz")?;
+        if s.len() != 15 || !s.is_ascii() {
+            return None;
+        }
+        // A name far ahead of the file's own time was given while the clock was wrong (see `backup::prune`).
+        Dt::parse(&format!("{}-{}-{}T{}:{}:{}+00:00", &s[..4], &s[4..6], &s[6..8], &s[9..11], &s[11..13], &s[13..15]))
+            .filter(|d| d.minus(&Dt::parse("1970-01-01T00:00:00+00:00").expect("a date")).is_some_and(|us| us / 1_000_000 - made <= 86_400))
+    });
+    let ran = if job.s("state") == "ok" { parse(job.at("at")) } else { None };
+    let age = |d: &Dt| now.minus(d).unwrap_or(0);
+    let last = files.chain(ran).chain(parse(job.at("ok_at"))).filter(|d| age(d) > -86_400_000_000).min_by_key(age);
+    let failed = job.s("state") == "failed";
+    let error = if failed { job.at("error").as_str().map(|e| e.trim_start_matches("RuntimeError: ")) } else { None };
+    // Meeting a running sync is not a fault: the next try is a minute away.
+    let busy = error.is_some_and(|e| e.contains(BACKUP_BUSY));
+    let waiting = |d: Dt| busy && age(&d) <= BACKUP_LATE_H * HOUR;
+    let late = match &last {
+        Some(d) => age(d) > BACKUP_LATE_H * HOUR,
+        None => !parse(job.at("since")).or_else(|| parse(job.at("at"))).is_some_and(waiting),
+    };
+    // A worker that has the backup on its list tries it at least once a day.
+    let tried = [job.at("at"), job.at("started")].into_iter().filter_map(parse).min_by_key(age);
+    let off = state.at("jobs").as_object().into_iter().flatten().any(|(name, other)| {
+        name != "backup"
+            && parse(other.at("at")).filter(|d| age(d) > -24 * HOUR).zip(tried.as_ref())
+                .is_some_and(|(other, tried)| other.minus(tried).is_some_and(|gap| gap > 36 * HOUR))
+    });
+    let late = late && !off;
+    let error = error.filter(|_| !off && (!busy || late));
+    json!({"last_ok_at": last.map(|d| d.isoformat()), "late": late, "error": error})
 }
 
 pub fn meta(ctx: &Ctx) -> Res {
@@ -66,9 +121,11 @@ pub fn meta(ctx: &Ctx) -> Res {
         "stale": stale_h.is_none_or(|h| h > ctx.cfg.stale_hours), "sync_ok": s.at("last_sync_ok"),
         "error": s.at("error_code"), "institution": s.at("institution"), "transactions": s.at("transactions"),
         "currency_excluded_count": rebuild::currency_exclusions(ctx.money)?.len(),
+        "unusable_count": rebuild::store::unusable(ctx.money)?,
         "today": ctx.today.iso(),
         "categories": tax.as_list(), "roles": roles(),
-        "sync": sync_state(ctx)?, "checks_ok": last.at("ok"), "checks_at": last.at("at"), "receipts": ctx.cfg.receipts}))
+        "sync": sync_state(ctx)?, "checks_ok": last.at("ok"), "checks_at": last.at("at"), "receipts": ctx.cfg.receipts,
+        "backup": backup_state(&ctx.cfg.data_dir, &Dt::now_utc().drop_micros())}))
 }
 
 pub fn roles() -> Value {
@@ -174,6 +231,7 @@ fn money_accounts(ctx: &Ctx) -> Result<Vec<Row>, Fail> {
                  ORDER BY a.type, a.subtype, a.name"), [])?;
     let excluded = rebuild::currency_exclusions(ctx.money)?;
     for account in &mut accounts {
+        rebuild::store::blank_huge(account);
         if excluded.contains(account.s("account_id")) {
             for key in ["current_cents", "available_cents", "limit_cents"] {
                 account.insert(key.into(), Value::Null);
@@ -216,7 +274,7 @@ fn institutions(items: &[Row], accounts: &[Row], syncing: bool, now: &Dt) -> Res
         let (status, text) = if syncing {
             ("syncing", "Syncing…".to_string())
         } else if truthy(&err) {
-            ("needs_attention", if login { "Needs attention" } else { "Sync failed" }.to_string())
+            ("needs_attention", if login || err.as_str() == Some("SIMPLEFIN_BANK_ERROR") { "Needs attention" } else { "Sync failed" }.to_string())
         } else {
             ("ok", age_text(&as_of, now)?)
         };
@@ -537,7 +595,7 @@ pub fn push(ctx: &Ctx) -> Res {
                                       [utc_stamp(local_midnight())], |r| r.get(0))?;
     let ready = pub_key.is_some();
     Ok(json!({"ready": ready, "public_key": pub_key,
-        "reason": if ready { Value::Null } else { Value::from("The server has no push key yet: run `plainbook push-key --write-public` once, with MONEYHUB_VAPID_KEY set.") },
+        "reason": if ready { Value::Null } else { Value::from("The server has no push key yet: run `plainbook push-key --generate` and follow its steps.") },
         "prefs": prefs, "delivered": delivered, "stale_hours": ctx.cfg.stale_hours, "devices": devices, "last_run": last, "queued": queued, "sent_today": sent, "cap": 3, "quiet": "22:00–07:00",
         "test_requested": ctx.cfg.data_dir.join("push-request").exists()}))
 }

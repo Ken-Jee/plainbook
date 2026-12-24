@@ -3,7 +3,7 @@ use crate::py::{self, Obj, Py, add_days, date, day10, month_end, truthy};
 use crate::taxonomy::{OUTFLOW_ROLES, Taxonomy};
 use indexmap::IndexMap;
 use money_core::{Cents, Day};
-use crate::tx::{Rule, Targets, Tx};
+use crate::tx::{Rules, Targets, Tx};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -916,7 +916,7 @@ pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Val
                       tax: &Taxonomy, receipt_cats: &HashMap<String, String>) -> Vec<Value> {
     let posted: HashMap<(String,String),String> = txns.iter().filter(|t|!t.t("pending") && t.t("pending_transaction_id"))
         .map(|t|((t.s("account_id").to_owned(),t.s("pending_transaction_id").to_owned()),t.s("transaction_id").to_owned())).collect();
-    let rules: Vec<Rule> = rules.iter().map(Rule::new).collect();
+    let rules = Rules::new(rules);
     let edits: HashMap<&str, MerchantEdit> = merchants.iter().map(|(k, r)| (k.as_str(), MerchantEdit::new(r, tax))).collect();
     type Named<'e> = (String, String, Option<&'e MerchantEdit>, Option<&'e MerchantEdit>, Option<(&'static str, Option<&'static str>)>);
     let mut names: HashMap<(Option<&str>, Option<&str>), Named> = HashMap::new();
@@ -960,20 +960,14 @@ pub fn apply_overlays(txns: Vec<Value>, merchants: &py::FastIndexMap<String, Val
                 src = "model";
                 confirmed = *ok;
             }
-            if !rules.is_empty() {
-                let targets = Targets::new(name.unwrap_or(""), mname.unwrap_or(""));
-                for rule in &rules {
-                    let r = rule.v;
-                    if rule.matches(&targets) {
-                        if r.t("category") {
-                            cat = tax.normalise(r.os("category"));
-                            src = "rule";
-                            confirmed = true;
-                        }
-                        if r.t("label") {
-                            label = value_str(r.at("label"));
-                        }
-                    }
+            for r in rules.matching(&Targets::new(name.unwrap_or(""), mname.unwrap_or(""))) {
+                if r.t("category") {
+                    cat = tax.normalise(r.os("category"));
+                    src = "rule";
+                    confirmed = true;
+                }
+                if r.t("label") {
+                    label = value_str(r.at("label"));
                 }
             }
             for e in [m, m_in].into_iter().flatten() {

@@ -195,7 +195,7 @@ def institutions(items: list[dict], accounts: list[dict], syncing: bool) -> list
         if syncing:
             status, text = "syncing", "Syncing…"
         elif err:
-            status, text = "needs_attention", "Needs attention" if err == "ITEM_LOGIN_REQUIRED" else "Sync failed"
+            status, text = "needs_attention", "Needs attention" if err in ("ITEM_LOGIN_REQUIRED", "SIMPLEFIN_BANK_ERROR") else "Sync failed"
         else:
             status, text = "ok", _age_text(as_of)
         accts = [{"id": opaque("a", a["account_id"]), "name": a.get("name"), "type": a.get("type"), "subtype": a.get("subtype"),

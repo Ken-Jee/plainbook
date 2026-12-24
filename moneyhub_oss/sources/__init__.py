@@ -51,6 +51,10 @@ class SourcesFailed(Exception):
         self.counts = counts
 
 
+def failure(name: str, error: Exception) -> str:
+    return f"{name} sync failed: {str(error)[:400] or type(error).__name__}"
+
+
 class Several:
     """Several sources synced one after another, as the Rust sync does."""
 
@@ -58,19 +62,20 @@ class Several:
         self.names, self.name = names, "+".join(names)
 
     def sync(self, cfg) -> dict:
-        counts, errors = {}, []
+        counts, errors, notes = {}, [], []
         for name in self.names:
             try:
                 got = get(name).sync(cfg) or {}
             except Exception as e:
-                errors.append(f"{name} sync failed: {str(e)[:140] or type(e).__name__}")
+                errors.append(failure(name, e))
                 continue
             for k in ("added", "modified", "removed"):
                 if isinstance(got.get(k), int):
                     counts[k] = counts.get(k, 0) + got[k]
+            notes += [got["note"]] if got.get("note") else []
         if errors:
-            raise SourcesFailed("; ".join(errors), counts)
-        return counts
+            raise SourcesFailed("; ".join(errors + notes), counts)
+        return {**counts, "note": "; ".join(notes)} if notes else counts
 
 
 def active(cfg) -> list[str]:

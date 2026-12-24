@@ -85,7 +85,7 @@ fn check_size(size: u64, max: u64) -> Result<()> {
     if size > max {
         Err(error(
             "LimitExceeded",
-            format!("intake: the file is larger than {max} bytes"),
+            format!("intake: the file is larger than {}", crate::size_text(max, false)),
         ))
     } else {
         Ok(())
@@ -201,8 +201,8 @@ fn zip_info<'a>(bytes: &'a [u8], limits: &Limits) -> Result<zip::ZipArchive<Curs
             return Err(error(
                 "LimitExceeded",
                 format!(
-                    "intake: the zip entry {short:?} is larger than {} bytes",
-                    limits.max_bytes
+                    "intake: the zip entry {short:?} is larger than {}",
+                    crate::size_text(limits.max_bytes, false)
                 ),
             ));
         }

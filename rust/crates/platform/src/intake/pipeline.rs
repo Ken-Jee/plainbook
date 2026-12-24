@@ -147,6 +147,7 @@ fn process_file(
             value["parser"] = json!(name);
             value["parser_version"] = json!(version);
             value["preset"] = json!(options.preset);
+            value["error"] = json!(message);
             return Ok(value);
         }
     };
@@ -197,7 +198,8 @@ fn process_file(
                     Some(&message),
                     None,
                 )?;
-                value = out(sha, "failed");
+                value = result(sha, &row, "failed");
+                value["error"] = json!(message);
                 value["parser"] = json!(name);
                 value["parser_version"] = json!(version);
                 value["rows"] = json!(rows.len());
@@ -254,6 +256,7 @@ fn process_file(
                 None,
             )?;
             value["status"] = json!("failed");
+            value["error"] = json!(message);
         }
     }
     Ok(value)
@@ -323,6 +326,7 @@ fn process(
             ));
             let mut value = out(&child, "failed");
             value["name"] = json!(entry_name);
+            value["error"] = json!("a nested zip is refused");
             entries.push(value);
             continue;
         }
@@ -350,8 +354,14 @@ fn process(
         .into_iter()
         .find(|status| entries.iter().any(|entry| entry.s("status") == *status))
         .unwrap_or("unsupported");
-    cat.record(sha, None, None, Some(status), None, None)?;
+    // a zip that did not load says which file in it stopped it, and why
+    let why = entries
+        .iter()
+        .find(|e| ["failed", "needs_manual"].contains(&status) && e.s("status") == status && !e.s("error").is_empty())
+        .map(|e| format!("{}: {}", e.s("name"), e.s("error")));
+    cat.record(sha, None, None, Some(status), why.as_deref(), None)?;
     let mut value = result(sha, &row, status);
+    value["error"] = json!(why);
     for (i, key) in ["added", "modified", "removed", "transactions"]
         .iter()
         .enumerate()

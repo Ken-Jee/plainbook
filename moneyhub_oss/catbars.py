@@ -199,7 +199,7 @@ def figures(period: str, txns: list[dict], tax, as_of: date, ts: dict, recurring
 
 def _all_time(rows: list[dict], tax, as_of: date, nodes: list[str], first: dict[str, str]) -> dict:
     cur = as_of.isoformat()[:7]
-    total = engine.rollup(_sum_by(rows, date(1970, 1, 1), as_of), tax)
+    total = engine.rollup(_sum_by(rows, date.min, as_of), tax)
     by_month: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for t in rows:
         if t["date"][:10] <= as_of.isoformat():

@@ -4,6 +4,7 @@ import hashlib
 import io
 import http.client
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -547,19 +548,7 @@ int rename(const char *from,const char *to) {
         result=self.command('restore',archive,'--force',env=env,good=False);self.assertEqual(result.returncode,77)
         with sqlite3.connect(bank) as c:c.execute('SELECT count(*) FROM transactions').fetchone()
         c.close()
-        journal=self.data/'restore-journal.json';state=json.loads(journal.read_text())
-        def discard(path):
-            if path.is_dir():shutil.rmtree(path)
-            elif path.exists():path.unlink()
-        for move in state['moves']:
-            destination=Path(move['dest']);previous=Path(move['old']);staged=Path(move['new'])
-            if previous.exists():
-                discard(destination)
-                previous.rename(destination)
-            elif not move['had_old'] and not staged.exists():
-                discard(destination)
-            discard(staged)
-        journal.unlink()
+        self.command('migrate','--status')
         self.assertEqual(logical(bank),before)
         self.app.start();self.app.login()
 
@@ -648,31 +637,275 @@ int rename(const char *from,const char *to) {
         self.assertTrue((data/'hub.sqlite').is_file())
         self.app.env=env;self.app.start();self.app.login()
 
-    def test_process_interruption_journal_blocks_start_and_manual_recovery_restores_generation(self):
+    def interrupt(self, archive, dest, env=None):
+        """kill -9 the restore right after it put the new `dest` in place."""
+        env=dict(env or self.app.env,LD_PRELOAD=str(self.fault_library()),CHECKPOINT_FAULT_DEST=str(dest),CHECKPOINT_FAULT_MODE='crash')
+        self.assertEqual(self.command('restore',archive,'--force',env=env,good=False).returncode,77)
+        journal=Path(env['MONEYHUB_DATA_DIR'])/'restore-journal.json'
+        self.assertEqual(json.loads(journal.read_text())['state'],'installing')
+        return journal
+
+    def leftovers(self):
+        return [p for p in self.root.rglob('*') if p.name.startswith(('.restore-','restore-journal'))]
+
+    def test_a_restore_killed_partway_puts_the_old_data_back_at_the_next_start(self):
         archive=self.backup();self.app.stop()
         with sqlite3.connect(self.data/'hub.sqlite') as c:c.execute("INSERT OR REPLACE INTO settings VALUES('after-checkpoint','crash-recovery')")
-        before={name:logical(self.data/name) for name in ['hub.sqlite','passkeys.sqlite']}
-        bank=Path(self.app.env['MONEYHUB_BANK_DB']);before_bank=logical(bank)
-        env=dict(self.app.env,LD_PRELOAD=str(self.fault_library()),CHECKPOINT_FAULT_DEST=str(self.data/'hub.sqlite'),CHECKPOINT_FAULT_MODE='crash')
-        result=self.command('restore',archive,'--force',env=env,good=False);self.assertEqual(result.returncode,77)
-        journal=self.data/'restore-journal.json';state=json.loads(journal.read_text());self.assertEqual(state['state'],'installing')
-        self.app.start(fail=True)
-
-        for row in state['moves']:
-            dest,old,new=map(Path,[row['dest'],row['old'],row['new']])
-            if old.exists():
-                if dest.is_dir():shutil.rmtree(dest)
-                elif dest.exists():dest.unlink()
-                old.rename(dest)
-            elif not row['had_old'] and not new.exists() and dest.exists():
-                if dest.is_dir():shutil.rmtree(dest)
-                else:dest.unlink()
-            if new.is_dir():shutil.rmtree(new)
-            elif new.exists():new.unlink()
-        journal.unlink()
-        for name,value in before.items():self.assertEqual(logical(self.data/name),value)
-        self.assertEqual(logical(bank),before_bank)
+        c.close()
+        bank=Path(self.app.env['MONEYHUB_BANK_DB'])
+        stores=[self.data/'hub.sqlite',self.data/'passkeys.sqlite',bank]
+        before=[logical(p) for p in stores];photo=(self.data/'receipts/synthetic.pending').read_bytes()
+        for dest in (self.data/'hub.sqlite',bank,self.data/'receipts'):
+            with self.subTest(killed_after=dest.name):
+                self.interrupt(archive,dest)
+                result=self.command('migrate','--status')
+                self.assertIn('your data from before it was put back',result.stderr)
+                self.assertEqual([logical(p) for p in stores],before)
+                self.assertEqual((self.data/'receipts/synthetic.pending').read_bytes(),photo)
+                self.assertEqual(self.leftovers(),[])
         self.app.start();self.app.login()
+
+    def test_a_restore_killed_on_a_new_machine_can_simply_run_again(self):
+        archive=self.backup();data,env=self.destination()
+        self.interrupt(archive,data/'hub.sqlite',env)
+        result=self.command('restore',archive,env=env)
+        self.assertIn('run the restore again',result.stdout)
+        self.assertEqual(logical(data/'hub.sqlite'),logical(self.data/'hub.sqlite'))
+        self.assertEqual(logical(Path(env['MONEYHUB_BANK_DB'])),logical(Path(self.app.env['MONEYHUB_BANK_DB'])))
+        self.assertEqual(self.leftovers(),[])
+
+    def test_a_restore_killed_while_cleaning_up_keeps_the_restored_data(self):
+        archive=self.backup();self.app.stop();wanted=logical(self.data/'hub.sqlite')
+        with sqlite3.connect(self.data/'hub.sqlite') as c:c.execute("INSERT OR REPLACE INTO settings VALUES('after-checkpoint','x')")
+        c.close()
+        journal=self.interrupt(archive,self.data/'logos')
+        # Finish the swap by hand, as the restore would have, then stop at the clean-up.
+        state=json.loads(journal.read_text())
+        for move in state['moves']:
+            dest,old,new=(Path(move[k]) for k in ('dest','old','new'))
+            if dest.exists() and not old.exists() and move['had_old']:dest.rename(old)
+            if new.exists():new.rename(dest)
+        journal.write_text(json.dumps(dict(state,state='committed')))
+        self.app.start();self.app.login();self.app.stop()
+        self.assertEqual(self.leftovers(),[])
+        with sqlite3.connect(self.data/'hub.sqlite') as c:self.assertFalse(c.execute("SELECT 1 FROM settings WHERE key='after-checkpoint'").fetchone())
+        c.close()
+
+    def test_a_journal_for_another_folder_is_never_acted_on(self):
+        archive=self.backup();self.app.stop()
+        journal=self.interrupt(archive,self.data/'hub.sqlite');state=json.loads(journal.read_text())
+        victim=self.root/'other.txt';victim.write_text('keep')
+        for change in ({'dest':str(victim)},{'old':str(victim)},{'new':str(victim)}):
+            with self.subTest(change=list(change)):
+                journal.write_text(json.dumps(dict(state,moves=[dict(state['moves'][0],**change),*state['moves'][1:]])))
+                self.assertIn('unfinished restore',self.command('migrate','--status',good=False).stderr)
+                self.assertEqual(victim.read_text(),'keep')
+
+    def test_a_backup_without_files_leaves_the_photos_in_place(self):
+        archive=self.backup(no_files=True);self.app.stop()
+        (self.data/'file-uploads').mkdir(exist_ok=True);(self.data/'file-uploads/later.upload').write_bytes(b'x')
+        self.command('restore',archive,'--force')
+        for role in ['receipts','intake','logos']:self.assertTrue((self.data/role/'synthetic.pending').is_file(),role)
+        self.assertFalse((self.data/'file-uploads').exists())
+
+    def test_an_upgrade_saves_the_databases_first(self):
+        self.app.stop()
+        hub=self.data/'hub.sqlite'
+        with sqlite3.connect(hub) as c:  # what 0.1.0 had: version 22
+            c.executescript("DROP VIEW budget_versions; DROP TRIGGER budget_stop; DROP TRIGGER budget_resume; DROP TRIGGER budget_move; DROP TRIGGER budget_drop; DROP TABLE budget_stops; DELETE FROM schema_migrations WHERE version>22")
+        c.close();before=logical(hub);photo=self.data/'receipts/synthetic.pending'
+        self.app.start();self.app.login();self.app.stop()
+        saved=list((self.data/'backups').glob('moneyhub-before-v*.tar.gz'));self.assertEqual(len(saved),1)
+        self.app.start();self.app.stop()
+        self.assertEqual(len(list((self.data/'backups').iterdir())),1,'only an update makes one')
+        self.command('restore',saved[0],'--force')
+        self.assertEqual(logical(hub),before);self.assertTrue(photo.is_file())
+
+    def test_an_upgrade_behind_a_linked_folder_still_saves_a_copy_and_starts(self):
+        self.app.stop()
+        with sqlite3.connect(self.data/'hub.sqlite') as c:c.executescript("DROP VIEW budget_versions; DROP TRIGGER budget_stop; DROP TRIGGER budget_resume; DROP TRIGGER budget_move; DROP TRIGGER budget_drop; DROP TABLE budget_stops; DELETE FROM schema_migrations WHERE version>22")
+        c.close();self.data.rename(self.root/'big');self.data.symlink_to(self.root/'big')
+        self.app.start();self.app.login();self.app.stop()
+        copy=next((self.root/'big/backups').glob('moneyhub-before-v*'))
+        with sqlite3.connect(copy/'hub.sqlite') as c:self.assertEqual(c.execute('SELECT max(version) FROM schema_migrations').fetchone()[0],22)
+        c.close();self.assertTrue((copy/'bank.sqlite').is_file())
+
+    def forget_version(self):
+        """The program that used this data last was 0.1.1: it has the same database version and leaves no name."""
+        with sqlite3.connect(self.data/'hub.sqlite') as c:c.execute("DELETE FROM settings WHERE key='app.version'")
+        c.close()
+
+    def copies(self):
+        return sorted((self.data/'backups').glob('moneyhub-before-v*'))
+
+    def test_an_update_with_the_same_database_version_saves_a_copy_too(self):
+        self.app.stop();self.forget_version();before=logical(self.data/'hub.sqlite')
+        self.app.start();self.app.login();self.app.stop()
+        saved=self.copies();self.assertEqual(len(saved),1)
+        self.app.start();self.app.stop();self.assertEqual(self.copies(),saved,'the same version makes no other')
+        self.command('restore',saved[0],'--force')
+        self.assertEqual(logical(self.data/'hub.sqlite'),before)
+        self.app.start();self.app.stop()
+        self.assertEqual(len(self.copies()),2,'the restored data is older again')
+
+    def test_an_upgrade_that_keeps_failing_makes_one_copy(self):
+        self.app.stop();hub=self.data/'hub.sqlite'
+        with sqlite3.connect(hub) as c:  # version 22, with something in the way of step 23
+            c.executescript("DROP VIEW budget_versions; DROP TRIGGER budget_stop; DROP TRIGGER budget_resume; DROP TRIGGER budget_move; DROP TRIGGER budget_drop; DROP TABLE budget_stops; DELETE FROM schema_migrations WHERE version>22; CREATE VIEW budget_stops AS SELECT 1 AS category")
+        c.close()
+        stopped=self.data/'backups/.backup-stopped/snapshot';stopped.mkdir(parents=True);(stopped/'bank.sqlite').write_bytes(b'x'*9999)
+        for _ in range(3):
+            self.assertIn('budget_stops',self.serve_error());time.sleep(1.05)
+        self.assertEqual(len(self.copies()),1);self.assertEqual(list((self.data/'backups').iterdir()),self.copies(),'the stopped copy is gone')
+        # The owner goes back to the older program and uses it. Then the old copy lacks that.
+        with sqlite3.connect(hub) as c:c.execute("INSERT OR REPLACE INTO settings VALUES('later','kept')")
+        c.close();self.serve_error();self.assertEqual(len(self.copies()),2)
+        with sqlite3.connect(hub) as c:c.execute('DROP VIEW budget_stops')
+        c.close();self.app.start();self.app.login();self.app.stop()
+        self.assertFalse((self.data/'upgrade.json').exists() or (self.data/'upgrading').exists())
+        with tarfile.open(self.copies()[-1]) as t,tempfile.TemporaryDirectory(dir=self.root) as d:
+            t.extract('hub.sqlite',d,filter='data');self.assertIn("'later','kept'",'\n'.join(logical(Path(d)/'hub.sqlite')))
+
+    def test_a_start_clears_what_a_finished_upgrade_left(self):
+        self.app.stop();left=[self.data/'upgrading',self.data/'upgrade.json']
+        left[0].write_text('1\n');left[1].write_text('{}')
+        self.app.start();self.assertEqual([p.name for p in left if p.exists()],[]);self.assertEqual(self.copies(),[])
+
+    def test_a_copy_name_that_is_taken_only_costs_a_moment(self):
+        """The program was stopped right after it made the copy, and is started again within the same second."""
+        version=self.command('--version').stdout.split()[-1]
+        for folder in (False,True):
+            self.app.stop();self.forget_version()
+            if folder:
+                self.data.rename(self.root/'big');self.data.symlink_to(self.root/'big')  # a linked folder gets plain copies
+                bank=self.data/'bank.sqlite';shutil.copy(self.app.env['MONEYHUB_BANK_DB'],bank);self.app.env['MONEYHUB_BANK_DB']=str(bank)
+            backups=self.data/'backups';backups.mkdir(exist_ok=True);old=set(self.copies());now=time.time()
+            for n in range(2):
+                p=backups/(time.strftime(f'moneyhub-before-v{version}-%Y%m%dT%H%M%SZ',time.gmtime(now+n))+('' if folder else '.tar.gz'))
+                if p in old:continue
+                old.add(p)
+                if folder:p.mkdir();(p/'hub.sqlite').write_bytes(b'x')
+                else:p.write_bytes(b'x')
+            self.app.start();made=set(self.copies())-old
+            self.assertEqual([p.is_dir() for p in made],[folder],'one copy, of the usual kind')
+
+    def test_only_the_newest_copies_from_upgrades_stay(self):
+        self.app.stop();backups=self.data/'backups';backups.mkdir(exist_ok=True)
+        old=[backups/f'moneyhub-before-v0.1.{n}-2020010{n}T000000Z' for n in range(1,6)]
+        for p in old:p.mkdir();(p/'hub.sqlite').write_bytes(b'x')
+        daily=backups/'moneyhub-20200101T000000Z.tar.gz';daily.write_bytes(b'x')
+        self.forget_version();self.app.start();self.app.stop()
+        self.assertEqual([p for p in self.copies() if p in old],old[-2:]);self.assertEqual(len(self.copies()),3);self.assertTrue(daily.exists())
+
+    def test_a_copy_that_is_a_folder_goes_back_as_the_guide_says(self):
+        """Runs the guide's own lines."""
+        self.app.stop();self.forget_version()
+        self.data.rename(self.root/'big');self.data.symlink_to(self.root/'big')  # a linked folder gets plain copies
+        bank=self.data/'bank.sqlite';shutil.copy(self.app.env['MONEYHUB_BANK_DB'],bank);self.app.env['MONEYHUB_BANK_DB']=str(bank)
+        before=[logical(self.data/n) for n in ('hub.sqlite','bank.sqlite','passkeys.sqlite')]
+        self.app.start();cookie=self.app.login()
+        self.app.api('POST','/api/bills',{'label':'After the update','amount_cents':100,'due_day':3},cookie=cookie,status=201);self.app.stop()
+        copy=self.copies()[0];self.assertTrue(copy.is_dir())
+        guide=(Path(__file__).parents[1]/'docs/install.md').read_text().split('**If the copy is a folder**')[1]
+        lines=guide.split('```sh\n')[1].split('```')[0].replace('moneyhub-before-v0.1.3-20270115T080000Z',copy.name)
+        subprocess.run(['sh','-eu','-c',lines],cwd=self.data,check=True)
+        self.assertEqual([logical(self.data/n) for n in ('hub.sqlite','bank.sqlite','passkeys.sqlite')],before)
+        self.assertEqual(stat.S_IMODE((self.data/'hub.sqlite').stat().st_mode),0o600)
+        self.app.start();self.app.login()
+
+    def test_saving_goes_on_while_a_large_backup_runs(self):
+        with sqlite3.connect(self.app.env['MONEYHUB_BANK_DB']) as c:  # 16 MB
+            c.execute('CREATE TABLE filler(x)');c.executemany('INSERT INTO filler VALUES(?)',((os.urandom(4000),) for _ in range(4000)))
+        c.close()
+        done=subprocess.Popen([str(BINARY),'schedule','--once','--jobs','backup'],env=self.app.env,stdout=subprocess.PIPE,text=True)
+        waits=[]
+        while done.poll() is None:
+            start=time.monotonic()
+            self.app.api('POST','/api/bills',{'label':f'During {len(waits)}','amount_cents':100,'due_day':3},cookie=self.cookie,status=201)
+            waits.append(time.monotonic()-start)
+        self.assertIn('ok',done.communicate()[0]);self.assertLess(max(waits),3)
+
+    def test_a_photo_deleted_during_a_backup_is_still_in_it(self):
+        """The file goes right after the databases were read. The backup must match them."""
+        for n in range(40):(self.data/f'receipts/p{n}.jpg').write_bytes(os.urandom(500_000))
+        names={p.name for p in (self.data/'receipts').iterdir()}
+        done=subprocess.Popen([str(BINARY),'backup','--out',str(self.out)],env=self.app.env,stdout=subprocess.PIPE,text=True)
+        while done.poll() is None and not list(self.out.glob('.backup-*/.linked-*/40')):time.sleep(.0005)
+        for n in range(40):(self.data/f'receipts/p{n}.jpg').unlink()
+        self.assertEqual(done.wait(20),0,done.stdout.read())
+        with tarfile.open(next(self.out.glob('*.tar.gz'))) as t:
+            self.assertEqual({Path(n).name for n in t.getnames() if n.startswith('receipts/')},names)
+
+    def test_a_first_backup_that_meets_a_running_sync_is_not_a_fault(self):
+        with open(self.data/'heavy.lock','a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX);self.command('schedule','--once','--jobs','backup',good=False)
+            self.assertEqual(self.app.api('GET','/api/meta',cookie=self.cookie)['backup'],{'last_ok_at':None,'late':False,'error':None})
+            state=json.loads((self.data/'schedule.json').read_text());job=state['jobs']['backup']
+            job['since']='2020-01-01T00:00:00+00:00';(self.data/'schedule.json').write_text(json.dumps(state))
+            self.assertTrue(self.app.api('GET','/api/meta',cookie=self.cookie)['backup']['late'],'but not for days')
+        job['at']=time.strftime('%Y-%m-%dT%H:%M:%S+00:00',time.gmtime(time.time()-61));(self.data/'schedule.json').write_text(json.dumps(state))
+        self.assertIn('"state": "ok"',self.command('schedule','--once','--jobs','backup').stdout,'and the next try is a minute later')
+
+    def test_the_warning_ends_when_the_backup_job_is_turned_off(self):
+        ago=lambda h:time.strftime('%Y-%m-%dT%H:%M:%S+00:00',time.gmtime(time.time()-h*3600))
+        jobs={'backup':{'at':ago(72),'state':'ok','error':None,'ok_at':ago(72)},'push':{'at':ago(72),'state':'ok','error':None}}
+        def late():
+            (self.data/'schedule.json').write_text(json.dumps({'jobs':jobs}))
+            return self.app.api('GET','/api/meta',cookie=self.cookie)['backup']['late']
+        self.assertTrue(late(),'every job stopped')
+        jobs['push']['at']=ago(0);self.assertFalse(late(),'the others run without it')
+        jobs['backup']['started']=ago(1);self.assertTrue(late(),'it starts, but never comes to an end')
+        jobs['backup'].update(at=ago(1),state='failed',error='RuntimeError: No space left on device');self.assertTrue(late(),'it runs, but fails')
+
+    def test_backups_dated_by_a_wrong_clock_do_not_push_out_new_ones(self):
+        backups=self.data/'backups';backups.mkdir(exist_ok=True);now=time.time()
+        name=lambda t:backups/time.strftime('moneyhub-%Y%m%dT%H%M%SZ.tar.gz',time.gmtime(t))
+        def plant(t):name(t).write_bytes(b'x');os.utime(name(t),(t,t));return name(t)
+        real=[plant(now-86400*n) for n in range(1,7)]
+        for n in range(2,42):plant(now+86400*n)
+        self.command('schedule','--once','--jobs','backup')
+        made=[p for p in backups.iterdir() if p.stat().st_size>1]
+        self.assertEqual(len(made),1,"today's backup is there");self.assertTrue(all(p.exists() for p in real))
+        self.assertLessEqual(len(list(backups.iterdir())),22)
+
+    def test_a_worker_that_dies_in_the_backup_leaves_a_try_behind(self):
+        old=time.strftime('%Y-%m-%dT%H:%M:%S+00:00',time.gmtime(time.time()-72*3600));state=self.data/'schedule.json'
+        state.write_text(json.dumps({'jobs':{'backup':{'at':old,'state':'ok','error':None,'ok_at':old},'push':{'at':old,'state':'ok','error':None}}}))
+        photos=self.data/'receipts';photos.mkdir(exist_ok=True)
+        for n in range(40):(photos/f'{n}.jpg').write_bytes(os.urandom(4_000_000))
+        process=subprocess.Popen([str(BINARY),'schedule','--once','--jobs','backup'],env=self.app.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        until=time.monotonic()+20
+        while time.monotonic()<until and 'started' not in state.read_text():time.sleep(.005)
+        process.kill();process.wait()
+        jobs=json.loads(state.read_text());self.assertEqual(jobs['jobs']['backup']['at'],old,'the backup did not end')
+        jobs['jobs']['push']['at']=time.strftime('%Y-%m-%dT%H:%M:%S+00:00',time.gmtime());state.write_text(json.dumps(jobs))
+        self.assertTrue(self.app.api('GET','/api/meta',cookie=self.cookie)['backup']['late'])
+
+    def test_start_problems_are_said_plainly(self):
+        self.app.stop();hub=self.data/'hub.sqlite'
+        with sqlite3.connect(hub) as c:c.execute("INSERT INTO schema_migrations VALUES(999,'later','x')")
+        c.close()
+        self.assertIn('newer Plainbook',self.serve_error())
+        hub.write_bytes(hub.read_bytes()[:20000])
+        self.assertIn('is damaged',self.serve_error())
+        if os.getuid():
+            hub.chmod(0)
+            self.assertIn('must own the data folder',self.serve_error())
+
+    def serve_error(self):
+        (self.root/'server.log').write_text('');self.app.start(fail=True);self.app.procs.clear()
+        return (self.root/'server.log').read_text()
+
+    def test_the_app_reports_a_daily_backup_that_fails(self):
+        self.assertIsNone(self.app.api('GET','/api/meta',cookie=self.cookie)['backup'])
+        (self.data/'intake/unsafe\\name').write_bytes(b'unreadable path')
+        self.command('schedule','--once','--jobs','backup',good=False)
+        state=self.app.api('GET','/api/meta',cookie=self.cookie)['backup']
+        self.assertTrue(state['late']);self.assertIsNone(state['last_ok_at']);self.assertTrue(state['error'])
+        (self.data/'intake/unsafe\\name').unlink();(self.data/'schedule.json').unlink()
+        self.command('schedule','--once','--jobs','backup')
+        state=self.app.api('GET','/api/meta',cookie=self.cookie)['backup']
+        self.assertFalse(state['late']);self.assertTrue(state['last_ok_at']);self.assertIsNone(state['error'])
 
 
 def main():

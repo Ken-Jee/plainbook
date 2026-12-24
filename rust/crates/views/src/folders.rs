@@ -223,7 +223,7 @@ pub fn folder_page(ctx: &Ctx, slug: &str, q: &Q) -> Res {
     let members = arr(&fd["members"][&fid]);
     let ids_v = fd["membership"].get(&fid).ok_or(Fail::Crash("KeyError"))?;
     let ids = arr(ids_v);
-    let rows: Vec<&Value> = ids.iter().map(|i| fd["rows"].get(i.as_str().unwrap_or("")).ok_or(Fail::Crash("KeyError"))).collect::<Result<_, _>>()?;
+    let rows: Vec<&Value> = ids.iter().map(|i| rebuild::folders::row(d, i.as_str().unwrap_or("")).ok_or(Fail::Crash("KeyError"))).collect::<Result<_, _>>()?;
     let in_month: Vec<&Value> = rows.iter().copied().filter(|t| t.s("date").get(..7) == Some(month.as_str())).collect();
     let spend = fig["by_month"].get(&month).map(crate::py::int).unwrap_or(0);
     let typical_v = if !ids.is_empty() { typical(&fig["by_month"], &ts["typical_from"]) } else { Value::Null };

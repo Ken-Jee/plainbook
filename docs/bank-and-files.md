@@ -73,7 +73,7 @@ MONEYHUB_SIMPLEFIN_SETUP_TOKEN=the-setup-token
 
 If you already have a long-lived SimpleFIN access URL, set `MONEYHUB_SIMPLEFIN_ACCESS_URL` instead.
 
-SimpleFIN allows roughly 24 requests per day, so Plainbook syncs it every 4 hours and checks the last 7 days for late changes.
+SimpleFIN allows 24 requests a day. Plainbook syncs every 4 hours, checks the last 7 days for late changes and never sends more than 24 in a day. When they are used up, it waits and says so. SimpleFIN wants no more than 45 days in one request, so Plainbook asks for 44 days at a time: the first sync brings about 13 months, newest first, and the next few syncs bring the rest of the two years. When a pending charge posts, your note, category, split and folder move to the posted charge if the account, shop and amount match. If two charges fit equally well, they stay where they were. If one bank needs you to sign in again, the others still sync, and **Settings › Sync and checks** shows the bank's message.
 
 SimpleFIN links must use `https://` and point to a public internet address — local network, loopback, and link-local addresses are refused (plain `http://` is only allowed to `127.0.0.1` for test servers). Responses over 10 MB are refused.
 

@@ -218,7 +218,7 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
         let dir = inbox(&cfg.data_dir);
         let limit = cfg.intake_max_mb.max(1).saturating_mul(1024 * 1024);
         let presets = preset_names();
-        let conn = hub_store::hubdb::open(&cfg.hub_db(), true)?;
+        let conn = crate::backup::open_hub(cfg)?;
         let mut host = Host::start(cfg, &[]);
         let _held = hub_store::heavylock::hold(&cfg.data_dir, true).map_err(|e| e.to_string())?;
         for id in &ids {

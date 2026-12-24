@@ -45,6 +45,11 @@ class PlaidSourceCase(unittest.TestCase):
     def rows(self, sql, args=()):
         return self.store.db.execute(sql, args).fetchall()
 
+    def pages(self, *answers):
+        """Plaid's next answers to /transactions/sync, in order. Works for the Rust program too (native_bank_sync.py)."""
+        blank = dict(added=[], modified=[], removed=[], has_more=False, transactions_update_status="NOT_READY")
+        return mock.patch.object(self.fake, "_sync", side_effect=[(200, {**blank, **a}) for a in answers])
+
 
 class PlaidSync(PlaidSourceCase):
     def test_a_full_pass_stores_institutions_accounts_balances_and_transactions(self):
@@ -80,6 +85,49 @@ class PlaidSync(PlaidSourceCase):
         self.fake.add(1)
         self.assertEqual(self.src.sync(self.cfg)["added"], 1)
         self.assertEqual(self.rows("SELECT last_sync_ok FROM items"), [(1,)])
+
+    def test_a_new_bank_whose_history_is_not_ready_is_connected_not_failed(self):
+        _, item = self.connect()
+        with self.pages({"next_cursor": ""}):
+            self.assertEqual(self.src.sync(self.cfg)["added"], 0)
+        self.assertEqual(self.rows("SELECT last_sync_ok,last_error_code,cursor FROM items"), [(1, None, None)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM balances"), [(2,)])
+        self.fake.add(3)
+        self.assertEqual(self.src.sync(self.cfg)["added"], 3)
+        # Waiting again, after the saved place was reset, must not clear what is stored.
+        self.store.reset_cursor(item)
+        with self.pages({"next_cursor": ""}):
+            self.assertEqual(self.src.sync(self.cfg)["removed"], 0)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM transactions"), [(3,)])
+
+    def test_a_charge_removed_on_one_page_and_added_on_a_later_one_is_kept(self):
+        row, other = self.fake.add(2)
+        self.connect()
+        self.src.sync(self.cfg)
+        with self.pages({"removed": [{"transaction_id": t["transaction_id"]} for t in (row, other)], "has_more": True, "next_cursor": "x"},
+                        {"added": [dict(row, amount=9)], "next_cursor": "y"}):
+            self.src.sync(self.cfg)
+        self.assertEqual(self.rows("SELECT transaction_id,amount_cents FROM transactions"), [(row["transaction_id"], 900)])
+
+    def test_a_charge_changed_removed_and_added_again_ends_with_the_last_amount(self):
+        row, = self.fake.add(1)
+        self.connect()
+        self.src.sync(self.cfg)
+        with self.pages({"modified": [dict(row, amount=13)], "has_more": True, "next_cursor": "x"},
+                        {"removed": [{"transaction_id": row["transaction_id"]}], "has_more": True, "next_cursor": "y"},
+                        {"added": [dict(row, amount=40)], "next_cursor": "z"}):
+            self.src.sync(self.cfg)
+        self.assertEqual(self.rows("SELECT transaction_id,amount_cents FROM transactions"), [(row["transaction_id"], 4000)])
+
+    def test_one_bank_that_cannot_be_saved_does_not_stop_the_next(self):
+        self.fake.add(2)
+        self.fake.access["x"] = "a_first"
+        self.store.upsert_item("a_first", "sandbox", self.cipher.encrypt("x"), "ins", "First Bank", None, None, None)
+        self.connect()
+        self.store.db.execute("CREATE TRIGGER t BEFORE UPDATE ON items WHEN NEW.item_id='a_first' AND NEW.last_sync_at IS OLD.last_sync_at"
+                              " BEGIN SELECT RAISE(ABORT,'full'); END")
+        self.assertEqual(self.src.sync(self.cfg)["added"], 2)
+        self.assertEqual(self.rows("SELECT ok,error_code FROM sync_runs ORDER BY id"), [(0, "SAVE_FAILED"), (1, None)])
 
     def test_missing_item_or_invalid_accounts_are_failed_runs(self):
         self.connect()

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import hubdb
+from ..sizes import size_text
 
 ARCHIVE_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError)
 
@@ -90,10 +91,10 @@ def _read_limited(source, max_bytes: int) -> bytes:
         if not path.is_file():
             raise UnsupportedFile("intake: the source is not a regular file")
         if path.stat().st_size > max_bytes:
-            raise LimitExceeded(f"intake: the file is larger than {max_bytes} bytes")
+            raise LimitExceeded(f"intake: the file is larger than {size_text(max_bytes)}")
         content = path.read_bytes()
     if len(content) > max_bytes:
-        raise LimitExceeded(f"intake: the file is larger than {max_bytes} bytes")
+        raise LimitExceeded(f"intake: the file is larger than {size_text(max_bytes)}")
     return content
 
 
@@ -125,7 +126,7 @@ def _zip_infos(zf: zipfile.ZipFile, limits: Limits) -> list[zipfile.ZipInfo]:
         if info.is_dir():
             continue
         if info.file_size > limits.max_bytes:
-            raise LimitExceeded(f"intake: the zip entry {name[:80]!r} is larger than {limits.max_bytes} bytes")
+            raise LimitExceeded(f"intake: the zip entry {name[:80]!r} is larger than {size_text(limits.max_bytes)}")
         if info.file_size >= 1024 and (info.compress_size <= 0
                                        or info.file_size / info.compress_size > limits.max_ratio):
             raise LimitExceeded(f"intake: the zip entry {name[:80]!r} compresses more than {limits.max_ratio:g} to 1")
@@ -192,7 +193,7 @@ def extract_zip_entries(source, dest: Path, limits: Limits | None = None) -> lis
                             size += len(chunk)
                             if size > limits.max_bytes:
                                 raise LimitExceeded(f"intake: the zip entry {info.filename[:80]!r} is larger than "
-                                                    f"{limits.max_bytes} bytes")
+                                                    f"{size_text(limits.max_bytes)}")
                             digest.update(chunk)
                             fh.write(chunk)
                     sha = digest.hexdigest()

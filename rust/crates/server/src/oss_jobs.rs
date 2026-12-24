@@ -35,7 +35,7 @@ pub fn sources(cfg: &Config) -> Vec<String> {
 }
 /// Syncs every source, or only `only` (a scheduled or just-set-up source, which skips the resync cooldown).
 pub fn sync(cfg: &Config, only: Option<&str>) -> Result<(Value, bool), String> {
-    let conn = hubdb::open(&cfg.hub_db(), true)?;
+    let conn = platform::backup::open_hub(cfg)?;
     let all = sources(cfg);
     hubdb::set_setting(&conn, "sync.source", &all.join("+")).map_err(|e| e.to_string())?;
     let names = match only {
@@ -94,7 +94,7 @@ pub fn sync(cfg: &Config, only: Option<&str>) -> Result<(Value, bool), String> {
         rusqlite::params![started, rid],
     )
     .map_err(|e| e.to_string())?;
-    let mut errors = vec![];
+    let (mut errors, mut notes) = (vec![], vec![]);
     let (mut counts, mut matched) = (json!({}), Value::Null);
     for source in &names {
         match source_sync(cfg, source) {
@@ -104,18 +104,23 @@ pub fn sync(cfg: &Config, only: Option<&str>) -> Result<(Value, bool), String> {
                         counts[key] = json!(counts.at(key).as_i64().unwrap_or(0) + n);
                     }
                 }
+                notes.extend(got.at("note").as_str().map(str::to_owned));
             }
-            Err(e) => errors.push(format!("{source} sync failed: {}", e.chars().take(140).collect::<String>())),
+            Err(e) => errors.push(format!("{source} sync failed: {}", e.chars().take(400).collect::<String>())),
         }
     }
     let ok = errors.is_empty();
-    let mut error = (!ok).then(|| errors.join("; "));
+    errors.extend(notes);
+    if let Err(e) = workers::syncer::carry_edits(&conn, &cfg.money_db) {
+        errors.push(format!("your notes on posted holds wait for the next sync ({})", e.0));
+    }
     if ok {
         match workers::syncer::match_bank(&conn, &cfg.money_db) {
             Ok(result) => matched = result,
-            Err(e) => error = Some(format!("sync ok; matching receipts failed ({})", e.0)),
+            Err(e) => errors.push(format!("sync ok; matching receipts failed ({})", e.0)),
         }
     }
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
     let imported = match workers::statements::import_file(&conn, &cfg.statements, false) {
         Ok(result) => Value::Object(result),
         Err(_) => json!({"file":"failed","reason":"OperationalError"}),

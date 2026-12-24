@@ -1,3 +1,4 @@
+const scrollHow = () => matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
 const $ = (selector, root = document) => root.querySelector(selector);
 
 try { const t = JSON.parse(localStorage.getItem("mh-theme") || '"auto"'); if (t !== "auto") document.documentElement.dataset.theme = t; } catch { }
@@ -303,7 +304,7 @@ $("#issue-form").addEventListener("submit", async (event) => {
     $("#issue-form").reset();
     $("#custom").hidden = true;
     buildCustom();
-    $("#fresh").scrollIntoView({ behavior: "smooth", block: "start" });
+    $("#fresh").scrollIntoView({ behavior: scrollHow(), block: "start" });
     await loadTokens();
   } catch (error) {
     showError(errorNode, error);
@@ -328,7 +329,7 @@ $("#copy").addEventListener("click", () => copyFrom($("#raw"), $("#copy"), "Copi
 $("#copy-snip").addEventListener("click", () => copyFrom($("#snip"), $("#copy-snip"), "Copied"));
 $("#done").addEventListener("click", () => {
   forget();
-  $("#tokens").scrollIntoView({ behavior: "smooth", block: "center" });
+  $("#tokens").scrollIntoView({ behavior: scrollHow(), block: "center" });
 });
 $("#older").addEventListener("click", () => loadAudit(true).catch((error) => showError($("#audit-err"), error)));
 

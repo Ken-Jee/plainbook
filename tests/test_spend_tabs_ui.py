@@ -68,6 +68,16 @@ class SpendTabsChromium(_Server):
         page.wait_for_selector("[data-k=folder]")
         self.assertEqual(self.header(page)["on"], "Folders")
 
+    def test_the_plan_says_over_when_you_spent_more_than_planned(self):
+        for category, amount in (("dining", 100), ("groceries", 9900000)):
+            self.api("PUT", "/api/plan", {"category": category, "amount_cents": amount, "month_from": AS_OF[:7]})
+            self.addCleanup(self.api, "DELETE", "/api/plan/" + category)
+        page, _ = self.open()
+        page.goto(self.base + "/#/spending?view=plan")
+        page.wait_for_selector(".plan-row")
+        self.assertEqual({c: page.inner_text(f".plan-row[data-cat={c}] .n small") for c in ("dining", "groceries")},
+                         {"dining": "over", "groceries": "left"})
+
     def bills_figures(self, page):
         """Each place the app shows the monthly bills total, as text."""
         out = {}

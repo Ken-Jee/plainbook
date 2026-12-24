@@ -137,6 +137,12 @@ class ReadApi(ServerCase):
         self.assertLessEqual(len(d["upcoming"]), 4)
         self.assertEqual(d["month"]["day"], AS_OF.day)
 
+    def test_a_refund_comes_off_a_merchants_all_time_total(self):
+        st, d, _ = self.req("GET", "/api/transactions?q=partshive")
+        self.assertEqual(sorted(t["amount_cents"] for t in d["items"]), [-18999, 4500])
+        st, page, _ = self.req("GET", "/api/merchant/" + quote(d["items"][0]["merchant_key"], safe=""))
+        self.assertEqual((st, page["stats"]["all_time_cents"]), (200, 14499))
+
     def test_insights_have_short_titles_and_match_the_reference_engine(self):
         st, ins, _ = self.req("GET", "/api/insights")
         self.assertEqual(st, 200)
@@ -239,6 +245,12 @@ class BudgetHistory(ServerCase):
 class WriteApi(ServerCase):
     def tearDown(self):
         self.assertEqual(self.money_db.read_bytes(), self.money_sha, "money store changed")
+
+    def test_a_full_disk_is_said_plainly(self):
+        full = sqlite3.OperationalError("database or disk is full")
+        with mock.patch.object(self.srv.app.hub, "add_bill", side_effect=full):
+            status, body, _ = self.req("POST", "/api/bills", {"label": "Synthetic", "amount_cents": 100, "due_day": 1})
+        self.assertEqual((status, body["error"]), (507, "The disk is full. Free some space, then try again."))
 
     def test_every_write_route_leaves_bank_data_untouched(self):
         _, d, _ = self.req("GET", "/api/transactions?limit=1")

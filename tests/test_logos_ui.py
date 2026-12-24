@@ -52,7 +52,9 @@ class _Rows:
         self.assertEqual(len(logos), self.seeded["logos_demo"])
         with sync_playwright() as p:
             b, ctx, page, errors = self.page(p, self.engine)
-            page.goto(self.base + "/#/transactions"); page.wait_for_selector(".row"); page.wait_for_timeout(800)
+            page.goto(self.base + "/#/transactions"); page.wait_for_selector(".row")
+            page.wait_for_function("() => { const i = [...document.querySelectorAll('.row .mono.logo img')].filter((x) => x.getBoundingClientRect().top < innerHeight); return i.length && i.every((x) => x.complete) && i.some((x) => x.naturalWidth); }")
+            page.wait_for_timeout(300)
             info = page.evaluate("""() => {
               const rows = [...document.querySelectorAll('.row[data-sheet=txn]')];
               const lead = (r) => r.querySelector('.mono, .tile');

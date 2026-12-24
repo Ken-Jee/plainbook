@@ -11,6 +11,11 @@ from . import plaidconfig as config, redact
 
 DB_NAME = "bank.sqlite"
 FAILED_KEEP_SECONDS = 7 * 86400
+SYNC_GAP = 4 * 3600
+# SimpleFIN allows this many requests in 24 hours.
+DAY_REQUESTS = 24
+# A clock set back by less than this can still count the last 24 hours well enough.
+CLOCK_SLACK = 3600
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items(
@@ -37,6 +42,10 @@ CREATE TABLE IF NOT EXISTS sync_runs(
   added INTEGER, modified INTEGER, removed INTEGER, error_code TEXT);
 CREATE TABLE IF NOT EXISTS source_settings(
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, secret TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS simplefin_requests(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, sent INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS simplefin_holds(
+  transaction_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, date TEXT NOT NULL, amount_cents INTEGER NOT NULL,
+  name TEXT, went TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS key_copies(
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, fingerprint TEXT NOT NULL, blob TEXT NOT NULL, created_at TEXT NOT NULL);
 """
@@ -76,8 +85,10 @@ def ensure_schema(db: sqlite3.Connection) -> None:
                           WHERE current_cents IS NOT NULL AND account_id IN
                             (SELECT account_id FROM accounts JOIN items USING(item_id) WHERE env='file')""")
     cols = [r[1] for r in db.execute("PRAGMA table_info(accounts)")]
-    if "mask" not in cols:
-        db.execute("ALTER TABLE accounts ADD COLUMN mask TEXT")
+    # listed_from and listed_to: the days an account has listed its transactions for, without a gap.
+    for col in ("mask", "listed_from", "listed_to"):
+        if col not in cols:
+            db.execute(f"ALTER TABLE accounts ADD COLUMN {col} TEXT")
     cols = [r[1] for r in db.execute("PRAGMA table_info(transactions)")]
     for col in ("logo_url", "website"):
         if col not in cols:
@@ -151,6 +162,52 @@ class Store:
         row = self.db.execute("SELECT cursor FROM items WHERE item_id=?", (item_id,)).fetchone()
         return row[0] if row else None
 
+    def requests_today(self, at: int) -> tuple[int, bool]:
+        """How many requests SimpleFIN got in the last 24 hours, at `at` seconds, and whether the clock can say so.
+
+        It can when it never stepped back since the 24th request before this one. Else no step counts for more than
+        the four hours between two syncs, and a step back takes as much away. There is still room for one request
+        when all the others are a day away, before or after: a clock that jumps must not stop every sync.
+        """
+        rows = self.db.execute("SELECT at, sent FROM simplefin_requests ORDER BY id DESC").fetchall()
+        times, sent = [at], []
+        for when, was_sent in rows:
+            times.append(when)
+            if was_sent:
+                sent.append(when)
+                if len(sent) == DAY_REQUESTS:
+                    break
+        if all(newer - older >= -CLOCK_SLACK for newer, older in zip(times, times[1:])):
+            return sum(at - when < 86400 for when in sent), True
+        count = total = age = 0
+        now = at
+        for when, was_sent in rows:
+            age, now = max(-SYNC_GAP, age + max(-SYNC_GAP, min(SYNC_GAP, now - when))), when
+            total += was_sent
+            if age < 86400:
+                # Nothing newer than this one can be older than a day, whatever its own clock said.
+                count = total
+        if all(abs(at - when) >= 86400 for when in sent):
+            count = min(count, DAY_REQUESTS - 1)
+        return count, False
+
+    def count_request(self, at: int, sent: bool = True) -> None:
+        """Written down before the request leaves, so a crash can't forget it. A sync that may not ask is
+        written down too: only the steps between them show that time goes by."""
+        with self.transaction():
+            self.db.execute("INSERT INTO simplefin_requests(at, sent) VALUES(?,?)", (at, int(sent)))
+            self.db.execute("DELETE FROM simplefin_requests WHERE id <= (SELECT max(id) FROM simplefin_requests) - 1000")
+
+    def forget_request(self) -> None:
+        """The last request never left this computer."""
+        self.db.execute("UPDATE simplefin_requests SET sent=0 WHERE id=(SELECT max(id) FROM simplefin_requests)")
+
+    def remember_holds(self, went: list[dict], back: list[str], oldest: str) -> None:
+        """Holds the bank no longer lists, kept apart so that a charge that comes later can still be matched to one."""
+        self.db.executemany("INSERT OR REPLACE INTO simplefin_holds VALUES(:transaction_id,:account_id,:date,:amount_cents,:name,:went)", went)
+        self.db.executemany("DELETE FROM simplefin_holds WHERE transaction_id=?", [(ident,) for ident in back])
+        self.db.execute("DELETE FROM simplefin_holds WHERE date<?", (oldest,))
+
     def reset_cursor(self, item_id: str) -> None:
         self.db.execute("UPDATE items SET cursor=NULL WHERE item_id=?", (item_id,))
 
@@ -173,7 +230,8 @@ class Store:
                 counts["removed"] += self.db.execute(
                     "DELETE FROM transactions WHERE transaction_id=? AND item_id=?",
                     (txn_id, item_id)).rowcount
-            if replace:
+            # Without a cursor the bank has not sent its history yet.
+            if replace and cursor:
                 keep = {t["transaction_id"] for t in added} | {t["transaction_id"] for t in modified}
                 for (txn_id,) in self.db.execute(
                         "SELECT transaction_id FROM transactions WHERE item_id=?", (item_id,)).fetchall():

@@ -8,6 +8,7 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
+from ...sizes import size_text
 from ..catalog import Limits
 from ..parsers import ParseResult, ParserError, headers
 
@@ -28,13 +29,13 @@ def _text(path: Path, max_bytes: int) -> str:
     except (OSError, ValueError) as e:
         raise ParserError(f"orders: cannot read the file: {getattr(e, 'strerror', None) or e}") from e
     if size > max_bytes:
-        raise ParserError(f"orders: the file is larger than the intake limit of {max_bytes} bytes")
+        raise ParserError(f"orders: the file is larger than the intake limit of {size_text(max_bytes)}")
     try:
         data = path.read_bytes()
     except (OSError, ValueError) as e:
         raise ParserError(f"orders: cannot read the file: {getattr(e, 'strerror', None) or e}") from e
     if len(data) > max_bytes:
-        raise ParserError(f"orders: the file is larger than the intake limit of {max_bytes} bytes")
+        raise ParserError(f"orders: the file is larger than the intake limit of {size_text(max_bytes)}")
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError as e:

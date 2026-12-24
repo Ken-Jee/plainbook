@@ -16,6 +16,7 @@ def check(base, out):
             expect(page.locator('[data-card="net-worth"] [data-nw-completeness]')).to_have_count(1)
             page.goto(base + "/#/networth")
             expect(page.locator("#view")).not_to_contain_text("NaN")
+            expect(page.locator(".nw-history-label")).to_contain_text("\u2191 $")
             page.get_by_role("button", name="Set type for Synthetic untyped", exact=True).click()
             page.locator('#classification-choice').select_option("loan|personal")
             page.get_by_role("button", name="Save account type", exact=True).click()
@@ -103,6 +104,7 @@ def check(base, out):
             expect(alerts.locator('[role="status"]')).to_have_text('Notifications & alerts saved')
             saved = page.request.get(base+'/api/push').json()['prefs']
             assert saved['names'] is False and saved['amounts'] is False and saved['low_balance'] is True
+            assert list(saved['accounts'].values()) == [{'low_balance_cents': round(float(saved_limit) * 100)}], 'a limit left empty is not saved as $0'
             limit.fill('999.99')
             alerts.locator('[data-alert-cancel]').click()
             expect(limit).to_have_value(saved_limit)

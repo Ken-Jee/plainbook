@@ -363,9 +363,9 @@ fn backup_command(argv: &[String]) -> i32 {
                 None,
             )?;
             println!(
-                "backup {} ({} bytes, {} files, schema v{}, checkpoint={})",
+                "backup {} ({}, {} files, schema v{}, checkpoint={})",
                 got.s("file"),
-                got.i("bytes"),
+                platform::size_text(got.i("bytes") as u64, false),
                 got.i("files"),
                 got.at("schema"),
                 got.s("checkpoint")
@@ -443,11 +443,10 @@ fn migrate_command(argv:&[String])->i32 {
             for row in before.at("pending").as_array().into_iter().flatten(){println!("pending v{} {}",row.i("version"),row.s("name"));}
             return Ok(());
         }
-        if before.i("version")>0 && before.at("pending").as_array().is_some_and(|a|!a.is_empty()) {
-            let backed=platform::backup::create_paths(&platform::backup::Paths::configured(&cfg),Some(&cfg.data_dir.join("backups")),true,None,held.as_ref())?;
-            println!("backup {} ({} bytes)",backed.s("file"),backed.i("bytes"));
+        let (_conn,saved)=platform::backup::upgrade(&cfg,target,baseline,true,held.as_ref().expect("mutation holds migration lock"))?;
+        if let Some(copy)=saved {
+            println!("backup {}{}",copy.display(),copy.metadata().ok().filter(|m|m.is_file()).map(|m|format!(" ({})",platform::size_text(m.len(), false))).unwrap_or_default());
         }
-        let _conn=hub_store::hubdb::migrate_locked(&db,target,baseline,held.as_ref().expect("mutation holds migration lock"))?;
         let after=hub_store::hubdb::status(&db)?;
         if baseline {println!("app store {}: stamped as baseline v1",db.display());}
         let count=(after.i("version")-before.i("version")-i64::from(baseline)).max(0);
@@ -459,11 +458,16 @@ fn migrate_command(argv:&[String])->i32 {
 }
 
 pub fn help(argv:&[String])->Option<i32>{
-    if !argv.iter().any(|s|s=="--help"||s=="-h"){return None;}
-    if argv.first().map(String::as_str)==Some("short"){return None;}
-    let key=argv.first().filter(|s|!s.starts_with('-')).map_or("",String::as_str);
+    let word=|i:usize|argv.get(i).filter(|s|!s.starts_with('-')).map_or("",String::as_str);
+    // `plainbook help` and `plainbook help backup` are the same as --help.
+    let asked=word(0)=="help";
+    if !asked&&(word(0)=="short"||!argv.iter().any(|s|s=="--help"||s=="-h")){return None;}
+    let key=word(usize::from(asked));
     let help:serde_json::Value=serde_json::from_str(include_str!("public-cli-help.json")).expect("public help");
-    if let Some(text)=help.get(key).and_then(serde_json::Value::as_str){print!("{text}");Some(0)}else{None}
+    if let Some(text)=help.get(key).and_then(serde_json::Value::as_str){print!("{text}");return Some(0);}
+    if !asked{return None;}
+    eprintln!("plainbook: unknown command '{key}'. Run plainbook --help for the list.");
+    Some(2)
 }
 
 pub fn lease(argv: &[String]) -> Option<hub_store::heavylock::Held> {
@@ -473,8 +477,7 @@ pub fn lease(argv: &[String]) -> Option<hub_store::heavylock::Held> {
     }
     let result = Config::from_env().and_then(|cfg| {
         hub_store::config::check_private_dir(&cfg.data_dir)?;
-        hub_store::hubdb::private_dir(&cfg.data_dir).map_err(|error| error.to_string())?;
-        hub_store::heavylock::running(&cfg.data_dir).map_err(|error| error.to_string())
+        crate::hub::lease(&cfg)
     });
     match result {
         Ok(held) => Some(held),
@@ -485,6 +488,10 @@ pub fn lease(argv: &[String]) -> Option<hub_store::heavylock::Held> {
 pub fn run(argv: &[String]) -> Option<i32> {
     let cmd = argv.first()?.as_str();
     if cmd == "trial-push" {
+        if let Err(e) = Config::from_env().and_then(|cfg| if cfg.hub_db().is_file() { platform::backup::open_hub(&cfg).map(drop) } else { Ok(()) }) {
+            eprintln!("{e}");
+            return Some(1);
+        }
         return Some(workers::trialpush::cli_app(&argv[1..]));
     }
     if cmd=="logos-fetch" {

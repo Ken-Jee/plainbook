@@ -57,10 +57,17 @@ class StatementImport(test_sources_file.FileCase):
                 st.upsert_item(item, "file", "", None, "Imported statement", None, "old", None)
                 st.db.execute("INSERT INTO accounts(account_id,item_id,name,updated_at) VALUES(?,?,?,'old')",
                               (name, item, name))
-        with self.assertRaisesRegex(file_source.SourceError, "more than one account"):
-            self.load("Date,Description,Amount\n2026-01-01,Shop,-1\n", "csv",
-                      mapping=test_sources_file.CSV_MAP, account="daily")
+        def add(name):
+            return self.load("Date,Description,Amount\n2026-01-01,Shop,-1\n", "csv",
+                             mapping=test_sources_file.CSV_MAP, account=name)
+
+        with self.assertRaisesRegex(file_source.SourceError, "more than one account.*exactly: “DAILY”, “Daily”"):
+            add("daily")
         self.assertEqual(self.rows("SELECT count(*) FROM transactions"), [(0,)])
+        # The exact spelling is a way forward and touches only its own account.
+        for name in ("Daily", "DAILY"):
+            self.assertEqual(add(name)["added"], 1)
+            self.assertEqual(self.rows("SELECT count(*) FROM transactions WHERE account_id=?", (name,)), [(1,)])
 
     def test_mixed_owners_require_review_before_any_write(self):
         self.load(statement())

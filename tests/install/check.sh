@@ -135,6 +135,11 @@ if [ -n "${EXPECT_MODE:-}" ]; then
 fi
 "$cmd" --version | grep -q '^plainbook [0-9]' || fail "plainbook --version"
 ok "plainbook --version: $("$cmd" --version)"
+"$cmd" help | grep -q '^plainbook start | stop' && "$cmd" --help | grep -q '^ *backup ' || fail "plainbook help does not list every command"
+"$cmd" help restore | grep -q '^usage: plainbook restore' || fail "plainbook help restore"
+"$cmd" help start | grep -q '^plainbook start | stop' || fail "plainbook help start"
+[ "$("$cmd" help typo 2>&1)" = "plainbook: unknown command 'typo'. Run plainbook --help for the list." ] || fail "plainbook help typo"
+ok "plainbook help lists every command"
 "$prog/bin/moneyhub" --version | grep -q '^moneyhub [0-9]' || fail "the program's old name, moneyhub, stopped working"
 ok "the old name still works: $("$prog/bin/moneyhub" --version)"
 "$cmd" status
@@ -219,7 +224,7 @@ EOF
     if out=$(curl -fsSL "$base/install.sh" | PATH="$faults:$PATH" fault=health fault_port="$port" PLAINBOOK_DOWNLOAD_BASE=$base/changed sh 2>&1); then
       fail "ignored failed health check on a changed program"
     fi
-    echo "$out" | grep -q "pre-update backup" || { echo "$out"; fail "missing recovery instructions"; }
+    echo "$out" | grep -q "Restore the saved copy before you go back" || { echo "$out"; fail "missing recovery instructions"; }
     [ "$(status "$url/api/health")" != 200 ] || fail "automatically downgraded after possible migration"
     set -- "$prog"/.update-*/previous
     [ -x "$1/bin/moneyhub" ] && [ -f "$1/plainbook.env" ] || fail "missing recovery files"

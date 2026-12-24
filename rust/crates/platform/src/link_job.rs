@@ -26,15 +26,17 @@ pub fn write_json(path: &Path, payload: &Value) -> Result<()> {
         path.file_name().and_then(|s| s.to_str()).unwrap_or("state"),
         crate::random_token("")?
     ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
-    file.write_all(views::json::dumps_spaced(payload).as_bytes())
-        .map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, path).map_err(|e| {
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(views::json::dumps_spaced(payload).as_bytes())?;
+        std::fs::rename(&temp, path)
+    };
+    // A full disk must not collect half-written copies.
+    write().map_err(|e| {
         let _ = std::fs::remove_file(&temp);
         e.to_string()
     })

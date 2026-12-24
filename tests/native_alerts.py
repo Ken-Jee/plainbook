@@ -89,6 +89,14 @@ def run(binary):
             history = api('GET','/api/push')['delivered']
             assert len(history) == 1 and history[0]['body'] == body and history[0]['url'] == '#/home'
             assert tick('queue')['posted'] == []
+            # An alert that was delivered comes again when the balance recovers and then falls back.
+            low = next(a for a in accounts if a['type'] == 'depository')
+            api('PUT','/api/push/prefs',{'safe':False,'low_balance':True,'accounts':{low['account_id']:{'low_balance_cents':low['available_cents']}}})
+            for above, alerts in [(0,1),(1,0),(0,1)]:
+                with sqlite3.connect(env['MONEYHUB_BANK_DB']) as db:
+                    db.execute('UPDATE balances SET available_cents=? WHERE account_id=?', (low['available_cents']+above,low['account_id']))
+                assert len(tick('queue')['posted']) == alerts, (above,alerts)
+            api('PUT','/api/push/prefs',{'low_balance':False})
             api('PUT','/api/push/prefs',{'safe':False,'large_charge':True,'large_charge_cents':0})
             charge = tick()
             assert charge['queued']['queued'] > 0, charge

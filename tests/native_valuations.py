@@ -93,6 +93,7 @@ def run(binary):
             h = request("GET", "/api/home")
             assert h["net_worth"]["total_cents"] == baseline + 1300000
             assert all(p["partial"] and p["provenance"] == "transaction_reconstruction" for p in h["net_worth_history"][:-1])
+            assert request("GET", "/api/accounts")["net_worth_history"] == h["net_worth_history"]
             request("DELETE", f"/api/manual-assets/{aid}")
             request("DELETE", f"/api/manual-assets/{aid}", status=404)
             request("PUT", "/api/manual-assets/99999", asset, 404)
@@ -139,6 +140,10 @@ def run(binary):
             print("PASS: native HTTP manual CRUD, validation, identity/deduplication, dated history, snapshots and restart persistence")
             if len(sys.argv) > 2:
                 from native_valuations_ui import check
+                earlier = json.loads(json.dumps(saved))
+                earlier["net_worth"]["total_cents"] = request("GET", "/api/accounts")["net_worth"]["total_cents"] - 50000
+                with sqlite3.connect(root / "hub" / "hub.sqlite") as db:
+                    db.execute("INSERT INTO valuation_snapshots(recorded_at,date,valuation) VALUES('2030-06-01T12:00:00Z','2030-06-01',?)", [json.dumps(earlier)])
                 check(base, Path(sys.argv[2]))
         finally:
             proc.terminate()

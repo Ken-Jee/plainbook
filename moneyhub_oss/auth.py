@@ -131,7 +131,8 @@ class Lockout:
     def retry_after(self, ip: str) -> int:
         row = self._row(ip)
         until = _epoch(row["locked_until"]) if row else None
-        if until is None or until <= self.now():
+        # No lock lasts longer than the cap: a later end was saved while the clock was wrong.
+        if until is None or until <= self.now() or until - self.now() > self.cap + 1:
             return 0
         return max(1, int(until - self.now() + 0.999))
 

@@ -473,7 +473,7 @@ fn plain_money(raw: &str, field: &str, line: u64) -> Result<i64> {
 pub fn orders(bytes: &[u8], source: &str, layout: &[&str; 11], max: u64) -> Result<Value> {
     if bytes.len() as u64 > max {
         return Err(fail(format!(
-            "orders: the file is larger than the intake limit of {max} bytes"
+            "orders: the file is larger than the intake limit of {}", crate::size_text(max, false)
         )));
     }
     let text = std::str::from_utf8(bytes)

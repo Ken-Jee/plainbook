@@ -835,7 +835,7 @@ pub fn route_template(path: &str) -> String {
         ] => return format!("/api/push/{w}"),
         _ => {}
     }
-    if path.starts_with("/api/") && path.matches('/').count() <= 2 {
+    if path.starts_with("/api/") && path.matches('/').count() <= 2 && !path.contains(char::is_control) {
         path.to_string()
     } else if path.starts_with("/api/") {
         "/api/…".into()

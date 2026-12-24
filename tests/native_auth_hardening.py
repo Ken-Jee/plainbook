@@ -411,6 +411,16 @@ class Hardening(unittest.TestCase):
         self.assertEqual(headers['strict-transport-security'], 'max-age=31536000')
         self.assertEqual(app.request('GET', '/', headers={'Host': 'hub.example.test'})[0], 200)
 
+    def test_a_request_cannot_write_its_own_log_lines(self):
+        app = self.app('log')
+        app.env['MONEYHUB_LOG'] = '1'
+        app.start()
+        app.request('GET', '/api/x%0aPlainbook:%20made-up%20line%1b[2J')
+        log = self.log(app)
+        self.assertNotIn('\x1b', log)
+        self.assertFalse([line for line in log.splitlines() if line.startswith('Plainbook: made-up line')])
+        self.assertIn('GET /api/home', (app.request('GET', '/api/home'), self.log(app))[1])
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

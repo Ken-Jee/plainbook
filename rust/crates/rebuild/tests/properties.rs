@@ -1,7 +1,7 @@
 use money_core::Day;
 use rebuild::Stores;
 use rusqlite::{Connection, OpenFlags, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,7 +45,11 @@ impl Drop for Demo {
 }
 
 fn demo() -> Demo {
-    let dir = std::env::temp_dir().join(format!("rebuild-props-{}", std::process::id()));
+    demo_in("props")
+}
+
+fn demo_in(name: &str) -> Demo {
+    let dir = std::env::temp_dir().join(format!("rebuild-{name}-{}", std::process::id()));
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let ok = Command::new("python3")
         .arg("tools/native_fixture.py")
@@ -340,4 +344,28 @@ fn money_properties() {
         tx.rollback().unwrap();
     }
     assert!(seen.iter().all(|&n| n > 0), "the cases never reached a carried column, a rolled payday with an amount rule, a month, or two paychecks on one payday: {seen:?}");
+}
+
+/// The running app keeps one copy of each transaction: a folder's rows point into `txns`.
+#[test]
+fn shared_folder_rows_are_the_same_rows() {
+    let demo = demo_in("shared");
+    let store = demo.0.join("store");
+    let money = Connection::open_with_flags(store.join("money.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let hub = Connection::open(store.join("hub").join("hub.sqlite")).unwrap();
+    let stores = Stores { money: &money, hub: &hub };
+    let as_of = Day::from_ymd(2026, 7, 1).unwrap();
+    let mut full = rebuild::rebuild_value(&stores, as_of, false).unwrap();
+    let mut shared = rebuild::rebuild_shared(&stores, as_of, false).unwrap();
+    let ids: Vec<String> = full["folders"]["rows"].as_object().unwrap().keys().cloned().collect();
+    assert!(ids.len() > 100, "{} rows", ids.len());
+    for id in &ids {
+        assert_eq!(rebuild::folders::row(&shared, id), rebuild::folders::row(&full, id), "{id}");
+        assert_eq!(rebuild::folders::row(&full, id).unwrap()["transaction_id"], json!(id));
+    }
+    assert!(rebuild::folders::row(&shared, "no such id").is_none());
+    assert!(shared["folders"].get("rows").is_none(), "a second copy of every row");
+    full["folders"].as_object_mut().unwrap().shift_remove("rows");
+    shared["folders"].as_object_mut().unwrap().shift_remove("row_index");
+    assert_eq!(full, shared);
 }

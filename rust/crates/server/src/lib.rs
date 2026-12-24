@@ -1,6 +1,8 @@
 //! The `plainbook` program (also installed as `moneyhub`, its old name). Both binaries call [`main`].
 
 mod agent;
+#[cfg(target_env = "musl")]
+mod alloc;
 mod widgets;
 mod assets;
 mod auth;
@@ -135,6 +137,8 @@ are answered. Set MONEYHUB_PASSWORD to reach Plainbook from another device or th
 }
 
 pub fn main() {
+    #[cfg(target_env = "musl")]
+    alloc::settle();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.iter().any(|arg| arg.contains("mha_")) {
         eprintln!(
@@ -227,7 +231,7 @@ pub fn main() {
     let public_help: serde_json::Value =
         serde_json::from_str(include_str!("public-cli-help.json")).expect("public help");
     if argv.first().is_some_and(|name| public_help.get(name).is_none()) {
-        eprintln!("plainbook: unknown command '{}'", argv[0]);
+        eprintln!("plainbook: unknown command '{}'. Run plainbook --help for the list.", argv[0]);
         std::process::exit(2);
     }
     std::process::exit(cli::main(argv));

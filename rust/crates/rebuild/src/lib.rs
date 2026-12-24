@@ -68,6 +68,8 @@ pub fn rebuild_value(stores: &Stores, as_of: Day, stamp: bool) -> Result<serde_j
     hub::data(stores, as_of, stamp, false)
 }
 
-pub fn rebuild_shared(stores: &Stores, as_of: Day) -> Result<serde_json::Value, Error> {
-    hub::data(stores, as_of, false, true)
+/// The same data for the running app, which keeps it in memory. `folders.row_index` gives each row's place
+/// in `txns` instead of `folders.rows` with a second copy (read one with `folders::row`).
+pub fn rebuild_shared(stores: &Stores, as_of: Day, stamp: bool) -> Result<serde_json::Value, Error> {
+    hub::data(stores, as_of, stamp, true)
 }

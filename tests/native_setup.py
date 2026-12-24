@@ -3,10 +3,11 @@ through the real sync helper (`plainbook sync --watch`) and a stand-in bridge.
 Usage: PYTHONPATH=. python tests/native_setup.py path/to/moneyhub"""
 import argparse
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import subprocess
@@ -255,11 +256,19 @@ class Helper(unittest.TestCase):
         self.assertNotIn('synthetic-bridge-password', blob)
 
     def test_3_replacing_keys_needs_the_current_secret(self):
+        before = len(self.bridge.gets)
         for plain in ({'setup_token': self.token()}, {'setup_token': self.token(), 'current': 'not-it'}):
             got = self.send(plain)
             self.assertEqual((got['state'], got['error']), ('failed', REPLACE))
         got = self.send({'setup_token': self.token(), 'current': self.token()})
         self.assertEqual(got['state'], 'done')
+        # A later sync asks again for the week before the last one: banks list some charges days late.
+        week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).timestamp()
+        deadline = time.monotonic() + 30
+        while not any(first <= week_ago < last for first, last in (
+                map(int, re.search(r'start-date=(\d+)&end-date=(\d+)', asked).groups()) for asked in self.bridge.gets[before:])):
+            assert time.monotonic() < deadline, self.bridge.gets
+            time.sleep(0.3)
 
     def test_4_a_sealed_blob_works_once(self):
         sealed = self.seal({'setup_token': self.token(), 'current': self.token()})

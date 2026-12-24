@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import unittest
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import date, timedelta
+from urllib.parse import quote
 
-from tests.test_browser_ux import _ControlTargets, _Layout, _LinkTargets, _Server, _available, money0, money_cents
+from tests.test_browser_ux import AS_OF, _ControlTargets, _Layout, _LinkTargets, _Server, _available, money0, money_cents
 
 try:
     from playwright.sync_api import sync_playwright
@@ -195,9 +197,24 @@ class _Dashboard:
                 self.assertEqual(page.get_attribute(".db-attn", "href"), "#/connections")
                 box = page.locator(".db-attn").bounding_box()
                 self.assertGreaterEqual(box["height"], 44)
+                # One bank of several needs help: the sync worked, but the bank's message still shows.
+                with closing(sqlite3.connect(self.hub.cfg.bank_db)) as db, db:
+                    db.execute("UPDATE items SET last_sync_ok=1, last_error_code=NULL, item_error_code='SIMPLEFIN_BANK_ERROR'")
+                with closing(sqlite3.connect(self.hub.cfg.hub_db)) as db, db:
+                    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('sync.state',?)", (json.dumps(
+                        {"state": "done", "finished_at": "2030-01-01T00:00:00+00:00", "error": "SimpleFIN: My Bank: <b>Sign in</b> again"}),))
+                self.go(page)
+                page.click("#asof")
+                self.assertIn("My Bank: <b>Sign in</b> again", self.txt(page, ".sheet [data-k=sync-status][open]"))
+                self.assertIn("a bank needs attention", self.txt(page, ".sheet .kv:has-text('Last bank sync')"))
+                page.keyboard.press("Escape")
+                page.click(".db-attn"); page.get_by_text("Needs attention").first.wait_for()
             finally:
                 with closing(sqlite3.connect(self.hub.cfg.bank_db)) as db, db:
+                    db.execute("UPDATE items SET item_error_code=NULL")
                     db.executemany("UPDATE items SET last_sync_ok=? WHERE item_id=?", [(ok, key) for key, ok in original])
+                with closing(sqlite3.connect(self.hub.cfg.hub_db)) as db, db:
+                    db.execute("DELETE FROM settings WHERE key='sync.state'")
             ctx.close(); b.close()
         self.assertEqual(errors, [])
 
@@ -230,6 +247,91 @@ class _Dashboard:
             self.go(page)
             self.assertEqual(self.txt(page, ".db-more [data-k=cash]"), money0(h["net_worth"]["cash_cents"]))
             self.assertEqual(self.txt(page, ".db-more [data-k=month]"), money0(h["month"]["spent_cents"]))
+            ctx.close(); b.close()
+        self.assertEqual(errors, [])
+
+    def test_net_worth_draws_the_line_home_draws(self):
+        def shape(ys):
+            low, high = min(ys), max(ys)
+            return [(y - low) / ((high - low) or 1) for y in ys]
+
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p, self.engine, service_workers="block")  # so the reply below can be made up
+            history = [x["cents"] for x in self.api("GET", "/api/home")["net_worth_history"] if x["partial"]]
+            self.assertEqual([x["cents"] for x in self.api("GET", "/api/accounts")["net_worth_history"] if x["partial"]], history)
+            home_line = "() => document.querySelector('[data-card=net-worth] polyline').getAttribute('points').split(' ').map((p) => -p.split(',')[1])"
+            page_line = "() => document.querySelector('.nw-hero .mhc-line').getAttribute('d').slice(1).split('L').map((p) => -p.split(',')[1])"
+            self.go(page)
+            lines = [page.evaluate(home_line)]
+            self.assertIn("Estimated partial history · cash and cards only", self.txt(page, "[data-card=net-worth]"))
+            for period, days in (("1m", 31), ("3m", 90), ("all", 90)):
+                self.go(page, f"#/networth?period={period}", ".nw-hero .mhc-line")
+                self.assertEqual(self.txt(page, ".nw-hero [data-k=nw-estimated]"), "Estimated partial history · cash and cards only")
+                self.assertEqual(page.locator(".nw-history-empty").count(), 0)
+                line = page.evaluate(page_line)
+                self.assertEqual(len(line), len(history[-days:]), period)
+                for got, want in zip(shape(line), shape(history[-days:])):
+                    self.assertAlmostEqual(got, want, delta=.02, msg=period)
+                lines.append(line)
+            self.assertEqual(len(lines[0]), 31)
+            for home, own in zip(shape(lines[0]), shape(lines[1])):
+                self.assertAlmostEqual(home, own, delta=.02, msg="Home and Net worth draw the same line")
+            d = self.api("GET", "/api/accounts")
+            page.route("**/api/accounts", lambda r: r.fulfill(json={**d, "net_worth_history": []}))
+            self.go(page, "#/networth", ".nw-history-empty")
+            self.assertEqual(self.txt(page, ".nw-history-empty"), "Not enough history yet to draw a line.")
+            ctx.close(); b.close()
+        self.assertEqual(errors, [])
+
+    def test_check_these_asks_for_a_category_when_a_charge_is_unsorted(self):
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p, self.engine)
+            items = self.api("GET", "/api/checks")["items"]
+            item = next(i for i in items if i["kind"] == "merchant" and i["category"] == "other")
+            page.goto(f"{self.base}/#/merchant?key={quote(item['merchant_key'])}"); page.wait_for_selector(".teach-row")
+            self.assertNotIn("Unsorted", self.txt(page, ".teach-row"))
+            self.go(page, "#/checks", ".qcard")
+            for _ in items:
+                key = page.get_attribute(".qcard", "data-check")
+                if key == item["key"]:
+                    break
+                page.click(".qcard [data-act=q-skip]")
+                page.wait_for_function("(k) => document.querySelector('.qcard')?.dataset.check !== k", arg=key)
+            self.assertEqual(self.txt(page, ".qcard .qtitle"), f"What is {item['merchant']}?")
+            self.assertEqual(self.txt(page, ".qcard .btn.primary"), "Choose a category")
+            self.assertNotIn("Unsorted", self.txt(page, ".qcard"))
+            page.click(".qcard .btn.primary"); page.wait_for_selector(".sheet.picker input")
+            page.fill(".sheet.picker input", "groceries"); page.keyboard.press("Enter")
+            page.wait_for_selector("#toast.show .toast-undo")
+            charges = self.api("GET", "/api/transactions", query={"merchant": item["merchant_key"]})["items"]
+            self.assertEqual({t["category"] for t in charges}, {"groceries"})
+            self.assertNotIn(item["key"], [i["key"] for i in self.api("GET", "/api/checks")["items"]])
+            page.click("#toast .toast-undo")
+            page.wait_for_function("() => document.querySelector('#toast').textContent.includes('Undone') || !document.querySelector('#toast.show .toast-undo')")
+            ctx.close(); b.close()
+        self.assertEqual(errors, [])
+
+    def test_a_late_bill_stays_in_upcoming(self):
+        due = (date.fromisoformat(AS_OF) - timedelta(days=2)).isoformat()
+        bill = self.api("POST", "/api/bills", {"label": "Latebox", "amount_cents": 4200, "kind": "bill", "cadence": "monthly", "next_date": due})
+        self.addCleanup(lambda: self.api("DELETE", f"/api/bills/{bill['id']}"))
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p, self.engine)
+            self.go(page)
+            self.assertEqual(page.locator(".db-tile", has_text="Latebox").locator(".db-tw").all_text_contents(), ["late"])
+            ctx.close(); b.close()
+        self.assertEqual(errors, [])
+
+    def test_days_read_the_same_in_an_american_time_zone(self):
+        with sync_playwright() as p:
+            b, ctx, page, errors = self.page(p, self.engine, timezone_id="America/New_York")
+            self.go(page, "#/transactions", ".dhead")
+            heads = page.eval_on_selector_all(".dhead", "els => els.map((e) => [e.dataset.day, e.firstElementChild.textContent])")
+            older = [(day, text) for day, text in heads if "," in text]
+            self.assertTrue(older, heads)
+            for day, text in older:
+                d = date.fromisoformat(day)
+                self.assertEqual(text, f"{d:%a, %b} {d.day}")
             ctx.close(); b.close()
         self.assertEqual(errors, [])
 

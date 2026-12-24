@@ -1,4 +1,5 @@
 
+import sqlite3
 from pathlib import Path
 
 from .. import secretstore
@@ -69,6 +70,9 @@ class PlaidSource:
                 except net.NetError:
                     st.record_run(item_id, started, False, None, "NETWORK")
                     failed.append("NETWORK")
+                except sqlite3.Error:
+                    st.record_run(item_id, started, False, None, "SAVE_FAILED")
+                    failed.append("SAVE_FAILED")
             if items and len(failed) == len(items):
                 raise SourceError(f"plaid: every bank connection failed ({failed[0]}); nothing was updated")
             return total
@@ -80,11 +84,12 @@ class PlaidSource:
         accounts = plaid.checked_accounts(client.accounts(token))
         cur = st.cursor(item_id)
         changes = plaid.fetch_changes(client, token, cur, item_id)
-        st.upsert_item(item_id, env, blob, info.get("institution_id"), info.get("institution_name"),
-                       info.get("item_error"), info.get("bank_success"), info.get("bank_failure"))
-        st.upsert_accounts(item_id, accounts, store.now())
-        counts = st.apply_sync(item_id, changes["added"], changes["modified"], changes["removed"],
-                               changes["cursor"], replace=cur is None)
+        with st.transaction():
+            st.upsert_item(item_id, env, blob, info.get("institution_id"), info.get("institution_name"),
+                           info.get("item_error"), info.get("bank_success"), info.get("bank_failure"))
+            st.upsert_accounts(item_id, accounts, store.now())
+            counts = st.apply_sync(item_id, changes["added"], changes["modified"], changes["removed"],
+                                   changes["cursor"], replace=cur is None)
         for k in total:
             total[k] += counts[k]
         st.record_run(item_id, started, True, counts, None)

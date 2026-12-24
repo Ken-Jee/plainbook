@@ -367,7 +367,7 @@ impl<'a> Query<'a> {
         sql(
             self.bank,
             &format!(
-                "SELECT transaction_id,account_id,date,-amount_cents AS amount_cents,currency,name,merchant_name,pending,category_primary,category_detailed,payment_channel,updated_at FROM transactions WHERE {clause} ORDER BY date DESC,transaction_id"
+                "SELECT transaction_id,account_id,date,-amount_cents AS amount_cents,currency,name,merchant_name,pending,category_primary,category_detailed,payment_channel,updated_at FROM transactions WHERE ({clause}) AND {} ORDER BY date DESC,transaction_id", rebuild::store::USABLE
             ),
             &params,
         )

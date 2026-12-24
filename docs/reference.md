@@ -69,7 +69,7 @@ Never give these to the web app (`plainbook serve` refuses to start with bank cr
 | Setting | Default | What it does |
 |---|---|---|
 | `MONEYHUB_NOTIFIER` | `none` | `none`, `webpush` (phone alerts), or `webhook`. |
-| `MONEYHUB_VAPID_KEY`, `MONEYHUB_PUSH_SUB` | (none) | Web Push private key and contact. Generate a key with `python3 -c "from moneyhub_oss.webpush import generate_key; print(generate_key()[0])"`, set it, then run `plainbook push-key --write-public`. |
+| `MONEYHUB_VAPID_KEY`, `MONEYHUB_PUSH_SUB` | (none) | Web Push private key, made by `plainbook push-key --generate` (see [Turn on phone alerts](install.md#turn-on-phone-alerts)), and your contact for the push service, like `mailto:you@example.com`. |
 | `MONEYHUB_NOTIFY_WEBHOOK_URL` | (none) | HTTPS URL that receives `webhook` reminders. |
 | `MONEYHUB_APP_URL` | (none) | Your public Plainbook URL for links inside reminders. |
 | `MONEYHUB_LOGOS` | off | Allow `plainbook logos-fetch` to download store logos from public merchant websites (guesses `<merchant>.com` when unknown, which reveals which merchants you use to those sites and network observers). |
@@ -167,7 +167,9 @@ plainbook import-file statement.csv --account checking --map \
 |---|---|
 | `subs-suggest`, `trials-suggest` | Find likely subscriptions and free trials for you to confirm in the app (accepts `--dry-run`) |
 | `trial-push` | Send reminders 7 days and 1 day before a confirmed free trial charges (accepts `--dry-run`) |
-| `push-key --write-public`, `push-run [--queue\|--deliver]` | Publish Web Push public key and send phone reminders |
+| `push-key --generate` | Make the key for phone alerts and print its settings lines |
+| `push-key --write-public` | Publish the public half of a key you set yourself |
+| `push-run [--queue\|--deliver]` | Send phone reminders |
 | `classify` | Summarize merchant profiles (counts only) |
 | `logos-fetch [--max N] [--retry] [--dry-run]` | Download store logos (requires `MONEYHUB_LOGOS=1`) |
 | `receipts-categorize`, `receipts-match`, `receipts-reconcile --counts` | Sort, match, and verify receipts (run automatically by background jobs unless `MONEYHUB_RECEIPTS=0`) |

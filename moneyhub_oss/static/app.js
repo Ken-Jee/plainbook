@@ -156,6 +156,97 @@ const lrow = (o) => `<div class="row${o.cls ? " " + o.cls : ""}"${o.attrs ? " " 
 const meta = (...parts) => parts.filter(Boolean).join(" · ");
 const kebab = (kind, id, name) => `<button type="button" class="kebab" data-teach-open="${esc(kind)}" data-teach-id="${esc(id)}" aria-label="${esc(name)}: options">${icon("more-v")}</button>`;
 
+// Rows and cards that do something on a tap work from a keyboard and a screen reader too. If one holds a control of
+// its own, its text part takes the focus instead, so no control sits inside another. A tap on either still reaches the row.
+const TAPS = "[data-act],[data-sheet],[data-href],[data-nav],[data-pick]", CONTROLS = "a[href],button,input,select,textarea,summary,label,[tabindex]";
+function keyable(el) {
+  if (el.matches(CONTROLS) || el.matches(".sheet-back")) return;
+  const inner = [...el.querySelectorAll(CONTROLS)], href = el.dataset.href;
+  if (inner.some((x) => x.hasAttribute("data-tap") || (href && x.getAttribute("href") === href))) return;
+  let host = el;
+  if (el.matches("td, th")) { host = document.createElement("span"); host.append(...el.childNodes); el.append(host); }
+  else if (inner.length) host = [...el.querySelectorAll(".main, .t, .db-hero")].find((x) => !x.querySelector(CONTROLS));
+  if (!host) return;
+  host.tabIndex = 0; host.dataset.tap = "";
+  host.setAttribute("role", href || el.dataset.nav ? "link" : "button");
+}
+new MutationObserver((changes) => {
+  for (const c of changes) for (const n of c.addedNodes) if (n.nodeType === 1 && n.isConnected) {
+    if (n.matches(TAPS)) keyable(n);
+    n.querySelectorAll(TAPS).forEach(keyable);
+  }
+}).observe($("#app"), { childList: true, subtree: true });
+document.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented || (e.key !== "Enter" && e.key !== " ") || !e.target.matches || !e.target.matches("[role=button], [role=link]") || e.target.matches("a[href], button, label")) return;
+  e.preventDefault(); e.target.click();
+});
+
+// A refresh waits for a finger or mouse button to come up: a button replaced while it is pressed never gets its click.
+let pressedAt = 0;
+window.addEventListener("pointerdown", () => { pressedAt = Date.now(); }, true);
+for (const end of ["pointerup", "pointercancel"]) window.addEventListener(end, () => setTimeout(() => { pressedAt = 0; }, 50), true);  // the click comes just after
+const released = async () => { while (Date.now() - pressedAt < 2000) await new Promise((ok) => setTimeout(ok, 30)); };
+
+// A redraw replaces the control that had the focus. Put the focus on the same one again, or on what took its place.
+const MARKS = ["href", "data-href", "data-sheet", "data-act", "data-nav", "data-pick", "data-toggle", "data-teach-open", "data-teach-id", "data-id", "data-key", "data-cat"];
+function focusMark(el) {
+  if (!el || !el.closest("#view") || el.id === "view") return null;
+  if (el.id) return [{ sel: "#" + CSS.escape(el.id), i: 0 }];
+  const inner = el.hasAttribute("data-tap") && !el.matches(TAPS), host = inner ? el.closest(TAPS) || el : el, has = MARKS.filter((k) => host.hasAttribute(k));
+  if (!has.length) return null;
+  const kinds = has.filter((k) => !["data-id", "data-key", "data-cat", "data-teach-id"].includes(k));
+  return [has.map((k) => `[${k}="${CSS.escape(host.getAttribute(k))}"]`).join(""), kinds.map((k) => (k === "href" || k === "data-href" ? `[${k}]` : `[${k}="${CSS.escape(host.getAttribute(k))}"]`)).join("")]
+    .filter(Boolean).map((sel) => ({ sel, i: [...$("#view").querySelectorAll(sel)].indexOf(host) }));
+}
+function focusRow(el) {
+  if (!el) return;
+  if (el.matches(TAPS) && !el.matches(CONTROLS)) keyable(el);
+  (el.matches(CONTROLS) ? el : el.querySelector("[data-tap]") || el.querySelector(CONTROLS) || el).focus({ preventScroll: true });
+}
+function refocus(mark) {
+  for (const { sel, i } of mark || []) {
+    const all = $("#view").querySelectorAll(sel);
+    if (all.length) { focusRow(all[Math.max(0, Math.min(i, all.length - 1))]); return; }
+  }
+  focusTitle();
+}
+// Fields in the page that hold text the server has not seen yet. A redraw keeps what was typed.
+const typed = new WeakSet(), FIELDS = "input:not([type=checkbox]):not([type=radio]):not([type=hidden]), textarea";
+// Show new content in the page. The field someone is typing in stays where it is and everything around it is replaced,
+// so it keeps its text, caret, selection and a phone keyboard's unfinished word. True when it did stay.
+function redraw(view, html) {
+  const next = document.createElement("div"), here = document.activeElement; next.innerHTML = html;
+  const twin = (el) => {
+    const row = el.closest("[data-csub]"), sel = el.id ? "#" + CSS.escape(el.id) : row && `[data-csub="${row.dataset.csub}"] [${el.hasAttribute("data-tend") ? "data-tend" : "data-amt"}]`;
+    return sel ? next.querySelector(sel) : null;
+  };
+  const path = (n, top) => { const all = []; for (; n !== top; n = n.parentElement) all.push(n); return all; };
+  let stays = null;
+  for (const el of view.querySelectorAll(FIELDS)) {
+    const to = twin(el); if (!to) continue;
+    const same = el.value.trim() === to.value;
+    if (same) typed.delete(el);
+    if (el === here) {
+      const now = path(el, view), then = path(to, next);
+      if (now.length === then.length && now.every((n, i) => n.tagName === then[i].tagName)) { stays = [now, then]; if (!same && !typed.has(el)) el.value = to.value; continue; }
+    }
+    if (typed.has(el)) { to.value = el.value; typed.add(to); }
+  }
+  if (!stays) { view.replaceChildren(...next.childNodes); return false; }
+  stays[0].forEach((n, i) => {
+    const to = stays[1][i], kids = [...to.parentNode.childNodes], at = kids.indexOf(to);
+    for (const { name } of [...n.attributes]) if (!to.hasAttribute(name)) n.removeAttribute(name);
+    for (const { name, value } of to.attributes) if (n.getAttribute(name) !== value) n.setAttribute(name, value);
+    for (const x of [...n.parentNode.childNodes]) if (x !== n) x.remove();
+    n.before(...kids.slice(0, at)); n.after(...kids.slice(at + 1));
+  });
+  return true;
+}
+function focusTitle() {
+  const t = $("#view .band-title"); if (!t) return;
+  t.tabIndex = -1; t.focus({ preventScroll: true });
+}
+
 const state = { today: new Date().toISOString().slice(0, 10), meta: null, route: { tab: "dashboard", q: {} }, offline: false, loading: null, syncPoll: null };
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
@@ -313,7 +404,7 @@ function renderAsOf() {
   const said = cls === "offline" ? `Offline, showing ${from}` : cls === "busy" ? `Bank sync running, showing ${from}`
     : cls === "error" ? `Bank sync problem, showing ${from}` : cls === "stale" ? `Not refreshed today, showing ${from}`
     : m ? `Up to date, ${from}` : "Loading bank data";
-  el.setAttribute("aria-label", `${said}. Shows sync status`); el.title = el.getAttribute("aria-label");
+  el.setAttribute("aria-label", `${said} · ${text}. Shows sync status`); el.title = el.getAttribute("aria-label");
   const ck = $("#checks-badge");
   if (ck) {
     const ok = m ? m.checks_ok : null;
@@ -383,10 +474,20 @@ const money0 = (c) => fmt.money(c, { round: true });
 // Whole dollars as money0 shows them, so sums of shown figures add up.
 const shown0 = (c) => Math.sign(c) * Math.round(Math.abs(c) / 100) * 100;
 const roundedMoney = (c, o = {}) => `${c % 100 ? "≈" : ""}${fmt.money(c, { round: true, ...o })}`;
+function unusableWarning() {
+  const n = state.meta?.unusable_count;
+  return n ? `<div class="banner" role="status" data-unusable-warning>Plainbook leaves out ${n} transaction${n === 1 ? "" : "s"} because the date or amount can't be right.</div>` : "";
+}
 function currencyWarning() {
   const n = state.meta?.currency_excluded_count;
   if (!n) return "";
   return `<div class="banner" role="status" data-currency-warning>Plainbook shows amounts in USD. It leaves out ${n} account${n === 1 ? "" : "s"} and ${n === 1 ? "its" : "their"} transactions because the currency is different or unclear. <a class="link" href="#/networth?at=accounts">Review accounts</a></div>`;
+}
+function backupWarning() {
+  const b = state.meta?.backup;
+  if (!b?.late) return "";
+  const why = b.error ? `The last try failed: ${esc(b.error.replace(/\.$/, ""))}.` : "The background jobs may have stopped.";
+  return `<div class="banner" role="status" data-backup-warning>${b.last_ok_at ? `Your data was last backed up ${esc(fmt.time(b.last_ok_at))}.` : "Your data has not been backed up yet."} ${why}</div>`;
 }
 const currencyReason = a => `<span data-currency-excluded>${a.currency && a.currency !== "USD" ? esc(a.currency) : "Currency unclear"} · Left out of USD totals</span>`;
 const exclusionNote = (nw, reviewLink = true) => {
@@ -476,19 +577,27 @@ async function route() {
   document.body.classList.toggle("wnav-page", state.route.tab === "category");
   document.body.classList.toggle("nw-page", state.route.tab === "networth");
   const activeTab = state.route.tab.startsWith("views/") || state.route.q.from === "more" ? "more" : (TAB_OF[state.route.tab] || "dashboard");
-  document.querySelectorAll(".tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === activeTab));
+  document.querySelectorAll(".tabs a").forEach((a) => {
+    const on = a.dataset.tab === activeTab; a.classList.toggle("active", on);
+    if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  });
   const view = $("#view");
   const token = (state.loading = Symbol());
   try {
     const html = await fn(state.route.q);
     if (state.loading !== token) return;
     const same = state.lastRendered === location.hash;
+    // The press may change the list (Show more), so what was loaded before it ended is old.
+    if (same && Date.now() - pressedAt < 2000) { await released(); return state.loading === token ? route() : undefined; }
     const page = state.route.tab + "|" + (state.route.q.view || "") + "|" + (state.route.q.id || state.route.q.key || "");
     const quiet = same || state.lastPage === page;
     const y = window.scrollY;
     const keep = same ? [...view.querySelectorAll("details[open] > summary")].map((x) => x.textContent.trim()) : [];
+    // A button that turned itself off while it worked has already lost the focus. It still counts as the place to come back to.
+    const at = document.activeElement, focused = at === document.body && state.lastFocus?.disabled && view.contains(state.lastFocus) ? state.lastFocus : at;
+    const first = !state.lastRendered, mark = same || quiet ? focusMark(focused) : null, inView = view.contains(focused);
     view.classList.toggle("quiet", quiet);
-    view.innerHTML = currencyWarning() + html;
+    const typing = redraw(view, currencyWarning() + unusableWarning() + (state.route.tab === "dashboard" ? backupWarning() : "") + html);
     if (keep.length) view.querySelectorAll("details > summary").forEach((x) => { if (keep.includes(x.textContent.trim())) x.parentElement.open = true; });
     mountCharts(view);
     const selTile = view.querySelector(".sp-tiles button.sp-tile.on");
@@ -501,6 +610,11 @@ async function route() {
     pinTitle(view);
     state.lastRendered = location.hash;
     state.lastPage = page;
+    const name = fn === home ? "Home" : $(".band-title", view)?.textContent.trim();
+    document.title = name ? `${name} · Plainbook` : "Plainbook";
+    if (typing) { /* the field kept the focus */ }
+    else if (inView && (same || quiet)) refocus(mark);
+    else if (!first && !quiet) { if (inView || document.activeElement === document.body) focusTitle(); else $("#said").textContent = name || ""; }
     view.dispatchEvent(new CustomEvent("rendered"));
     if (!same && state.route.tab === "networth" && state.route.q.at === "accounts") {
       const list = view.querySelector(".nw-sec, .mo-accts");
@@ -515,8 +629,17 @@ async function route() {
     if (e.message === "unauthorized") return;
     if (state.loading !== token) return;
     document.body.classList.remove("nw-page");
-    view.innerHTML = `<div class="empty">${esc(e.message === "offline" ? "You're offline. Reconnect to see this page." : "Something went wrong: " + e.message)}<br><button class="btn" data-act="reload">Try again</button></div>`;
+    showFailed(e.message === "offline" ? "You're offline. Reconnect to see this page." : "Something went wrong: " + e.message, PAGE_NAMES[state.route.tab] || $(`.tabs [data-tab="${activeTab}"]`).textContent.trim());
   }
+}
+const PAGE_NAMES = { networth: "Net worth", checks: "Check these", connections: "Connections", receipts: "Receipts", receipt: "Receipt", categories: "Categories", category: "Category", merchant: "Merchant", account: "Account", folder: "Folder" };
+// In place of a page that did not load: say why, name the page, and put the focus on Try again.
+function showFailed(why, name) {
+  $("#view").innerHTML = `<div class="empty"><span role="alert">${esc(why)}</span><br><button class="btn" data-act="reload">Try again</button></div>`;
+  state.lastRendered = "failed"; state.lastPage = null;  // the next page that loads is a new one
+  document.title = `${name} · Plainbook`; $("#said").textContent = "";
+  pinTitle($("#view"));
+  if (!$("#sheet-root").innerHTML) $("#view [data-act=reload]").focus({ preventScroll: true });
 }
 const back = (href, label) => `<a class="back" href="${esc(href)}">‹ ${esc(label)}</a>`;
 
@@ -563,7 +686,7 @@ function loginForm(pk) {
     <div class="title">${APP_NAME}</div><p class="sub">${pw ? "Enter your password" : "Enter your PIN"}</p>
     <div class="field"><input id="pin" type="password" autocomplete="current-password" aria-label="${pw ? "Password" : "PIN"}" autofocus></div>
     <button class="btn primary block" type="submit">Sign in</button>
-    ${pk ? `<button class="btn block passkey-in" type="button" id="pk-in">Sign in with Face ID</button>` : ""}<p class="cap" id="login-err"></p></form>`;
+    ${pk ? `<button class="btn block passkey-in" type="button" id="pk-in">Sign in with Face ID</button>` : ""}<p class="cap" id="login-err" role="alert"></p></form>`;
 }
 function firstRunForm() {
   return `<form class="login first-run" id="first-run" autocomplete="off">
@@ -587,6 +710,7 @@ function offerPasskey(secret) {
   });
 }
 function showLogin() {
+  document.title = "Plainbook";  // the last page's title can name an account or a store
   const mode0 = AUTH.auth;
   let pk = false;
   const render = () => {
@@ -665,9 +789,9 @@ function safeSplit(s) {
     : `<span class="end plain">until <b>${esc(until)}</b></span>`;
   const cell = (k, top, v, attrs = "", cls = "") => `<${attrs ? "button type=\"button\"" : "div"} class="eq-cell${cls}" data-k="${k}" ${attrs}><span class="eq-top">${top}</span><b>${v}</b></${attrs ? "button" : "div"}>`;
   const math = `<div class="safe-eq" data-legend="safe">
-    ${cell("available", "Available", esc(roundedMoney(s.available_cents)))}<span class="eq-op" aria-hidden="true">${MINUS}</span>
-    ${cell("bills", `<span data-n="bills_count">${s.bills_count}</span> bill${s.bills_count === 1 ? "" : "s"}`, `<span data-n="bills_cents">${esc(roundedMoney(bills))}</span>`, `data-sheet="how-safe" aria-label="${esc(`${s.bills_count} bill${s.bills_count === 1 ? "" : "s"} before ${until}: ${fmt.money(bills, { cents: true })}. Show them`)}"`, " tap")}<span class="eq-op" aria-hidden="true">=</span>
-    ${cell("safe", "Safe", esc(roundedMoney(s.safe_cents)), "", s.safe_cents < 0 ? " neg" : "")}</div>`;
+    ${cell("available", "Available", esc(roundedMoney(s.available_cents)))}<div class="eq-part"><span class="eq-op" aria-hidden="true">${MINUS}</span>
+    ${cell("bills", `<span data-n="bills_count">${s.bills_count}</span> bill${s.bills_count === 1 ? "" : "s"}`, `<span data-n="bills_cents">${esc(roundedMoney(bills))}</span>`, `data-sheet="how-safe" aria-label="${esc(`${s.bills_count} bill${s.bills_count === 1 ? "" : "s"} ${roundedMoney(bills)} before ${until}. Show them`)}"`, " tap")}</div><div class="eq-part"><span class="eq-op" aria-hidden="true">=</span>
+    ${cell("safe", "Safe", esc(roundedMoney(s.safe_cents)), "", s.safe_cents < 0 ? " neg" : "")}</div></div>`;
   return `${math}<div class="split" role="img" aria-label="${esc(label)}">${seg("bills", covered - est)}${seg("bills-est", est)}${seg("short", short)}${seg("free", free)}</div>
     <div class="legend"><span style="--c:var(--amber)">Bills</span>${est ? `<span class="hatch" style="--c:var(--amber)">Estimated</span>` : ""}${short ? `<span style="--c:var(--rose)">Short</span>` : `<span style="--c:var(--pos)">Free</span>`}${payday}</div>`;
 }
@@ -676,11 +800,11 @@ function balanceTile(b, m) {
   const n = b.accounts.length, when = m && m.as_of ? `as of ${fmt.time(m.as_of)}` : "";
   const href = n === 1 ? `#/account?id=${encodeURIComponent(b.accounts[0].account_id)}` : "#/networth?at=accounts";
   const pend = fmt.money(b.pending_cents, { round: true, plus: true });
-  return `<a class="card bal-tile" href="${href}" data-k="balance" aria-label="${esc(`Checking: ${money0(b.available_cents)} available, ${money0(b.posted_cents)} posted, ${b.pending_count} pending ${pend}`)}">
+  return `<a class="card bal-tile" href="${href}" data-k="balance">
     <div class="bal-head"><span class="db-label">Checking</span><span class="bal-meta">${esc([n > 1 ? `${n} accounts` : (b.accounts[0].mask ? `·· ${b.accounts[0].mask}` : ""), when].filter(Boolean).join(" · "))}</span><span class="chev" aria-hidden="true">›</span></div>
-    <div class="bal-row"><div class="bal-cell main" data-k="available"><span class="eq-top">Available</span><b>${esc(money0(b.available_cents))}</b></div>
-    <div class="bal-cell" data-k="posted"><span class="eq-top">Posted</span><b>${esc(money0(b.posted_cents))}</b></div>
-    <div class="bal-cell" data-k="pending"><span class="eq-top">Pending${b.pending_count ? ` <span class="bal-n">${b.pending_count}</span>` : ""}</span><b>${esc(pend)}</b></div></div></a>`;
+    <div class="bal-row"><div class="bal-cell main" data-k="available"><span class="eq-top">Available</span> <b>${esc(money0(b.available_cents))}</b></div>
+    <div class="bal-cell" data-k="posted"><span class="eq-top">Posted</span> <b>${esc(money0(b.posted_cents))}</b></div>
+    <div class="bal-cell" data-k="pending"><span class="eq-top">Pending${b.pending_count ? ` <span class="bal-n">${b.pending_count}</span>` : ""}</span> <b>${esc(pend)}</b></div></div></a>`;
 }
 function soonBill(s) {
   const t = new Date(state.today + "T12:00:00");
@@ -753,12 +877,12 @@ async function home(q = {}) {
     body: C ? C.dashLine({ values: dl.this, n: dl.days, ref: dl.last, guide: lastTotal, guideLabel: lastTotal != null ? "LAST MONTH" : "",
       aria: `Spent ${fmt.money(spent, { round: true })} by day ${dl.this.length}${lastSame != null ? `; ${fmt.money(lastSame, { round: true })} by the same day last month, ${fmt.money(lastTotal, { round: true })} in all` : ""}` }) : "",
     href: "#/spending?period=month", ic: "cash", row: "View spending" });
-  const nwh = d.net_worth_history.filter(p => p.partial).slice(-31), nwAgo = nwh.length > 1 ? nwh[0].cents : null;
+  const nwh = nwEstimate(d.net_worth_history), nwAgo = nwh.length > 1 ? nwh[0].cents : null;
   const nwInfo = `<button type="button" class="info" data-sheet="net-worth" aria-label="How net worth is figured">${icon("info")}</button>`;
   const nwCard = dbCard({ k: "net-worth", aria: "Net worth", label: `<span>Net worth</span>${nwInfo}`, hero: esc(money0(nw.total_cents)),
-    chip: nwh.some(p => p.partial) ? '<span class="db-sub nw-partial">Estimated partial history · cash and cards only</span>' : nwAgo != null ? dbDelta(nw.total_cents - nwAgo, "30 days ago") : "",
+    chip: nwh.some(p => p.partial) ? `<span class="db-sub nw-partial">${NW_ESTIMATE}</span>` : nwAgo != null ? dbDelta(nw.total_cents - nwAgo, "30 days ago") : "",
     body: (C && nwh.length > 1 ? C.dashLine({ values: nwh.map((p) => p.cents), ref: nwh.map((p) => p.cents), zero: false,
-      aria: "Estimated cash and card history only; excludes investments, loans and manual items" }) : "") + exclusionNote(nw),
+      aria: NW_ESTIMATE_ARIA }) : "") + exclusionNote(nw),
     href: "#/networth", ic: "chart", row: "View accounts" });
   const safeCard = dbCard({ k: "safe", aria: "This paycheck: safe to spend", label: `<span>This paycheck</span><button type="button" class="info" data-sheet="how-safe" aria-label="How it's figured">${icon("info")}</button>`,
     tap: 'data-href="#/recurring?view=paychecks"', hero: s.complete === false ? "Unavailable" : esc(roundedMoney(s.safe_cents)), neg: s.complete !== false && s.safe_cents < 0, sub: `safe to spend until ${esc(fmt.date(s.until, { short: true }))}`,
@@ -796,8 +920,7 @@ async function home(q = {}) {
   const cash = d.cash_history, cashDelta = cash.length > 30 ? cash[cash.length - 1].cents - cash[cash.length - 31].cents : null;
   const ins = d.insights;
   const rd = rl && receiptsOn() ? await rl : null;
-  const rMonth = rd ? rd.items.filter((r) => R_COUNTING.includes(r.status) && (r.purchased_at || "").slice(0, 7) === state.today.slice(0, 7)).length : 0;
-  const rCheck = rd ? rd.items.filter((r) => r.status === "asked" || r.status === "needs_look").length : 0;
+  const rMonth = rd ? receiptMonth(rd).count : 0, rCheck = rd ? rd.to_check || 0 : 0;
   const amt = (v, k) => `<div class="amt" data-k="${k}">${v}</div>`;
   const moreRows = [
     checks && actionLink !== "#/checks" ? moreRow("Check these", "to confirm", 'data-href="#/checks"', amt(String(checks), "checks"), ["check", "var(--c-utilities)"]) : "",
@@ -809,7 +932,7 @@ async function home(q = {}) {
       'data-nav="spending"', amt(esc(money0(m.spent_cents)), "month"), ["chart", "var(--c-utilities)"]),
   ].filter(Boolean).join("");
   const sy = d.meta.sync || {};
-  const attn = d.meta.sync_ok === false || sy.state === "failed" ? `<a class="db-attn" href="#/connections" role="status">${icon("alert")}<span>An account needs attention</span><span class="chev" aria-hidden="true">›</span></a>` : "";
+  const attn = d.meta.sync_ok === false || sy.state === "failed" || d.meta.error ? `<a class="db-attn" href="#/connections" role="status">${icon("alert")}<span>An account needs attention</span><span class="chev" aria-hidden="true">›</span></a>` : "";
   const cam = receiptsOn() ? rAddBtn("", "band-cam", { aria: "Add receipt" }) : "";
   const html = `${band(esc(`${DAYS[t.getDay()]}, ${MONTHS[t.getMonth()].slice(0, 3)} ${t.getDate()}`), { nav: true, right: cam, extra: attn })}
     ${ask}${balanceTile(d.balance, d.meta)}${carousel}${action}${upStrip(rec)}${acctsHtml}${recent}${planCard(pl)}
@@ -877,17 +1000,19 @@ const pagedMore = (key) => PAGED[key].n < PAGED[key].items.length
   ? `<div class="more" data-paged-more="${key}"><button type="button" class="btn outline" data-act="page-more" data-key="${key}">Show more</button></div>` : "";
 function showMorePaged(key) {
   const pg = PAGED[key], box = $(`[data-paged="${key}"]`); if (!pg || !box) return;
+  const at = pg.n;
   pg.n = Math.min(pg.n + PAGE_N, pg.items.length);
   box.innerHTML = pg.render(pg.items.slice(0, pg.n));
   $(`[data-paged-more="${key}"]`).outerHTML = pagedMore(key);
+  focusRow(box.querySelectorAll(".row")[at]);
 }
 const txRow = (t, o = {}) => lrow({ cls: "tx", attrs: `data-sheet="txn" data-id="${esc(t.id)}" ${teachAttrs("txn", t.id)}`, lead: rowLead(t), t: esc(t.merchant || "—"),
   s: meta(o.date ? esc(`${MONTHS[+t.date.slice(5, 7) - 1]} ${+t.date.slice(8, 10)}${t.date.slice(0, 4) !== state.today.slice(0, 4) ? ", " + t.date.slice(0, 4) : ""}`) : "",
     esc(CATS.label[t.category] || t.category), txnState(t), t.note ? esc(t.note) : ""), amt: txAmt(t), chev: false });
-function txnRows(items) {
+function txnRows(items, month = null) {
   const q = ACT.q || {};
   const link = (o) => "#/transactions?" + new URLSearchParams(Object.fromEntries(Object.entries({ ...q, ...o }).filter(([k, v]) => v && k !== "txn"))).toString();
-  let out = "", month = null, day = null;
+  let out = "", day = null;
   for (const t of items) {
     const m = t.date.slice(0, 7), dd = t.date.slice(0, 10);
     if (m !== month) {
@@ -907,6 +1032,14 @@ function txnRows(items) {
   }
   if (day) out += `</div>`;
   return out;
+}
+
+// The next page under the rows already shown: its first day may carry on the last one shown.
+function addTxnRows(list, shown, items) {
+  const last = shown.length ? shown[shown.length - 1].date.slice(0, 10) : "", split = items.findIndex((t) => t.date.slice(0, 10) !== last);
+  const n = split < 0 ? items.length : split;
+  if (n) list.lastElementChild.insertAdjacentHTML("beforeend", items.slice(0, n).map((t) => txRow(t)).join(""));
+  list.insertAdjacentHTML("beforeend", txnRows(items.slice(n), last.slice(0, 7) || null));
 }
 
 const PERIODS = [["week", "Week", "This week"], ["month", "Month", "This month"], ["quarter", "Quarter", "This quarter"], ["year", "Year", "This year"], ["all", "All", "All time"]];
@@ -1428,7 +1561,7 @@ async function merchant(q) {
       ${s ? `<div class="hero">${esc(fmt.money(s.kind === "income" ? s.typical_cents : -s.typical_cents, { plus: true }))}<span class="unit"> typical</span></div>` : `<div class="hero">${esc(money0(st.all_time_cents))}<span class="unit"> all time</span></div>`}
       ${s ? `<div class="hero-sub">${esc(s.cadence)}${next ? ` · next ${esc(next)}` : ""}${s.late ? ` · <span class="warn">late</span>` : ""}${pc ? delta(pc.to_cents - pc.from_cents, { good: "down", exact: true, title: `price was ${fmt.money(pc.from_cents)}` }) : ""}</div>` : ""}
       ${chartSeg}${chartPanes}
-      ${teachChip(isSeries ? "series" : "merchant", isSeries ? s.series_key : d.merchant_key, unconfirmed ? { confirm: `Yes, ${CATS.label[d.category] || d.category}`, confirmTarget: "merchant", confirmId: d.merchant_key } : {})}</div>
+      ${teachChip(isSeries ? "series" : "merchant", isSeries ? s.series_key : d.merchant_key, unconfirmed && d.category !== "other" ? { confirm: `Yes, ${CATS.label[d.category] || d.category}`, confirmTarget: "merchant", confirmId: d.merchant_key } : {})}</div>
     <div class="kpis">
       ${kpi("This year", esc(money0(st.this_year_cents)), { k: "year" })}
       ${kpi("All time", esc(money0(st.all_time_cents)), { k: "all" })}
@@ -1595,9 +1728,10 @@ async function recurringCalendar(q) {
     const date = `${String(value.getFullYear()).padStart(4, "0")}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`, total = c.days[date];
     const rows = c.occurrences.filter((r) => r.date === date);
     const covered = date >= (c.history_from || c.as_of) && date <= c.horizon;
-    cells += `<button type="button" class="cal-day${day < 1 || day > count ? " cal-other" : ""}${date === state.today ? " today" : ""}" data-sheet="calendar-day" data-date="${date}" aria-label="${esc(fmt.date(date))}${total ? `, ${total.count} items` : ""}"><span>${value.getDate()}</span>
-      <span class="cal-marks">${total && total.charges_cents && total.pay_cents ? `<small class="cal-pay">+${esc(cellMoney(total.pay_cents))}</small>` : rows.slice(0, 1).map((r) => `<i aria-hidden="true">${icon(r.kind === "pay" ? "down" : "receipt")}</i>`).join("") + (rows.length > 1 ? `<small>+${rows.length - 1}</small>` : "")}</span>
-      <span class="cal-total">${total ? total.charges_cents == null ? "—" : total.charges_cents ? esc(cellMoney(total.charges_cents)) : total.pay_cents ? "+" + esc(cellMoney(total.pay_cents)) : "" : ""}</span></button>`;
+    const both = total && total.charges_cents && total.pay_cents, sum = total ? total.charges_cents == null ? "—" : total.charges_cents ? esc(cellMoney(total.charges_cents)) : total.pay_cents ? "+" + esc(cellMoney(total.pay_cents)) : "" : "";
+    cells += `<button type="button" class="cal-day${day < 1 || day > count ? " cal-other" : ""}${date === state.today ? " today" : ""}" data-sheet="calendar-day" data-date="${date}" aria-label="${esc(fmt.date(date))}${total ? ` ${sum === "—" ? "amount unavailable" : sum}, ${total.count} item${total.count === 1 ? "" : "s"}` : ""}${both ? `, +${esc(cellMoney(total.pay_cents))}` : ""}"><span>${value.getDate()}</span>
+      <span class="cal-marks">${both ? `<small class="cal-pay">+${esc(cellMoney(total.pay_cents))}</small>` : rows.slice(0, 1).map((r) => `<i aria-hidden="true">${icon(r.kind === "pay" ? "down" : "receipt")}</i>`).join("") + (rows.length > 1 ? `<small aria-hidden="true">+${rows.length - 1}</small>` : "")}</span>
+      <span class="cal-total">${sum}</span></button>`;
   }
   const available = month >= (c.history_from || c.as_of).slice(0, 7) && month <= c.horizon.slice(0, 7);
   // Bills and subscriptions show the same monthly totals as every other Bills tab; pay is this month's.
@@ -1618,8 +1752,9 @@ async function planner() { PLAN.data = await get("/api/planner"); return PLAN.da
 const unsure = (r) => (r.uncertain || []).filter(Boolean);
 const cue = (r, text) => r.amount_cents != null && unsure(r).length ? `<span class="unsure" title="${esc(unsure(r).join(", "))}">${text}</span>` : text;
 const editAttrs = (r) => `data-sheet="edit" data-key="${esc(r.key)}" data-orig="${esc(r.orig_date || r.date)}" data-date="${esc(r.date)}" data-amt="${r.amount_cents == null ? "" : r.amount_cents}" data-label="${esc(r.label || r.merchant || "")}" data-unsure="${esc(unsure(r).join(","))}" data-cad="${esc(r.cadence || "")}"`;
-const editIn = (r, text) => r.key ? `<button type="button" class="amt-edit" ${editAttrs(r)} aria-label="${esc(`${r.label || r.merchant}: ${pricedAmount(r.amount_cents)} on ${fmt.date(r.date, { short: true })}. Edit`)}">${cue(r, text)}</button>` : text;
-const editAmt = (r, text, cls = "") => r.key ? `<button type="button" class="amt amt-edit${r.amount_cents == null ? " unavailable" : ""}${cls ? " " + cls : ""}" ${editAttrs(r)} aria-label="${esc(`${r.label || r.merchant}: ${pricedAmount(r.amount_cents)} on ${fmt.date(r.date, { short: true })}. Edit`)}">${cue(r, text)}</button>` : `<div class="amt${r.amount_cents == null ? " unavailable" : ""}">${text}</div>`;
+const editName = (r, text) => `aria-label="${esc(r.label || r.merchant)}: ${text.replace(/<[^>]*>/g, "")} on ${esc(fmt.date(r.date, { short: true }))}. Edit"`;  // says the amount as it is shown
+const editIn = (r, text) => r.key ? `<button type="button" class="amt-edit" ${editAttrs(r)} ${editName(r, text)}>${cue(r, text)}</button>` : text;
+const editAmt = (r, text, cls = "") => r.key ? `<button type="button" class="amt amt-edit${r.amount_cents == null ? " unavailable" : ""}${cls ? " " + cls : ""}" ${editAttrs(r)} ${editName(r, text)}>${cue(r, text)}</button>` : `<div class="amt${r.amount_cents == null ? " unavailable" : ""}">${text}</div>`;
 const pstate = (c) => c.complete === false ? `<span class="pstate" data-k="state">Incomplete</span>` : c.state === "short" ? `<span class="pstate short" data-k="state">Short ${esc(roundedMoney(c.short_cents || -c.left_cents || -c.safe_cents))}</span>`
   : `<span class="pstate" data-k="state">${c.state === "tight" ? "Tight" : "Covered"}</span>`;
 const driftOf = (key) => ((PLAN.data && PLAN.data.drift) || []).find((x) => x.key === key);
@@ -1924,6 +2059,14 @@ async function loadLogos() {
 const logoImg = (key, cls, fb) => `<span class="mono logo ${cls}" ${fb} aria-hidden="true"><img src="${esc(LOGOS[key])}" alt="" loading="lazy" decoding="async"></span>`;
 const avatar = (name, key, cls = "") => key && LOGOS[key] ? logoImg(key, cls, `data-name="${esc(name || "")}"`) : monogram(name, cls);
 const rowLead = (t) => t.merchant_key && LOGOS[t.merchant_key] ? logoImg(t.merchant_key, "", `data-cat="${esc(t.category || "")}"`) : catTile(t.category);
+// A row of amounts keeps its even boxes until an amount would be cut. Then each box takes the room it needs, on a second line if it must.
+function fitAmounts() {
+  const text = document.createRange();
+  document.querySelectorAll(".bal-row, .safe-eq").forEach((row) => {
+    row.classList.remove("tight");
+    row.classList.toggle("tight", [...row.querySelectorAll("b")].some((b) => { text.selectNodeContents(b); return text.getBoundingClientRect().width > b.getBoundingClientRect().width + 0.05; }));
+  });
+}
 function fitSummary(c = $(".db-carousel")) {
   if (!c || !c.firstElementChild) return;
   const i = Math.round(c.scrollLeft / (c.firstElementChild.offsetWidth + 8));
@@ -1957,6 +2100,10 @@ function moreMenu() {
   ].filter(Boolean);
   return `${band("More", { nav: true })}<section class="card list more-menu">${rows.map((r) => spRow({ ...r, attrs: `data-k="${r.t.toLowerCase().replace(/ /g, "-")}"` })).join("")}</section>`;
 }
+// The net worth line before there are saved snapshots, the same on Home and on Net worth: cash and cards, worked out from transactions.
+const NW_ESTIMATE = "Estimated partial history · cash and cards only";
+const NW_ESTIMATE_ARIA = "Estimated cash and card history only; excludes investments, loans and manual items";
+const nwEstimate = (history, days = 31) => (history || []).filter((p) => p.partial).slice(-days);
 async function accounts(q = {}) {
   const d = await get("/api/accounts");
   accountsCache = d.accounts;
@@ -1977,7 +2124,9 @@ async function accounts(q = {}) {
   history.push({date: state.today, cents: nw[field]});
   const delta = earlier.length ? nw[field] - earlier[0].valuation.net_worth[field] : null;
   const change = delta == null ? "" : `${Math.round(Math.abs(delta) / 100) === 0 ? "No change" : `${delta < 0 ? "↓" : "↑"} ${esc(money0(Math.abs(delta)))}`} since ${esc(fmt.date(earlier[0].date, {short: true}))}`;
+  const estimate = nwEstimate(d.net_worth_history, period === "1m" ? 31 : 90);
   const compactMoney = c => new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 1}).format(c / 100);
+  const line = (points, label) => dateLine(points, { label, format: money0, formatAxis: compactMoney, height: 100, axisLeft: true, compact: true, endpoint: true });
   const periods = `<nav class="chips nw-periods" aria-label="Net worth period">${[["1m", "1 mo"], ["3m", "3 mo"], ["6m", "6 mo"], ["1y", "1 yr"], ["all", "All"]].map(([key, label]) => `<a class="chip${period === key ? " on" : ""}" href="${link(key)}"${period === key ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
   const row = (a) => {
     if (a.currency_excluded) return spRow({ href: `#/account?id=${encodeURIComponent(a.account_id)}`, lead: tile(ACCOUNT_ICON(a), acctColor(a)), t: esc(a.name), s: currencyReason(a), amt: "—" });
@@ -2010,7 +2159,7 @@ async function accounts(q = {}) {
   const otherGroups = shownGroups.filter(([label]) => label === "Needs account type");
   const groupRow = a => a.kind ? valuationRow(esc(a.name), a.counted === false ? `Manual ${esc(money0(a.balance_cents))} · counted in ${esc(a.linked_account_name)}` : `Manual · ${esc(fmt.date(a.balance_as_of))}`, `data-sheet="manual-edit" data-kind="${a.kind}" data-id="${a.id}"`, esc(money0(a.counted === false ? 0 : a.balance_cents))) : row(a);
   const html = `${band("Net worth", { nav: true, left: `<a class="nav-back" href="#/more" aria-label="Back to More">${icon("chev-l")}</a>`, right: `<button class="info" data-sheet="valuation-add" aria-label="Add asset or debt">${icon("plus")}</button>` })}<div class="card hero-card nw-hero"><div class="hero-label"><span>Net worth</span><span class="nw-history-label">${change}</span>${nwInfo}</div><div class="hero">${esc(money0(nw[field]))}</div>${periods}
-      ${excludedHere.length ? '<p class="cap nw-incomplete" data-k="valuation-incomplete">Incomplete · known total</p>' : ""}${history.length > 1 ? dateLine(history, {label: "Saved snapshots and current total; no backfill", format: money0, formatAxis: compactMoney, height: 100, axisLeft: true, compact: true, endpoint: true}) : `<div class="nw-history-empty">${saved.length ? "One saved snapshot in this period" : "No saved snapshots in this period"}</div>`}</div>
+      ${excludedHere.length ? '<p class="cap nw-incomplete" data-k="valuation-incomplete">Incomplete · known total</p>' : ""}${history.length > 1 ? line(history, "Saved snapshots and current total; no backfill") : estimate.length > 1 ? `<p class="cap nw-incomplete" data-k="nw-estimated">${NW_ESTIMATE}</p>${line(estimate, NW_ESTIMATE_ARIA)}` : `<div class="nw-history-empty">Not enough history yet to draw a line.</div>`}</div>
     ${shownGroups.length ? `${section("nw-assets", "Assets", nw.assets_cents, assetGroups)}${section("nw-debt", "Debt", nw.liabilities_cents, debtGroups)}
     ${d.utilization.pct != null ? `<section class="card nw-utilization">${eyebrowRow("Credit utilization", sumLine(`${d.utilization.pct}%`))}${meter(d.utilization.pct, 100, {label: "Aggregate credit utilization", ticks: [10,30]})}<p class="cap">Targets 10% / 30% · excludes cards with unknown balances or limits</p><p class="nw-paydown">Pay ${esc(fmt.money(Math.max(0, d.utilization.balance_cents - Math.floor(d.utilization.limit_cents * .3))))} to reach 30%</p></section>` : ""}
     ${otherGroups.map(groupHtml).join("")}` : `${eyebrowRow("Accounts", `<a href="#/connections">Add account</a>`)}<section class="card"><div class="empty">No accounts yet</div></section>`}
@@ -2210,7 +2359,8 @@ async function checks() {
   if (cur) {
     const g = cur.guess || (cur.category ? { category: cur.category, label: CATS.label[cur.category] || cur.category, confidence: cur.confidence } : null);
     const opts = (cur.options || []).slice(0, 3);
-    const optBtn = (o, i) => `<button class="btn${i === 0 ? " primary" : ""}" data-act="q-answer" data-key="${esc(cur.key)}" data-action="${esc(o.action)}"${o.category ? ` data-category="${esc(o.category)}"` : ""}${o.bill_id ? ` data-bill="${esc(String(o.bill_id))}"` : ""}>${esc(o.label)}</button>`;
+    const mustChoose = opts.some((o) => o.action === "category" && !o.category);  // an unsorted charge has no guess to say yes to
+    const optBtn = (o, i) => `<button class="btn${i === 0 ? " primary" : ""}" data-act="${o.action === "category" && !o.category ? "q-other" : "q-answer"}" data-key="${esc(cur.key)}" data-action="${esc(o.action)}"${o.category ? ` data-category="${esc(o.category)}"` : ""}${o.bill_id ? ` data-bill="${esc(String(o.bill_id))}"` : ""}>${esc(o.label)}</button>`;
     const fallback = cur.kind === "merchant"
       ? [{ action: "confirm", label: g ? `Yes, ${g.label}` : "Looks right" }]
       : cur.kind === "series" ? [{ action: "bill", label: "Track as a bill" }, { action: "subscription", label: "Subscription" }, { action: "not_bill", label: "Not a bill" }]
@@ -2218,12 +2368,12 @@ async function checks() {
     const buttons = (opts.length ? opts : fallback).map(optBtn).join("");
     const conf = g && g.confidence != null ? Math.round(g.confidence * 100) : null;
     card = `<div class="card qcard" data-check="${esc(cur.key)}">
-      <div class="hero-label"><span class="eyebrow">${esc(CHECK_KIND[cur.kind] || "Check")} · ${esc(money0(cur.impact_cents ?? cur.cents))}</span>${info("Why this question", [cur.impact_basis, cur.what ? "Most likely: " + cur.what + "." : "", cur.reason, g && cur.kind === "merchant" ? `Best guess: ${CATS.path[g.category] || g.label}.` : ""], "Why this question")}</div>
+      <div class="hero-label"><span class="eyebrow">${esc(CHECK_KIND[cur.kind] || "Check")} · ${esc(money0(cur.impact_cents ?? cur.cents))}</span>${info("Why this question", [cur.impact_basis, cur.what ? "Most likely: " + cur.what + "." : "", cur.reason, g && cur.kind === "merchant" && !mustChoose ? `Best guess: ${CATS.path[g.category] || g.label}.` : ""], "Why this question")}</div>
       <div class="qtitle">${esc(cur.question)}</div>
       <div class="qmeta">${cur.merchant_key ? `<a class="pos" href="#/merchant?key=${encodeURIComponent(cur.merchant_key)}">${esc(cur.merchant)}</a>` : ""}${cur.count ? `<span>${cur.count}×</span>` : ""}${cur.cadence ? `<span>${esc(cur.cadence)}</span>` : ""}${conf != null ? meter(conf, 100, { thin: true, label: conf >= 80 ? "fairly sure" : conf >= 50 ? "not sure" : "a guess" }) : ""}</div>
       <div class="qbtns">${buttons}</div>
       ${cur.kind === "statement" && cur.more && cur.more.length ? disc("Another bill", "", `<div class="qbtns">${cur.more.map((o) => optBtn(o, 1)).join("")}</div>`) : ""}
-      <div class="btn-row">${cur.kind === "merchant" ? `<button class="btn" data-act="q-other" data-key="${esc(cur.key)}" data-cat="${esc(g ? g.category : "")}">Something else</button>` : ""}<button class="btn quiet" data-act="q-skip" data-key="${esc(cur.key)}">Skip for now</button></div></div>`;
+      <div class="btn-row">${cur.kind === "merchant" && !mustChoose ? `<button class="btn" data-act="q-other" data-key="${esc(cur.key)}" data-cat="${esc(g ? g.category : "")}">Something else</button>` : ""}<button class="btn quiet" data-act="q-skip" data-key="${esc(cur.key)}">Skip for now</button></div></div>`;
   }
   if (cur && receiptsOn() && (cur.kind === "receipt" || cur.kind === "match")) {
     const foot = `<div class="btn-row"><a class="btn" href="#/receipt?id=${esc(cur.receipt_id)}">Open receipt</a><button class="btn quiet" data-act="q-skip" data-key="${esc(cur.key)}">Skip for now</button></div>`;
@@ -2750,6 +2900,16 @@ function receiptLinesCard(c, foot = "") {
     <div class="list ritems">${c.lines.map((ln) => itemRow(c.receipt_id, ln, { teach: true, cents: ln.cents })).join("")}</div>${foot}</div>`;
 }
 
+// The server counts every receipt; the list itself comes a page at a time.
+const receiptMonth = (d) => (d.months || {})[state.today.slice(0, 7)] || { count: 0, cents: 0 };
+const receiptMore = (d) => d.next_before ? `<div class="more" id="receipt-more"><button type="button" class="btn outline" data-act="r-more" data-before="${d.next_before}">Show more</button></div>` : "";
+function receiptRow(r) {
+  const st = rStatus(r);
+  const when = fmt.date(r.purchased_at || r.created_at, { short: true });
+  return lrow({ attrs: `data-href="#/receipt?id=${r.id}" data-receipt="${r.id}" data-state="${esc(st)}"`, lead: r.store ? monogram(rStore(r.store)) : tile("receipt", "var(--ink3)"),
+    eb: rState(st), t: esc(rStore(r.store)),
+    s: meta(esc(when), r.total_cents != null ? esc(fmt.money(r.total_cents, { cents: true })) : "", r.item_count ? plural(r.item_count, "item") : plural(r.photos, "photo")) });
+}
 async function receiptsView(q = {}) {
   const d = await get("/api/receipts");
   const add = `<div class="card radd">${rAddBtn("Add receipt", "btn primary block")}</div>`;
@@ -2757,21 +2917,11 @@ async function receiptsView(q = {}) {
     const html = `${band("Receipts", { back: q.from === "more" ? back("#/more", "More") : back("#/dashboard", "Home") })}<div class="card radd" data-empty="receipts"><div class="empty">No receipts yet</div>${rAddBtn("Add receipt", "btn primary block")}</div>`;
     return html;
   }
-  const month = state.today.slice(0, 7);
-  const toCheck = d.items.filter((r) => r.status === "asked" || r.status === "needs_look").length;
-  const mine = d.items.filter((r) => R_COUNTING.includes(r.status) && (r.purchased_at || "").slice(0, 7) === month);
-  const sum = mine.reduce((a, r) => a + (r.total_cents || 0), 0);
+  const toCheck = d.to_check || 0, mine = receiptMonth(d);
   const tiles = `<div class="kpis">${kpi("To check", toCheck ? `<span class="warn">${toCheck}</span>` : "0", { k: "r-check" })}
-    ${kpi("This month", esc(fmt.money(sum)), { k: "r-month", sub: plural(mine.length, "receipt") })}</div>`;
-  const row = (r) => {
-    const st = rStatus(r);
-    const when = fmt.date(r.purchased_at || r.created_at, { short: true });
-    return lrow({ attrs: `data-href="#/receipt?id=${r.id}" data-receipt="${r.id}" data-state="${esc(st)}"`, lead: r.store ? monogram(rStore(r.store)) : tile("receipt", "var(--ink3)"),
-      eb: rState(st), t: esc(rStore(r.store)),
-      s: meta(esc(when), r.total_cents != null ? esc(fmt.money(r.total_cents, { cents: true })) : "", r.item_count ? plural(r.item_count, "item") : plural(r.photos, "photo")) });
-  };
+    ${kpi("This month", esc(fmt.money(mine.cents)), { k: "r-month", sub: plural(mine.count, "receipt") })}</div>`;
   const how = info("Receipts", ["To check: receipts that wait for your answer, or whose numbers don't add up yet.", "This month: the totals of this month's receipts, by purchase date. A duplicate, or a receipt that doesn't add up yet, doesn't count."]);
-  const html = `${band("Receipts", { back: q.from === "more" ? back("#/more", "More") : back("#/dashboard", "Home"), info: how })}${add}${tiles}<div class="card list" id="receipt-list">${d.items.map(row).join("")}</div>`;
+  const html = `${band("Receipts", { back: q.from === "more" ? back("#/more", "More") : back("#/dashboard", "Home"), info: how })}${add}${tiles}<div class="card list" id="receipt-list">${d.items.map(receiptRow).join("")}</div>${receiptMore(d)}`;
   return html;
 }
 
@@ -2876,7 +3026,8 @@ function setAppInert(on) {
 }
 function openSheet(html, onOpen, layer = false) {
   clearToast();
-  const from = document.activeElement && !document.activeElement.closest("#sheet-root, #layer-root") ? document.activeElement : state.sheetBack;
+  // One sheet in place of another goes back to where the first was opened from.
+  const [from, mark] = $("#sheet-root").innerHTML ? [state.sheetBack, state.sheetMark] : [document.activeElement, focusMark(document.activeElement)];
   if (layer) closeLayer(); else closeSheet();
   let root = $("#sheet-root");
   if (layer) {
@@ -2884,7 +3035,7 @@ function openSheet(html, onOpen, layer = false) {
     root = document.createElement("div"); root.id = "layer-root"; $("#app").appendChild(root);
     $("#sheet-root").inert = true;
     root.addEventListener("click", (e) => { if (e.target.closest("[data-layer-close]")) closeLayer(); });
-  } else { state.sheetBack = from; setAppInert(true); }
+  } else { state.sheetBack = from; state.sheetMark = mark; setAppInert(true); }
   const titleId = layer ? "layer-title" : "sheet-title", close = layer ? "data-layer-close" : 'data-act="close"';
   if (layer) html = html.replaceAll('data-act="close"', close);
   root.innerHTML = `<div class="sheet-back${layer ? " layer" : ""}" ${close}></div><div class="sheet${layer ? " layer" : ""}" tabindex="-1" role="dialog" aria-modal="true"${/class="title"/.test(html) ? ` aria-labelledby="${titleId}"` : ""}><div class="grab"></div>${html.replace('class="title"', `class="title" id="${titleId}"`)}</div>`;
@@ -2895,8 +3046,9 @@ function openSheet(html, onOpen, layer = false) {
 function closeSheet() {
   closeLayer(); const root = $("#sheet-root"), had = !!root.innerHTML; root.innerHTML = ""; document.body.style.overflow = "";
   setAppInert(false);
-  const back = state.sheetBack; state.sheetBack = null;
-  if (had && back && back.isConnected && back.focus) back.focus({ preventScroll: true });
+  const back = state.sheetBack, mark = state.sheetMark; state.sheetBack = state.sheetMark = null;
+  if (!had || !back) return;
+  if (back.isConnected && back.focus) back.focus({ preventScroll: true }); else if (mark) refocus(mark);
 }
 async function dismissSheet() {
   if ($("#layer-root")) return closeLayer();
@@ -3017,7 +3169,8 @@ function fitToViewport(sheet) {
     const full = document.documentElement.clientHeight, h = vv ? vv.height : full, top = vv ? vv.offsetTop : 0;
     const gap = Math.max(0, Math.round(full - h - top));
     const pad = gap > 80 ? 16 : Math.min(56, h * 0.08);
-    sheet.style.height = Math.round(Math.max(240, h - pad) + gap) + "px";
+    sheet.classList.toggle("short", h < 320);
+    sheet.style.height = Math.round(h - pad + gap) + "px";
     sheet.style.bottom = "0px";
     sheet.style.setProperty("--kb-gap", gap + "px");
   };
@@ -3037,7 +3190,7 @@ function closeLayer() {
   const back = state.layerBack; state.layerBack = null;
   if (back && back.isConnected) back.focus({ preventScroll: true });
 }
-const catField = (name, value, label = "Category", empty = "Choose") => `<div class="field"><label>${esc(label)}</label><button type="button" class="cs-field" data-cat-field="${esc(name)}" style="--c:${value ? catColor(value) : "transparent"}"><span class="cs-ft">${esc(value ? catName(value) : empty)}</span><span class="chev" aria-hidden="true">›</span></button><input type="hidden" name="${esc(name)}" value="${esc(value || "")}"></div>`;
+const catField = (name, value, label = "Category", empty = "Choose") => `<div class="field"><label for="cf-${esc(name)}">${esc(label)}</label><button type="button" id="cf-${esc(name)}" class="cs-field" data-cat-field="${esc(name)}" style="--c:${value ? catColor(value) : "transparent"}"><span class="cs-ft">${esc(value ? catName(value) : empty)}</span><span class="chev" aria-hidden="true">›</span></button><input type="hidden" name="${esc(name)}" value="${esc(value || "")}"></div>`;
 function bindCatFields(root, specs) {
   const host = root.querySelector(".sheet") || root;
   host.addEventListener("click", (e) => {
@@ -3155,7 +3308,7 @@ const sheets = {
       <form id="cat-form">
       <input type="hidden" name="category" value="${esc(cat)}">
       ${cat ? `<div class="kv"><span>Spent this month</span><span>${esc(fmt.money(spent))}</span></div>${row && row.carried_cents ? `<div class="kv"><span>Carried in</span><span>${esc(fmt.money(row.carried_cents))}</span></div>` : ""}` : ""}
-      <div class="field"><label>Planned per month</label><input name="amount" type="number" inputmode="decimal" step="0.01" min="0" required value="${esc(amount)}" placeholder="0"></div>
+      <div class="field"><label for="plan-amt">Planned per month</label><input id="plan-amt" name="amount" type="number" inputmode="decimal" step="0.01" min="0" required value="${esc(amount)}" placeholder="0"></div>
       <div class="toggle"><label for="roll">Unspent money rolls over</label><input id="roll" name="rollover" type="checkbox" ${row ? (row.rollover ? "checked" : "") : "checked"}></div>
       <div class="btn-row"><button class="btn primary" type="submit">Save</button>${cat ? `<a class="btn" href="#/category?id=${encodeURIComponent(cat)}&month=${esc(month)}" data-act="close">Details</a>` : ""}</div>
       ${row ? `<button class="btn danger block" type="button" data-act="del-budget" data-cat="${esc(cat)}" data-month="${esc(month)}" style="margin-top:var(--sp-3)">Remove from ${esc(fmt.month(month))} · Later plans stay</button>` : ""}</form>`, (root) => {
@@ -3463,7 +3616,7 @@ const sheets = {
     openSheet(`${head(n ? esc(n.label) : "Add a category", n ? `${nOf(n.txn_count, "transaction", "transactions")} · ${esc(n.path)}` : "")}<form id="node-form">
       ${field("label", "Name", n ? n.label : "", "required maxlength=40")}
       ${catField("parent_id", n ? n.parent_id || "" : "", "Under", "Top-level group")}
-      <div class="field"><label>Role (top-level groups only)</label><select name="role"><option value="">Use parent's role</option>${CATS.roles.map((r) => `<option value="${r.id}" ${n && n.own_role === r.id ? "selected" : ""}>${esc(r.label)}</option>`).join("")}</select></div>
+      <div class="field"><label for="cat-role">Role (top-level groups only)</label><select id="cat-role" name="role"><option value="">Use parent's role</option>${CATS.roles.map((r) => `<option value="${r.id}" ${n && n.own_role === r.id ? "selected" : ""}>${esc(r.label)}</option>`).join("")}</select></div>
       <div class="btn-row"><button class="btn primary" type="submit">${n ? "Save" : "Add"}</button></div>
       ${n ? `<h2 class="section">Merge into another</h2>${catField("merge_into", "", "Into", "Choose")}<button class="btn danger block" type="button" data-act="node-merge">Merge (moves every transaction, rule and plan row)</button>` : ""}</form>`, (root) => {
       const form = $("#node-form", root);
@@ -3489,13 +3642,13 @@ const sheets = {
     const m = await refreshMeta().then((x) => x || state.meta);
     const theme = store.get("mh-theme", "auto");
     const sy = m.sync || {}, busy = sy.state === "syncing" || sy.state === "requested";
-    const syncLine = sy.state === "syncing" ? "syncing now…" : sy.state === "requested" ? "requested, waiting for the sync job" : sy.state === "done" ? `done ${fmt.time(sy.finished_at)}${sy.added != null ? ` · +${sy.added} new` : ""}` : sy.state === "failed" ? `failed ${fmt.time(sy.finished_at)}${sy.error ? " · " + esc(sy.error) : ""}` : "none requested yet";
-    const syncBad = m.sync_ok === false || sy.state === "failed", checkBad = m.checks_ok === false;
+    const syncLine = sy.state === "syncing" ? "syncing now…" : sy.state === "requested" ? "requested, waiting for the sync job" : sy.state === "done" ? `done ${fmt.time(sy.finished_at)}${sy.added != null ? ` · +${sy.added} new` : ""}${sy.error ? " · " + esc(sy.error) : ""}` : sy.state === "failed" ? `failed ${fmt.time(sy.finished_at)}${sy.error ? " · " + esc(sy.error) : ""}` : "none requested yet";
+    const syncBad = m.sync_ok === false || !!m.error || sy.state === "failed" || !!(sy.state === "done" && sy.error), checkBad = m.checks_ok === false, backupBad = m.backup?.late === true;
     const health = [syncBad ? '<span class="neg">Sync problem</span>' : busy ? "Syncing now" : m.stale ? '<span class="warn">Not refreshed today</span>' : `Up to date · ${esc(asofShort(m.as_of))}`,
-      checkBad ? '<span class="neg">a check failed</span>' : ""].filter(Boolean).join(" · ");
+      checkBad ? '<span class="neg">a check failed</span>' : "", backupBad ? '<span class="neg">backup problem</span>' : ""].filter(Boolean).join(" · ");
     // Things people change first; sync and diagnostics fold into one section, opened when something is wrong
     // or when the "as of" pill asked for it.
-    const open = (t && t.dataset && t.dataset.focus === "sync") || syncBad || checkBad;
+    const open = (t && t.dataset && t.dataset.focus === "sync") || syncBad || checkBad || backupBad;
     const go = (href, ic, title, sub) => spRow({ href, ic, t: title, s: sub, attrs: href.startsWith("#") ? 'data-act="close"' : "" });
     const sheet = (name, ic, title, sub) => spRow({ btn: `data-sheet="${name}"`, ic, t: title, s: sub });
     openSheet(`${head("Settings", "")}
@@ -3503,11 +3656,12 @@ const sheets = {
       <div class="list settings-list" data-k="settings-list">${go("#/connections", "link", "Connections", "Banks, files and balances")}${go("/agents", "sparkle", "AI assistants", "Assistant keys and permissions")}${go("#/categories", "tag", "Categories", "Rename, group and merge")}${receiptsOn() ? go("#/receipts", "receipt", "Receipts", "Photos matched to purchases") : ""}${sheet("alerts", "bell", "Notifications &amp; alerts", "Limits, delivery and privacy")}${go("#/views/home", "chart", "Custom pages", "Pages you and your assistant saved")}${sheet("taught", "bulb", "What you've taught it", "Your fixes, with undo")}</div>
       <details class="disc sync-status" data-k="sync-status"${open ? " open" : ""}><summary class="row more-row">${tile("repeat")}<div class="main"><div class="t">Sync and checks</div><div class="s">${health}</div></div><span class="chev" aria-hidden="true">›</span></summary><div class="disc-body">
         <div class="kv"><span>Bank data from</span><span class="${m.stale ? "warn" : ""}">${esc(fmt.time(m.as_of))} · ${esc(fmt.age(m.age_hours))}</span></div>
-        <div class="kv"><span>Last bank sync</span><span class="${m.sync_ok === false ? "neg" : ""}">${m.sync_ok === false ? "failed" + (m.error ? " · " + esc(m.error) : "") : "ok"}</span></div>
-        <div class="kv"><span>Resync</span><span class="${sy.state === "failed" ? "neg" : ""}">${syncLine}</span></div>
+        <div class="kv"><span>Last bank sync</span><span class="${m.sync_ok === false || m.error ? "neg" : ""}">${m.sync_ok === false ? "failed" + (m.error ? " · " + esc(m.error) : "") : m.error ? "a bank needs attention" : "ok"}</span></div>
+        <div class="kv"><span>Resync</span><span class="${sy.state === "failed" || (sy.state === "done" && sy.error) ? "neg" : ""}">${syncLine}</span></div>
         <div class="btn-row"><button class="btn block" data-act="resync" ${sy.cooldown || busy ? "disabled" : ""}>↻ Resync now</button></div>
         ${sy.cooldown ? `<p class="cap">Available again ${esc(fmt.time(sy.cooldown_until))} (10-minute cooldown).</p>` : ""}
         <div class="list">${sheet("reconcile", "check", "Numbers check", `${checkBad ? '<span class="neg">a check failed</span>' : m.checks_ok == null ? "not run yet" : "all pass"}${m.checks_at ? " · " + esc(fmt.time(m.checks_at)) : ""}`)}</div>
+        ${m.backup ? `<div class="kv" data-k="last-backup"><span>Last backup</span><span class="${backupBad ? "neg" : ""}">${m.backup.last_ok_at ? esc(fmt.time(m.backup.last_ok_at)) : "none yet"}${m.backup.error ? ` · failed: ${esc(m.backup.error)}` : ""}</span></div>` : ""}
         <div class="kv"><span>Bank</span><span>${esc(m.institution || "—")}</span></div>
         <div class="kv"><span>Transactions</span><span>${num(m.transactions)}</span></div>
         <p class="cap">Syncs on a schedule, plus Resync now. Your edits stay in Plainbook's own database; your bank data is never changed.</p>
@@ -3678,7 +3832,7 @@ function pushSection(st, local) {
     return `<p class="sub">${ios ? "In Safari, use Share, then Add to Home Screen. Open Plainbook there." : "Use a browser that supports web push to enable notifications."}</p><button class="btn" data-sheet="alerts">Check again</button>`;
   }
   if (!st) return "";
-  if (!st.ready) return `<p class="sub">Push notifications aren't set up on this server yet.</p><button class="btn" data-sheet="alerts">Check again</button>`;
+  if (!st.ready) return `<p class="sub">Push notifications aren't set up on this server yet. On the computer that runs Plainbook, type <code>plainbook push-key --generate</code> and follow its steps. With Docker, the install guide has the command under “Turn on phone alerts”.</p><button class="btn" data-sheet="alerts">Check again</button>`;
   const on = !!(local && st.devices.some((d) => d.endpoint === local.endpoint));
   if (!on) {
     if (Notification.permission === "denied") return `<p class="sub neg">Notifications are blocked for Plainbook. ${/iPhone|iPad/.test(navigator.userAgent) ? 'In iOS Settings, open Notifications, select this installed app and allow notifications.' : 'Open this site’s permissions in your browser settings and allow notifications.'}</p><button class="btn" data-sheet="alerts">Check again</button>`;
@@ -3739,6 +3893,7 @@ async function tagSheet(t, q = {}) {
       if (!selected.has(existing || name) && selected.size >= 30) return formError(root, "Choose up to 30 tags.");
       if (!existing) names.push(name);
       selected.add(existing || name); input.value = ""; formError(root); draw();
+      const row = [...options.querySelectorAll("input")].find((x) => x.value === (existing || name)); if (row) row.focus();
     };
     input.addEventListener("input", () => { formError(root); draw(); });
     options.addEventListener("change", (e) => { if (e.target.checked) selected.add(e.target.value); else selected.delete(e.target.value); });
@@ -3746,7 +3901,7 @@ async function tagSheet(t, q = {}) {
     if (t) {
       const form = $("#tag-create-form", root), name = $("#tag-name", root);
       $("#tag-new", root).addEventListener("click", () => { form.hidden = false; name.value = input.value.trim(); name.focus(); });
-      form.addEventListener("submit", (e) => { e.preventDefault(); stage(name.value); form.hidden = true; });
+      form.addEventListener("submit", (e) => { e.preventDefault(); form.hidden = true; stage(name.value); });
     }
     $("#tag-apply", root).addEventListener("click", async (e) => {
       e.target.disabled = true;
@@ -3911,8 +4066,8 @@ async function teach(kind, id) {
     openSheet(`${head(esc(d.meta.label || d.merchant), `${d.stats.count} charges · ${esc(money0(d.stats.all_time_cents))} all time`)}
       <div class="cat-line">${pill(d.category, { path: true })} ${d.confirmed ? "" : tag("unconfirmed", "amber")}</div>
       <div class="tgrid">
-        ${!d.confirmed ? tbtn(`✓ Yes, ${esc(CATS.label[d.category] || d.category)}`, fbAttrs("merchant", d.merchant_key, "confirm"), "ok") : ""}
-        ${tbtn("Wrong category", `data-act="m-pick" data-id="${esc(d.merchant_key)}" data-cat="${esc(d.category)}"`)}
+        ${!d.confirmed && d.category !== "other" ? tbtn(`✓ Yes, ${esc(CATS.label[d.category] || d.category)}`, fbAttrs("merchant", d.merchant_key, "confirm"), "ok") : ""}
+        ${tbtn(d.category === "other" ? "Pick a category" : "Wrong category", `data-act="m-pick" data-id="${esc(d.merchant_key)}" data-cat="${esc(d.category)}"`)}
         ${d.role !== "transfer" ? tbtn("It's a transfer", fbAttrs("merchant", d.merchant_key, "transfer")) : ""}
         ${d.category !== "transfer.ignored" ? tbtn("Ignore it", fbAttrs("merchant", d.merchant_key, "ignore")) : ""}
         ${tbtn("Add to folder…", folderPick("merchant", d.merchant_key, d.meta.label || d.merchant))}
@@ -4111,12 +4266,25 @@ document.addEventListener("click", async (e) => {
     }
     else if (act === "resync") { closeSheet(); await resync(); }
     else if (act === "page-more") showMorePaged(t.dataset.key);
+    else if (act === "r-more") {
+      t.disabled = true;
+      const d = await get("/api/receipts?before=" + t.dataset.before).catch((err) => { t.disabled = false; throw err; }), list = $("#receipt-list"), box = $("#receipt-more");
+      if (!list || !box) return;
+      const at = list.children.length;
+      list.insertAdjacentHTML("beforeend", d.items.map(receiptRow).join(""));
+      box.outerHTML = receiptMore(d);
+      focusRow(list.children[at]);
+    }
     else if (act === "more") {
-      t.disabled = true; const p = new URLSearchParams(ACT.params); p.set("offset", ACT.next);
-      const d = await get("/api/transactions?" + p);
-      Object.assign(ACT, { items: ACT.items.concat(d.items), next: d.next_offset, shown: d.shown, months: { ...ACT.months, ...d.months }, days: { ...ACT.days, ...d.days } });
-      $("#txn-list").innerHTML = txnRows(ACT.items);
+      t.disabled = true; const params = ACT.params, p = new URLSearchParams(params), at = ACT.items.length; p.set("offset", ACT.next);
+      const d = await get("/api/transactions?" + p).catch((err) => { t.disabled = false; throw err; });
+      if (ACT.params !== params) return;  // the filter changed meanwhile
+      // A sync between two presses moves rows down: skip those already listed.
+      const shown = ACT.items, have = new Set(shown.map((x) => x.id)), more = d.items.filter((x) => !have.has(x.id));
+      Object.assign(ACT, { items: shown.concat(more), next: d.next_offset, shown: d.shown, months: { ...ACT.months, ...d.months }, days: { ...ACT.days, ...d.days } });
+      addTxnRows($("#txn-list"), shown, more);
       $("#more").innerHTML = txnFoot();
+      focusRow($("#txn-list").querySelectorAll(".row")[at]);
     }
     else if (act === "period") { store.set("mh-period", t.dataset.period); closeSheet(); const q = { ...state.route.q }; if (q.period || q.month) { delete q.period; delete q.month; nav(state.route.tab, q); } else await route(); }
     else if (act === "sort") { store.set("mh-sort", t.dataset.sort); closeSheet(); await route(); }
@@ -4298,27 +4466,31 @@ document.addEventListener("click", async (e) => {
   } catch (err) { if (err.message !== "unauthorized") toast(err.message); }
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") dismissSheet().catch((err) => toast(err.message)); });
-let searchT;
+document.addEventListener("focusin", (e) => { state.lastFocus = e.target; });
+let searchT, searched = "";
 document.addEventListener("input", (e) => {
+  if (e.target.matches("#view input, #view textarea")) typed.add(e.target);
   if (e.target.id !== "q") return;
   clearTimeout(searchT);
-  searchT = setTimeout(() => { if (parseHash().tab !== "transactions") return; const q = { ...state.route.q }; if (e.target.value.trim()) q.q = e.target.value.trim(); else delete q.q; nav("transactions", q); }, 350);
+  searchT = setTimeout(() => {
+    if (parseHash().tab !== "transactions") return;
+    const q = { ...state.route.q }, text = e.target.value.trim(); if (text) q.q = text; else delete q.q;
+    nav("transactions", q); searched = location.hash;
+  }, 350);
 });
-document.addEventListener("keydown", (e) => {
-  const r = e.target.closest && e.target.closest(".fsugg, .fadd");
-  if (r && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); r.click(); }
-});
+// Clear, Back or a link to another search: what is in the box gives way to it.
+const forgetSearch = () => { clearTimeout(searchT); typed.delete($("#q")); };
+document.addEventListener("click", (e) => { if (e.target.closest(".search-clear")) forgetSearch(); });
 $("#view").addEventListener("rendered", () => {
-  fitSummary();
+  fitAmounts(); fitSummary();
   const on = $(".lens .on"); if (!on) return;
   const l = on.closest(".lens"), r = on.getBoundingClientRect(), lr = l.getBoundingClientRect();
   if (r.right > lr.right - 8 || r.left < lr.left) l.scrollLeft += r.left - lr.left - 24;
 });
-window.addEventListener("resize", () => fitSummary());
-document.fonts.ready.then(() => fitSummary());
-$("#view").addEventListener("rendered", () => { const q = $("#q"); if (q && state.route.q.q && document.activeElement !== q) { q.focus({ preventScroll: true }); q.setSelectionRange(q.value.length, q.value.length); } });
+window.addEventListener("resize", () => { fitAmounts(); fitSummary(); });
+document.fonts.ready.then(() => { fitAmounts(); fitSummary(); });
 $("#asof").addEventListener("click", () => sheets.settings({ dataset: { focus: "sync" } }).catch((err) => { if (err.message !== "unauthorized") toast(err.message); }));
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => { const to = parseHash(); if (to.tab !== state.route.tab || (location.hash !== searched && to.q.q !== state.route.q.q)) forgetSearch(); route(); });
 window.addEventListener("storage", (e) => {
   // Drop in-memory data and in-flight requests when another tab signs out.
   if (e.key === "mh-signed-in" && e.newValue === "false") location.reload();
@@ -4350,8 +4522,8 @@ async function boot() {
   } catch (e) {
     if (e.message === "offline") {
       $("#tabs").style.display = "none";
-      $("#view").innerHTML = `<div class="empty">You're offline. Reconnect to see your money.<br><button class="btn" data-act="reload">Try again</button></div>`;
     }
+    if (e.message !== "unauthorized") showFailed(e.message === "offline" ? "You're offline. Reconnect to see your money." : "Something went wrong: " + e.message, PAGE_NAMES[parseHash().tab] || $(`.tabs [data-tab="${CSS.escape(parseHash().tab)}"]`)?.textContent.trim() || "Home");
   }
 }
 if ("serviceWorker" in navigator) {

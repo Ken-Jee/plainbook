@@ -7,10 +7,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::LazyLock;
 use views::py::{Get, fstr, truthy};
 
 fn text(v: &Value) -> String { if truthy(v) { fstr(v) } else { String::new() } }
-fn short(v: &Value, limit: usize) -> Value {
+pub(crate) fn short(v: &Value, limit: usize) -> Value {
     if v.is_null() { return Value::Null; }
     let s: String = fstr(v).trim().chars().take(limit).collect();
     if s.is_empty() { Value::Null } else { json!(s) }
@@ -46,18 +47,19 @@ pub fn amount(raw: &Value, decimal: &str) -> Option<Cents> {
     let normalized = body.replace(group, "").replace(point, ".");
     let n = cents(&json!(normalized))?.0;
     let n = if negative { n.checked_neg()? } else { n };
-    if n == i64::MIN { None } else { Some(Cents(n)) }
+    if n.unsigned_abs() > rebuild::store::MAX_CENTS as u64 { None } else { Some(Cents(n)) }
 }
 
 fn day(raw: &Value, format: &str) -> Option<String> {
     let day = NaiveDate::parse_from_str(text(raw).trim(), format).ok()?;
-    if !(1..=9999).contains(&day.year()) { return None; }
+    // Two-digit years read with a four-digit format land in the first century.
+    if !(1900..=9999).contains(&day.year()) { return None; }
     Some(day.format("%Y-%m-%d").to_string())
 }
 
 pub fn read_statement(path: &Path) -> Result<Vec<u8>> {
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
-        .map_err(|e| if e.raw_os_error() == Some(libc::ELOOP) { "file: the import file is a symlink".to_string() } else if e.kind() == std::io::ErrorKind::NotFound { "file: the import file does not exist".into() } else { "file: the import file cannot be read".into() })?;
+        .map_err(|e| if e.raw_os_error() == Some(libc::ELOOP) { "file: the import file is a symlink".to_string() } else if e.kind() == std::io::ErrorKind::NotFound { format!("file: the import file {} does not exist", path.display()) } else { "file: the import file cannot be read".into() })?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() { return Err("file: the import file is not a regular file".into()); }
     let mut data = Vec::new();
     file.take(8 * 1024 * 1024 + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
@@ -116,7 +118,7 @@ pub fn parse_csv(input: &str, mapping: &Value, account: &str, currency: &str, in
     if positional.is_none() {
         let fields: &[&str] = if split { &["date","description","debit","credit"] } else { &["date","amount","description"] };
         for field in fields {
-            if !heads.iter().any(|s| s == mapping.s(field)) { return Err(format!("file: the CSV has no {field} column named {}", fstr(mapping.at(field)))); }
+            if !heads.iter().any(|s| s == mapping.s(field)) { return Err(format!("file: the CSV has no {field} column named {}", mapping.at(field).as_str().map_or("None".into(), |s| format!("'{s}'")))); }
         }
     }
     let column = heads.iter().position(|s| s.trim().eq_ignore_ascii_case("currency"));
@@ -235,64 +237,204 @@ pub fn plaid_transaction(t:&Value,item:&str)->Result<Value>{
 
 fn epoch_day(v:&Value)->Option<String>{let n=v.as_f64().or_else(||v.as_str()?.parse().ok())?;if !n.is_finite()||n<=0.0{return None;}let ordinal=719163i64.checked_add((n/86400.0).floor()as i64)?;Day::from_ordinal(i32::try_from(ordinal).ok()?).ok().map(|d|d.iso())}
 
+/// A bank's message as one short line, without control characters or secrets.
+fn message(value: &Value) -> String {
+    let shown = Regex::new(r"\p{C}").unwrap().replace_all(&text(value), " ").into_owned();
+    let shown = crate::net::redact(&shown, &[]);
+    shown.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
+}
+
+/// What SimpleFIN reported: a line to show, whether it can touch every account, and the accounts it names.
+/// SimpleFIN recommends 45 days at most in one request: over that it adds a notice, and it may refuse.
+pub const SIMPLEFIN_WINDOW: i32 = 44;
+
+/// Whether an entry only says that a date range over 45 days is not recommended. Plainbook never asks for that
+/// many, so it says nothing about the data. One that says fewer days came than were asked for is an error.
+fn range_notice(error: &Value) -> bool {
+    static RULES: LazyLock<[Regex; 4]> = LazyLock::new(|| [
+        r"(date|time|day)s?[ -]range|start-date|range of [0-9]+ days",
+        r"exceed|recommend|capped|longer|more than|too (long|large|wide|big)",
+        r"([0-9]{1,4})[ -]day",
+        r"(was|were|been) (capped|cut|limited|shortened|truncated)",
+    ].map(|rule| Regex::new(rule).unwrap()));
+    let [range, over, days, cut] = &*RULES;
+    let (code, msg) = if error.is_object() {
+        if truthy(error.at("account_id")) || truthy(error.at("conn_id")) {
+            return false;
+        }
+        (error.at("code"), error.at("msg"))
+    } else {
+        (&Value::Null, error)
+    };
+    let code = if truthy(code) { fstr(code) } else { "gen.".into() };
+    let msg = if truthy(msg) { fstr(msg).to_lowercase() } else { String::new() };
+    if !code.starts_with("gen.") || code == "gen.auth" || !range.is_match(&msg) || !over.is_match(&msg) {
+        return false;
+    }
+    let limit = days.captures_iter(&msg).filter_map(|c| c[1].parse::<i32>().ok()).min();
+    limit.is_some_and(|days| days >= SIMPLEFIN_WINDOW) || !cut.is_match(&msg) && (limit.is_none() || msg.contains("recommend"))
+}
+
+pub fn simplefin_reported(payload: &Value, accounts: &[Value], unread: &[Value]) -> (Option<String>, bool, BTreeSet<String>) {
+    let accounts: Vec<&Value> = accounts.iter().chain(unread).collect();
+    let list = |key: &str| match payload.at(key) {
+        Value::Array(rows) => rows.clone(),
+        other if truthy(other) => vec![other.clone()],
+        _ => vec![],
+    };
+    let mut errors = list("errlist");
+    let mut old = list("errors");
+    if !accounts.is_empty() {
+        errors.retain(|e| !range_notice(e));
+        old.retain(|e| !range_notice(e));
+    }
+    let said: Vec<Value> = errors.iter().map(|e| e.at("msg").clone()).collect();
+    // The old list repeats the new one, sometimes in other words. Only a sentence too many can be news.
+    let extra: Vec<Value> = old.iter().filter(|e| !said.contains(e)).cloned().collect();
+    if extra.len() > said.iter().filter(|msg| !old.contains(msg)).count() {
+        errors.extend(extra);
+    }
+    let (mut lines, mut general, mut named, mut login) = (Vec::<String>::new(), false, BTreeSet::new(), false);
+    for error in &errors {
+        let error = if error.is_object() { error.clone() } else { json!({"msg": error}) };
+        let mut name = Value::Null;
+        login |= error.s("code").ends_with(".auth");
+        if truthy(error.at("account_id")) {
+            named.insert(fstr(error.at("account_id")));
+            name = accounts.iter().find(|a| a.at("account_id") == error.at("account_id")).map_or(Value::Null, |a| a.at("name").clone());
+        } else if truthy(error.at("conn_id")) {
+            let conn = error.at("conn_id");
+            named.extend(accounts.iter().filter(|a| a.at("conn_id") == conn || a.at("conn_id").is_null()).map(|a| a.s("account_id").to_owned()));
+            name = payload.at("connections").as_array().into_iter().flatten().rfind(|c| c.at("conn_id") == conn)
+                .map_or(Value::Null, |c| short(if truthy(c.at("name")) { c.at("name") } else { c.at("org_name") }, 80));
+        } else {
+            general = true;
+        }
+        // gen.api messages are for developers, not for people.
+        let mut line = if error.s("code") == "gen.api" { String::new() } else { message(error.at("msg")) };
+        if line.is_empty() {
+            line = "the bank data could not be read".into();
+        }
+        if let Some(name) = name.as_str().filter(|name| !line.contains(name)) {
+            line = format!("{}: {line}", message(&json!(name)));
+        }
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    for account in unread {
+        let name = Some(message(account.at("name"))).filter(|name| !name.is_empty()).unwrap_or_else(|| "One account".into());
+        let line = format!("{name}: incomplete data was left out");
+        // The bank's own message says it better.
+        if !named.contains(account.s("account_id")) && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    let note = (!lines.is_empty()).then(|| {
+        let said: String = format!("SimpleFIN: {}", lines.join("; ")).chars().take(240).collect();
+        let stop = if said.ends_with(['.', '!', '?']) { "" } else { "." };
+        let todo = if login { "Sign in to the bank on SimpleFIN's site, then sync again." } else { "The next sync tries again." };
+        format!("{said}{stop} {todo}")
+    });
+    (note, general, named)
+}
+
+/// What was wrong with SimpleFIN's answer, in words for the person who syncs.
+pub fn simplefin_problem(error: &str) -> String {
+    match error {
+        "repeated SimpleFIN account ID" => "SimpleFIN repeated an account ID. Check your connections.".into(),
+        "invalid bank amount" => "SimpleFIN sent an invalid amount. Try syncing again.".into(),
+        "invalid SimpleFIN date" => "SimpleFIN sent an invalid date. Try syncing again.".into(),
+        "incomplete SimpleFIN balance" => "SimpleFIN sent an incomplete balance. Try syncing again.".into(),
+        "conflicting SimpleFIN account lists" => "SimpleFIN sent conflicting account lists. Try syncing again.".into(),
+        _ => "SimpleFIN sent an incomplete response. Try syncing again.".into(),
+    }
+}
+
+/// One SimpleFIN account and its transactions. Some banks leave the list out instead of sending an empty one.
+fn simplefin_account(a: &Value, conn: &Value, item: &str, today: &str) -> Result<(Value, Vec<Value>)> {
+    let aid = required(a, "id")?;
+    bank_amount(a.at("balance"))?;
+    if !a.at("available-balance").is_null() {
+        bank_amount(a.at("available-balance"))?;
+    }
+    let account = json!({"account_id":aid,"name":short(a.at("name"),200),"official_name":null,"type":null,"subtype":null,"mask":null,
+        "balances":{"current":a.at("balance"),"available":a.at("available-balance"),"limit":null,"iso_currency_code":short(a.at("currency"),12)},
+        "conn_id":a.get("conn_id").unwrap_or(conn),"balance_date":epoch_day(a.at("balance-date")).unwrap_or_default()});
+    if a.get("transactions").is_none() {
+        if required(a, "name").is_err() || required(a, "currency").is_err() || epoch_day(a.at("balance-date")).is_none() {
+            return Err("incomplete SimpleFIN balance".into());
+        }
+        return Ok((account, vec![]));
+    }
+    let mut transactions = Vec::new();
+    for t in rows(a, "transactions")? {
+        let id = required(t, "id")?;
+        let amount = bank_amount(t.at("amount"))?;
+        let date = epoch_day(t.at("posted")).or_else(||epoch_day(t.at("transacted_at")))
+            .or_else(|| (t.at("posted").as_f64() == Some(0.0) || t.at("pending") == true).then(|| today.to_owned()))
+            .ok_or("invalid SimpleFIN date")?;
+        let mut out=row(aid,item,&date,-amount.0,short(t.at("description"),200),a.s("currency"),&format!("{aid}:{id}"));
+        let o=out.as_object_mut().unwrap();o.insert("currency".into(),short(a.at("currency"),12));o.insert("pending".into(),json!(i32::from(truthy(t.at("pending"))||!truthy(t.at("posted")))));o.insert("bought".into(),json!(epoch_day(t.at("transacted_at")).unwrap_or_default()));transactions.push(out);
+    }
+    Ok((account, transactions))
+}
+
+/// The accounts that can be read. One that can't is left out whole and named in `unread`, unless nothing is left.
 pub fn simplefin(payload: &Value, item: &str, today: &str) -> Result<Value> {
     // SimpleFIN v1 and v2 use a top-level list. Also accept the bridge
     // layout with accounts grouped by connection, but never silently skip a list.
     let flat = payload.get("accounts").is_some();
     let mut input = Vec::new();
     if flat {
-        input.extend(rows(payload, "accounts")?);
+        input.extend(rows(payload, "accounts")?.iter().map(|a| (a, &Value::Null)));
     }
-    let mut names = Vec::new();
+    let (mut names, mut unread, mut problem) = (Vec::new(), Vec::new(), None);
     if !flat || payload.get("connections").is_some() {
         for conn in rows(payload, "connections")? {
-            if !conn.is_object() {
-                return Err("invalid SimpleFIN connection".into());
-            }
             let org = conn.at("org_name");
             let name = short(if truthy(org) { org } else { conn.at("name") }, 80);
             if !name.is_null() && !names.contains(&name) {
-                names.push(name);
+                names.push(name.clone());
             }
-            if !flat {
-                input.extend(rows(conn, "accounts")?);
-            } else if conn.get("accounts").is_some() {
-                return Err("conflicting SimpleFIN account lists".into());
+            if flat {
+                if conn.get("accounts").is_some() {
+                    return Err("conflicting SimpleFIN account lists".into());
+                }
+                continue;
+            }
+            match rows(conn, "accounts") {
+                Ok(list) => input.extend(list.iter().map(|a| (a, conn.at("conn_id")))),
+                Err(e) => {
+                    problem.get_or_insert(e);
+                    unread.push(json!({"account_id":null,"conn_id":conn.at("conn_id"),"name":name}));
+                }
             }
         }
     }
 
-    let (mut accounts, mut transactions, mut listed) = (Vec::new(), Vec::new(), Vec::new());
-    let mut seen = BTreeSet::new();
-    for a in input {
-        let aid = required(a, "id")?;
-        if !seen.insert(aid) {
-            return Err("repeated SimpleFIN account ID".into());
-        }
-        bank_amount(a.at("balance"))?;
-        if !a.at("available-balance").is_null() {
-            bank_amount(a.at("available-balance"))?;
-        }
-        accounts.push(json!({"account_id":aid,"name":short(a.at("name"),200),"official_name":null,"type":null,"subtype":null,"mask":null,
-            "balances":{"current":a.at("balance"),"available":a.at("available-balance"),"limit":null,"iso_currency_code":short(a.at("currency"),12)}}));
-        if a.get("transactions").is_none() {
-            // A dated balance says nothing about outstanding pending charges.
-            required(a, "name")?;
-            required(a, "currency")?;
-            epoch_day(a.at("balance-date")).ok_or("invalid SimpleFIN balance date")?;
-            continue;
-        }
-        listed.push(aid);
-        for t in rows(a, "transactions")? {
-            let id = required(t, "id")?;
-            let amount = bank_amount(t.at("amount"))?;
-            let date = epoch_day(t.at("posted")).or_else(||epoch_day(t.at("transacted_at")))
-                .or_else(|| (t.at("posted").as_f64() == Some(0.0) || t.at("pending") == true).then(|| today.to_owned()))
-                .ok_or("invalid SimpleFIN date")?;
-            let mut out=row(aid,item,&date,-amount.0,short(t.at("description"),200),a.s("currency"),&format!("{aid}:{id}"));
-            let o=out.as_object_mut().unwrap();o.insert("currency".into(),short(a.at("currency"),12));o.insert("pending".into(),json!(i32::from(truthy(t.at("pending"))||!truthy(t.at("posted")))));transactions.push(out);
+    let (mut accounts, mut transactions) = (Vec::new(), Vec::new());
+    for (a, conn) in &input {
+        let id = a.at("id");
+        let read = if id.is_string() && input.iter().filter(|(other, _)| other.at("id") == id).count() > 1 {
+            Err("repeated SimpleFIN account ID".into())
+        } else {
+            simplefin_account(a, conn, item, today)
+        };
+        match read {
+            Ok((account, found)) => {
+                accounts.push(account);
+                transactions.extend(found);
+            }
+            Err(e) => {
+                problem.get_or_insert(e);
+                unread.push(json!({"account_id":id.as_str(),"conn_id":a.get("conn_id").unwrap_or(conn),"name":short(a.at("name"),200)}));
+            }
         }
     }
+    if let Some(problem) = problem.filter(|_| accounts.is_empty()) {
+        return Err(problem);
+    }
     let institution=if names.is_empty(){Value::Null}else{json!(names.iter().map(|n|n.as_str().unwrap_or("")).collect::<Vec<_>>().join(" + ").chars().take(120).collect::<String>())};
-    Ok(json!({"accounts":accounts,"transactions":transactions,"institution":institution,"listed_accounts":listed}))
+    Ok(json!({"accounts":accounts,"transactions":transactions,"institution":institution,"unread":unread}))
 }

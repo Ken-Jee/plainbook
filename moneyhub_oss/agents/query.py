@@ -5,6 +5,7 @@ import sqlite3
 from datetime import date, datetime, timedelta
 
 from .. import engine, hubdb
+from ..source import USABLE
 from ..taxonomy import PLAID_MAP
 from . import scopes as scopes_mod
 
@@ -251,7 +252,7 @@ class Query:
             params.extend(p)
         if not clauses:
             return "", []
-        where = "(" + " OR ".join(clauses) + ")"
+        where = USABLE + " AND (" + " OR ".join(clauses) + ")"
         if category:
             clause, extra = self._category_clause(category)
             where += " AND " + clause

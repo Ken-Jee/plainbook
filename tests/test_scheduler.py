@@ -53,6 +53,20 @@ class Jobs(unittest.TestCase):
         self.assertEqual([r["state"] for r in third.values()], ["ok", "wait"])
         self.assertEqual(self.calls, ["a", "b", "a"])
 
+    def test_a_worker_that_dies_in_the_backup_leaves_a_try_behind(self):
+        scheduler.run_due([self.job("backup", 600)], self.data, now=T0)
+        def dies():
+            raise SystemExit(9)
+        with self.assertRaises(SystemExit):
+            scheduler.run_due([scheduler.Job("backup", 600, dies)], self.data, now=T0 + 600)
+        row = self.state()["jobs"]["backup"]
+        self.assertEqual([row["at"], row["started"]], [scheduler.datetime.fromtimestamp(t, scheduler.timezone.utc).isoformat() for t in (T0, T0 + 600)])
+
+    def test_a_clock_that_was_ahead_does_not_stop_a_job(self):
+        scheduler.run_due([self.job("a", 600)], self.data, now=T0 + 86400 * 365)
+        self.assertEqual(scheduler.run_due([self.job("a", 600)], self.data, now=T0)["a"]["state"], "ok")
+        self.assertEqual(scheduler.run_due([self.job("a", 600)], self.data, now=T0 + 5)["a"]["state"], "wait")
+
     def test_the_state_file_is_private_and_records_each_job(self):
         scheduler.run_due([self.job("a", result={"n": 3})], self.data, now=T0)
         st = self.data / scheduler.STATE
@@ -65,6 +79,25 @@ class Jobs(unittest.TestCase):
     def test_a_clock_that_goes_backwards_does_not_re_run_a_job(self):
         scheduler.run_due([self.job("a", 60)], self.data, now=T0)
         self.assertEqual(scheduler.run_due([self.job("a", 60)], self.data, now=T0 - 5)["a"]["state"], "wait")
+
+    def test_a_failed_backup_tries_again_within_the_hour_and_keeps_its_last_good_time(self):
+        scheduler.run_due([self.job("backup", 86400)], self.data, now=T0)
+        good = self.state()["jobs"]["backup"]["ok_at"]
+        bad = [self.job("backup", 86400, boom=RuntimeError("busy")), self.job("audit", 86400, boom=RuntimeError("busy"))]
+        scheduler.run_due(bad, self.data, now=T0 + 86400)
+        self.assertEqual(self.state()["jobs"]["backup"]["ok_at"], good)
+        later = scheduler.run_due(bad, self.data, now=T0 + 86400 + 3600)
+        self.assertEqual((later["backup"]["state"], later["audit"]["state"]), ("failed", "wait"))
+
+    def test_a_backup_that_meets_a_running_sync_tries_again_in_a_minute(self):
+        bad = [self.job("backup", 86400, boom=RuntimeError("background job active; retry backup after it finishes"))]
+        scheduler.run_due(bad, self.data, now=T0)
+        self.assertEqual(scheduler.run_due(bad, self.data, now=T0 + 59)["backup"]["state"], "wait")
+        scheduler.run_due(bad, self.data, now=T0 + 60)
+        row = self.state()["jobs"]["backup"]
+        self.assertEqual((row["since"], row["at"]), ("2027-01-15T08:00:00+00:00", "2027-01-15T08:01:00+00:00"))
+        scheduler.run_due([self.job("backup", 86400)], self.data, now=T0 + 120)
+        self.assertIsNone(self.state()["jobs"]["backup"]["since"])
 
     def test_one_broken_job_does_not_stop_the_others(self):
         jobs = [self.job("bad", boom=RuntimeError("no network")), self.job("good", result={"n": 1})]

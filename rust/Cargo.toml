@@ -16,7 +16,7 @@ rebuild = { path = "crates/rebuild" }
 views = { path = "crates/views" }
 receipts = { path = "crates/receipts" }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
 rusqlite = "0.41"
 

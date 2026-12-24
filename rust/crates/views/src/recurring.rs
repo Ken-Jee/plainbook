@@ -13,11 +13,27 @@ use std::sync::atomic::Ordering;
 const DUE_KINDS: &[&str] = &["bill", "subscription", "debt_payment"];
 
 pub(crate) fn transaction_series<'a>(d: &'a Value, t: &Value) -> Option<&'a Value> {
+    closest_series(arr(d, "recurring").iter().filter(|r| arr(d.at("recurring_members"), r.s("series_key")).iter()
+        .any(|id| id == t.at("transaction_id") || id == t.at("split_of"))), t)
+}
+
+/// Of the series that hold this transaction, the one for its merchant and direction nearest its amount.
+fn closest_series<'a>(holding: impl Iterator<Item = &'a Value>, t: &Value) -> Option<&'a Value> {
     let key = format!("{}|{}", t.s("merchant_key"), if t.i("amount_cents") > 0 { "in" } else { "out" });
     let prefix = format!("{key}@");
-    arr(d, "recurring").iter().filter(|r| (r.s("series_key") == key || r.s("series_key").starts_with(&prefix))
-        && arr(d.at("recurring_members"), r.s("series_key")).iter().any(|id| id == t.at("transaction_id") || id == t.at("split_of")))
+    holding.filter(|r| r.s("series_key") == key || r.s("series_key").starts_with(&prefix))
         .min_by_key(|r| ((crate::folders::whole_cents(t).abs() - r.i("typical_cents")).abs(), r.s("series_key")))
+}
+
+/// Each transaction id with the series that hold it.
+fn series_by_transaction(d: &Value) -> HashMap<&str, Vec<&Value>> {
+    let mut out: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for r in arr(d, "recurring") {
+        for id in arr(d.at("recurring_members"), r.s("series_key")).iter().filter_map(Value::as_str) {
+            out.entry(id).or_default().push(r);
+        }
+    }
+    out
 }
 
 fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
@@ -264,8 +280,10 @@ fn calendar(d: &Value, disabled_pay: &[Row]) -> Res {
     let items: Vec<_> = arr(d, "txns").iter().filter(|t| !t.is("pending") && t.s("date") <= projection.s("as_of")).collect();
     let mut occurrences = Vec::new();
     let mut posted = HashSet::new();
+    let holding = series_by_transaction(d);
     for t in crate::pages::merge_splits(&items) {
-        let Some(r) = transaction_series(d, &t) else { continue };
+        // merge_splits gives a split its bank id back, so transaction_id alone finds the series.
+        let Some(r) = holding.get(t.s("transaction_id")).and_then(|rs| closest_series(rs.iter().copied(), &t)) else { continue };
         if r.s("status") == "notbill" { continue; }
         if r.s("kind") == "income" && disabled_pay.contains(r.s("series_key")) { continue; }
         if !DUE_KINDS.contains(&r.s("kind")) && r.s("kind") != "income" { continue; }
@@ -470,4 +488,36 @@ pub fn pay_suggestions(d: &Value, hub: &rusqlite::Connection, answered: bool) ->
     }
     let as_of = money_core::Day::parse_iso(d.s("as_of")).map_err(|_| Fail::Crash("ValueError"))?;
     rebuild::paysuggest::suggest(arr(d, "txns"), as_of, &skip).map_err(crash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_finds_the_series_a_scan_finds() {
+        let series = |key: &str, cents: i64, kind: &str| json!({"series_key": key, "typical_cents": cents, "kind": kind, "merchant": "Gym", "cadence": "monthly"});
+        let txn = |id: &str, date: &str, cents: i64| json!({"transaction_id": id, "date": date, "amount_cents": cents, "merchant_key": "gym"});
+        let mut half = txn("s#1", "2030-01-04", -600);
+        half["split_of"] = json!("s");
+        half["split_total_cents"] = json!(-1000);
+        let mut rest = txn("s#2", "2030-01-04", -400);
+        rest["split_of"] = json!("s");
+        rest["split_total_cents"] = json!(-1000);
+        let d = json!({
+            "recurring": [series("gym|out@2500", 2500, "bill"), series("gym|out@1000", 1000, "bill"), series("gym|in", 1000, "income"), series("gymnast|out", 1000, "bill")],
+            "recurring_members": {"gym|out@2500": ["a", "both", "b"], "gym|out@1000": ["c", "both", "s"], "gym|in": ["refund", "a"], "gymnast|out": ["a", "c"]},
+            "txns": [txn("a", "2030-01-01", -2500), txn("both", "2030-01-02", -1100), txn("c", "2030-01-03", -1000), half, rest,
+                     txn("refund", "2030-01-05", 1000), txn("loose", "2030-01-06", -1000)],
+            "projection": {"as_of": "2030-01-31", "occurrences": []},
+        });
+        let calendar = calendar(&d, &[]).unwrap();
+        let got: Vec<_> = arr(&calendar, "occurrences").iter().map(|o| (o.s("txn_id"), o.s("key"), o.i("amount_cents"))).collect();
+        assert_eq!(got, [("a", "gym|out@2500", 2500), ("both", "gym|out@1000", 1100), ("c", "gym|out@1000", 1000), ("s", "gym|out@1000", 1000), ("refund", "gym|in", 1000)]);
+        for t in arr(&d, "txns") {
+            let scanned = transaction_series(&d, t).map(|r| r.s("series_key"));
+            let id = if t.is("split_of") { t.s("split_of") } else { t.s("transaction_id") };
+            assert_eq!(got.iter().find(|g| g.0 == id).map(|g| g.1), scanned, "{id}");
+        }
+    }
 }

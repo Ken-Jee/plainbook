@@ -30,7 +30,7 @@ fn versions(conn: &Connection) -> Result<Vec<i64>, String> {
 
 fn known(conn: &Connection, have: &[i64]) -> Result<(), String> {
     if let Some(v) = have.iter().find(|v| !SCHEMA.contains(v)) {
-        return Err(format!("app store schema version {v} is unknown to this binary (knows {}..{})", SCHEMA.start(), SCHEMA.end()));
+        return Err(format!("This data was last used by a newer Plainbook (app store schema version {v}; this program knows up to {}). Update Plainbook, or restore the backup made before the update: look for \"before-v\" in the backups folder. See \"Go back to the older version\" in docs/install.md.", SCHEMA.end()));
     }
     if have != (1..=have.len() as i64).collect::<Vec<_>>() {
         return Err("app store schema history has gaps; restore a validated backup".into());
@@ -48,6 +48,43 @@ fn known(conn: &Connection, have: &[i64]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What a failed open means for the owner, with the system's own words kept.
+pub fn explain(path: &Path, error: &str) -> String {
+    let error = error.trim_end_matches('.');
+    let lower = error.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if has(&["malformed", "not a database"]) {
+        return format!("{} is damaged ({error}). Keep the file, then restore your newest backup.", path.display());
+    }
+    if has(&["permission denied", "readonly", "read-only", "unable to open", "operation not permitted"]) {
+        return format!("Plainbook can't use {} ({error}). The user that runs Plainbook must own the data folder and be able to write to it.", path.display());
+    }
+    // SQLite calls a disk with nothing left at all an I/O error.
+    let full = |path: &Path| path.parent().and_then(free_bytes).is_some_and(|bytes| bytes < 1 << 20);
+    if has(&["no space", "disk is full"]) || has(&["disk i/o error"]) && full(path) {
+        return format!("The disk with {} is full ({error}). Free some space, then try again.", path.display());
+    }
+    error.to_string()
+}
+
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0).then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
+/// The newest upgrade this store has had (0 for a store without a version), and one of its settings.
+pub fn version(path: &Path, key: &str) -> Result<(i64, Option<String>), String> {
+    let read = || -> Result<(i64, Option<String>), String> {
+        let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
+        c.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+        let have = versions(&c)?.last().copied().unwrap_or(0);
+        Ok((have, if have > 0 { get_setting(&c, key).map_err(|e| e.to_string())? } else { None }))
+    };
+    read().map_err(|e| explain(path, &e))
 }
 
 pub fn now() -> String {
@@ -71,6 +108,10 @@ pub fn migrate_locked(path:&Path,target:Option<i64>,baseline:bool,_held:&crate::
 }
 
 fn open_inner(path:&Path,migrate:bool,target:Option<i64>,baseline:bool,lock:bool)->Result<Connection,String>{
+    open_checked(path,migrate,target,baseline,lock).map_err(|e|explain(path,&e))
+}
+
+fn open_checked(path:&Path,migrate:bool,target:Option<i64>,baseline:bool,lock:bool)->Result<Connection,String>{
     if let Some(data) = path.parent() {
         crate::heavylock::refuse_unfinished_restore(data).map_err(|error| error.to_string())?;
     }

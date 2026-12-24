@@ -68,11 +68,6 @@ allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
-deny = [
-    # Keep OpenSSL dynamically linked from the OS (Debian libssl3); a vendored
-    # static copy would need its own notice handling.
-    { name = "openssl-src" },
-]
 skip = []
 skip-tree = []
 

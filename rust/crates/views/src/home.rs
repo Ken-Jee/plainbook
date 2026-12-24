@@ -30,7 +30,7 @@ fn cash_history(accounts: &[Value], txns: &[Value], as_of: Day, days: usize) -> 
     labels.unwrap_or_default().into_iter().zip(total).map(|(d, c)| json!({"date": d, "cents": c})).collect()
 }
 
-fn net_worth_history(v: &View, current_total: &Value) -> Res {
+pub(crate) fn net_worth_history(v: &View, current_total: &Value) -> Res {
     let raw = v.memo("home.net_worth_history", || {
         let (accounts, txns) = (arr(&v.d, "accounts"), arr(&v.d, "txns"));
         let days = 90;

@@ -94,29 +94,49 @@ struct Win {
     income: i64,
 }
 
-fn window(rows: &[&Value], spend_rows: &[&Value], tax: &Taxonomy, s: Day, e: Day, as_of: Day) -> Win {
-    let (a, b) = (s.iso(), e.min(as_of).iso());
-    let mut leaf: IndexMap<String, i64> = IndexMap::new();
-    for t in spend_rows {
-        let d = date10(t);
-        if a.as_str() <= d && d <= b.as_str() {
-            *leaf.entry(t.s("category").to_string()).or_default() += -t.i("amount_cents");
-        }
+struct Charge<'a> {
+    date: &'a str,
+    cents: i64,
+    category: &'a str,
+    spend: bool,
+    income: bool,
+}
+
+/// The transactions up to today by date, so a window reads only its own days.
+struct ByDate<'a>(Vec<Charge<'a>>);
+
+impl<'a> ByDate<'a> {
+    fn new(rows: &[&'a Value], tax: &Taxonomy) -> Self {
+        let mut all: Vec<Charge> = rows
+            .iter()
+            .map(|t| Charge { date: date10(t), cents: t.i("amount_cents"), category: t.s("category"), spend: is_spend(t), income: role_of_tax(t, tax) == "income" })
+            .collect();
+        all.sort_by_key(|c| c.date);
+        ByDate(all)
     }
-    let rolled = rollup(&leaf, tax);
-    let income = rows
-        .iter()
-        .filter(|t| { let d = date10(t); a.as_str() <= d && d <= b.as_str() && role_of_tax(t, tax) == "income" })
-        .map(|t| t.i("amount_cents"))
-        .sum();
-    let spend = total(&rolled, tax);
-    Win { rolled, spend, income }
+
+    fn window(&self, tax: &Taxonomy, s: Day, e: Day, as_of: Day) -> Win {
+        let (a, b) = (s.iso(), e.min(as_of).iso());
+        let days = &self.0[self.0.partition_point(|c| c.date < a.as_str())..];
+        let days = &days[..days.partition_point(|c| c.date <= b.as_str())];
+        let mut leaf: IndexMap<String, i64> = IndexMap::new();
+        for c in days.iter().filter(|c| c.spend) {
+            match leaf.get_mut(c.category) {
+                Some(x) => *x -= c.cents,
+                None => { leaf.insert(c.category.to_string(), -c.cents); }
+            }
+        }
+        let rolled = rollup(&leaf, tax);
+        let income = days.iter().filter(|c| c.income).map(|c| c.cents).sum();
+        let spend = total(&rolled, tax);
+        Win { rolled, spend, income }
+    }
 }
 
 pub fn month_spend(txns: &[Value], tax: &Taxonomy, as_of: Day, months: &[String]) -> Vec<(String, i64)> {
     let ao = as_of.iso();
     let rows: Vec<&Value> = txns.iter().filter(|t| date10(t) <= ao.as_str()).collect();
-    let spend_rows: Vec<&Value> = rows.iter().copied().filter(|t| is_spend(t)).collect();
+    let by_date = ByDate::new(&rows, tax);
     let mut ms: Vec<&String> = months.iter().collect();
     ms.sort();
     ms.dedup();
@@ -124,7 +144,7 @@ pub fn month_spend(txns: &[Value], tax: &Taxonomy, as_of: Day, months: &[String]
     for m in ms {
         let Ok(d) = Day::parse_iso(&format!("{m}-01")) else { continue };
         let (s, e) = month_bounds(d);
-        out.push((m.clone(), window(&rows, &spend_rows, tax, s, e, as_of).spend));
+        out.push((m.clone(), by_date.window(tax, s, e, as_of).spend));
     }
     out
 }
@@ -177,7 +197,8 @@ pub fn figures(kind: &str, txns: &[Value], tax: &Taxonomy, as_of: Day, at: Optio
     }
     let wins: &[(Day, Day)] = if i + n >= every.len() { &every[every.len().saturating_sub(n)..] } else { &every[(i + 1).saturating_sub(n)..i + 1] };
     let spend_rows: Vec<&Value> = rows.iter().copied().filter(|t| is_spend(t)).collect();
-    let wf = |s: Day, e: Day| window(&rows, &spend_rows, tax, s, e, as_of);
+    let by_date = ByDate::new(&rows, tax);
+    let wf = |s: Day, e: Day| by_date.window(tax, s, e, as_of);
     let mut tiles_out = Vec::new();
     for (s, e) in wins {
         let f = wf(*s, *e);
@@ -311,4 +332,30 @@ pub fn periods(ctx: &Ctx, q: &Q) -> Res {
     let mut out = figures(kind, arr(&v.d["txns"]), &v.tax, v.as_of, at)?;
     out.as_object_mut().unwrap().insert("as_of_data".into(), crate::folders::as_of_data(&v));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_takes_its_own_days_up_to_today() {
+        let t = |date: &str, category: &str, role: &str, cents: i64| json!({"date": date, "category": category, "role": role, "amount_cents": cents});
+        let txns = [
+            t("2030-03-02", "food", "essential", -900), t("2030-03-01", "food", "essential", -100), t("2030-02-28T09:00:00", "food", "essential", -20),
+            t("2030-02-01", "food", "essential", -3), t("2030-02-10", "food", "essential", 5), t("2030-02-10", "income", "income", 7000),
+            t("2030-01-31", "food", "essential", -40000), t("2030-02-11", "transfer", "transfer", -800),
+        ];
+        let node = |id: &str, role: &str| crate::tax::Node { id: id.into(), parent_id: None, label: id.into(), role: Some(role.into()), sort: 0, archived: false, merged_into: None };
+        let tax = Taxonomy::new(vec![node("food", "essential"), node("income", "income"), node("transfer", "transfer")]);
+        let day = |s: &str| Day::parse_iso(s).unwrap();
+        let rows: Vec<&Value> = txns.iter().collect();
+        let by_date = ByDate::new(&rows, &tax);
+        let feb = by_date.window(&tax, day("2030-02-01"), day("2030-02-28"), day("2030-03-01"));
+        assert_eq!((feb.spend, feb.income), (18, 7000));
+        assert_eq!(by_date.window(&tax, day("2030-03-01"), day("2030-03-31"), day("2030-03-01")).spend, 100);
+        assert_eq!(by_date.window(&tax, day("2030-04-01"), day("2030-04-30"), day("2030-03-01")).spend, 0);
+        let months = ["2030-02".to_string(), "2030-01".to_string(), "2030-02".to_string()];
+        assert_eq!(month_spend(&txns, &tax, day("2030-03-01"), &months), [("2030-01".to_string(), 40000), ("2030-02".to_string(), 18)]);
+    }
 }

@@ -86,7 +86,7 @@ fn run_job(cfg: &Config, name: &str) -> Result<Value, String> {
         }
         "uploads" => platform::intake::uploads::run(cfg),
         "receipts" => {
-            let conn = hub_store::hubdb::open(&cfg.hub_db(), false)?;
+            let conn = platform::backup::open_hub(cfg)?;
             let _held =
                 hub_store::heavylock::hold(&cfg.data_dir, true).map_err(|e| e.to_string())?;
             let rows = views::db::rows(&conn, "SELECT * FROM taxonomy ORDER BY sort,label", [])

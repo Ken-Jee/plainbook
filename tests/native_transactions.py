@@ -106,6 +106,14 @@ def run(binary):
             assert api('GET',path)['recurring']['status']=='notbill'
             api('POST',f'/api/feedback/{recurring_id}/undo')
             assert api('GET',path)['recurring'].get('status')==recurring.get('status')
+            # Undo never throws away a later edit made on another screen.
+            other=next(t for t in original if t['spend'] and t['merchant_key']!=target['merchant_key'])
+            merchant='/api/merchants/'+urllib.parse.quote(other['merchant_key'],safe='')
+            refiled=api('POST','/api/feedback',{'target':'merchant','id':other['merchant_key'],'action':'category','category':'shopping.home'})['id']
+            api('PATCH',merchant,{'label':'Renamed later'})
+            try: api('POST',f'/api/feedback/{refiled}/undo'); raise SystemExit('undo replaced a later edit')
+            except urllib.error.HTTPError as error: assert error.code==409,error.code
+            assert api('GET','/api/transactions/'+urllib.parse.quote(other['id']))['merchant']=='Renamed later'
             cats = ['groceries','dining']
             assert set(cats) <= {r['id'] for r in api('GET','/api/taxonomy')['nodes']}
             fid = api('POST','/api/feedback',{'target':'txn','id':tid,'action':'tags','tags':['Travel','Café, "2029"','travel']})['id']
@@ -231,13 +239,36 @@ def run(binary):
                 rows=list(csv.DictReader(io.StringIO(response.read().decode())))
             assert len(rows)==601 and len({r['id'] for r in rows})==601
             assert sum(int(r['amount_cents']) for r in rows)==-180901
+            # Words in any order, a month and whole dollars: the list, its pages, its totals and the export agree.
+            words='/api/transactions?q=june%20%241%20export%20bulk'
+            whole=api('GET',words+'&limit=500')
+            assert whole['total']==len(whole['items'])==100 and whole['sum_cents']==-sum(range(100,200)),whole['total']
+            paged,offset=[],0
+            while offset is not None:
+                part=api('GET',f'{words}&limit=30&offset={offset}')
+                assert [part[k] for k in ('total','sum_cents','spend_cents')]==[whole[k] for k in ('total','sum_cents','spend_cents')]
+                paged+=part['items']; offset=part['next_offset']
+            assert [t['id'] for t in paged]==[t['id'] for t in whole['items']]
+            with request('GET',words.replace('?','.csv?')) as response:
+                assert [r['id'] for r in csv.DictReader(io.StringIO(response.read().decode()))]==[t['id'] for t in paged]
+            assert api('GET','/api/transactions?q=inf')['total']==0
+            # One folder, the same money on every screen and on the command line.
+            key=bulk['items'][0]['merchant_key']
+            slug=api('POST','/api/feedback',{'target':'folder','action':'create','name':'Bulk folder'})['folder']['slug']
+            api('POST','/api/feedback',{'target':'folder','action':'add','slug':slug,'kind':'merchant','ref':key})
+            page=api('GET',f'/api/folders/{slug}')
+            card=next(f for f in api('GET','/api/folders')['folders'] if f['slug']==slug)
+            bar=next(f for f in api('GET','/api/category-bars?period=month')['folders'] if f['slug']==slug)
+            told=subprocess.run([binary,'spend','--folder',slug,'--period','2030-06','--json'],env=env,check=True,capture_output=True,text=True).stdout
+            shown=[page['spend_cents'],card['month_spend_cents'],bar['spent_cents'],json.loads(told)['spend_cents'],api('GET',f'/api/transactions?folder={slug}')['spend_cents']]
+            assert shown==[180901]*5,shown
             transition=api('GET','/api/transactions?q=Receipt%20transition')
             assert transition['spend_cents']==1001 and transition['total']==2,transition
             receipt=api('GET',f'/api/receipts/{rid}')
             assert receipt['charge']['state']=='linked' and receipt['charge']['transaction_id']=='transition-posted'
             assert sum(t['amount_cents'] for t in transition['items'])==-1001
             assert all(t['split_of']=='transition-posted' for t in transition['items'])
-            print(json.dumps({'generated_cases':24,'inflow_split_cases':12,'pending_posted_pairs':12,'csv_rows':601,'pending_receipt_retarget':True,'canonical_charge_count':True,'tags_undo_reload':True,'csv_scope_integer_cents_dates_utf8_formula_safety':True,'split_conservation_no_dropped_rows':True,'review_reload':True,'recurring_feedback_undo':True}))
+            print(json.dumps({'generated_cases':24,'inflow_split_cases':12,'pending_posted_pairs':12,'csv_rows':601,'folder_same_everywhere':True,'pending_receipt_retarget':True,'canonical_charge_count':True,'tags_undo_reload':True,'csv_scope_integer_cents_dates_utf8_formula_safety':True,'split_conservation_no_dropped_rows':True,'review_reload':True,'recurring_feedback_undo':True}))
         finally:
             proc.terminate(); proc.wait(timeout=10)
 

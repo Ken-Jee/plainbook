@@ -665,6 +665,31 @@ class IngestCase(unittest.TestCase):
         self.assertIn("refused=1", out.getvalue())
         self.assertIn("not allowed", err.getvalue())
 
+    def test_the_cli_names_a_missing_file_and_says_why_one_failed(self):
+        junk = self.root / "junk.csv"
+        junk.write_text("hello\n")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"MONEYHUB_DATA_DIR": str(self.root / "cli-missing")}, clear=False):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(["intake", "no-such.csv", str(junk), "--account", "checking"])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue(), "STOP: no-such.csv: No such file or directory\n")
+        self.assertIn("intake: junk.csv unsupported: no layout Plainbook knows fits this file\n", out.getvalue())
+
+    def test_the_cli_gives_the_true_reason_the_first_time_and_every_time(self):
+        for name, args, why in ((("bank.csv"), ["--preset", "signed-amount"], "bank.csv failed: SourceError: file: the CSV has no date column named 'Posting Date'"),
+                                (("bank.zip"), ["--preset", "signed-amount"], "bank.zip failed: inside.csv: SourceError: file: the CSV has no date column named 'Posting Date'")):
+            path = self.root / name
+            text = f"Day,What,Sum\n2030-06-01,{name},-4.50\n".encode()
+            path.write_bytes(make_zip([("inside.csv", text)]) if name.endswith("zip") else text)
+            for turn in ("first", "second"):
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, {"MONEYHUB_DATA_DIR": str(self.root / "cli-why")}, clear=False), contextlib.redirect_stdout(out):
+                    code = cli.main(["intake", str(path), "--account", "checking", *args])
+                with self.subTest(name=name, turn=turn):
+                    self.assertEqual(code, 1)
+                    self.assertEqual([x for x in out.getvalue().splitlines() if " failed: " in x], [f"intake: {why}"])
+
     def test_the_cli_prints_one_line_for_a_zip_whose_sizes_lie(self):
         path = self.root / "liar.zip"
         path.write_bytes(lying_zip(make_zip([("one.csv", b"alpha" * 200)])))

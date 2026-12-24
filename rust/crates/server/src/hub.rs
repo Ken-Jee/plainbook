@@ -58,16 +58,27 @@ fn crash(e: rebuild::Error) -> Fail {
     Fail::Crash(match e {
         rebuild::Error::Py(name) => name,
         rebuild::Error::Money(_) => "OverflowError",
-        rebuild::Error::Store(_) => "OperationalError",
+        rebuild::Error::Store(e) => return e.into(),
         rebuild::Error::Contract(_) => "ValueError",
     })
 }
 
+/// Hold the data folder open for this program, after settling a restore that was stopped partway.
+pub fn lease(cfg: &Config) -> Result<hub_store::heavylock::Held, String> {
+    let explain = |error: std::io::Error| hubdb::explain(&cfg.data_dir, &error.to_string());
+    hubdb::private_dir(&cfg.data_dir).map_err(explain)?;
+    if let Some(note) = platform::backup::recover(&platform::backup::Paths::configured(cfg))
+        .map_err(|error| hubdb::explain(&cfg.data_dir, &error))?
+    {
+        eprintln!("{note}");
+    }
+    hub_store::heavylock::running(&cfg.data_dir).map_err(explain)
+}
+
 impl Hub {
     pub fn open(cfg: Config) -> Result<Hub, String> {
-        hubdb::private_dir(&cfg.data_dir).map_err(|error| error.to_string())?;
-        let running = hub_store::heavylock::running(&cfg.data_dir).map_err(|error| error.to_string())?;
-        let mut hub = hubdb::open(&cfg.hub_db(), true)?;
+        let running = lease(&cfg)?;
+        let mut hub = platform::backup::open_hub(&cfg)?;
         let identity = crate::identity::Identity::prepare(&mut hub, &cfg)?;
         let e = |e: rusqlite::Error| e.to_string();
         {
@@ -77,7 +88,7 @@ impl Hub {
             hubdb::seed_starters(&hub).map_err(e)?;
         }
 
-        let money = source::Money::open(&cfg.money_db).map_err(e)?;
+        let money = source::Money::open(&cfg.money_db).map_err(|error| hubdb::explain(&cfg.money_db, &error.to_string()))?;
         let plugins = platform::plugins::Host::start(&cfg, &[]);
         Ok(Hub {
             plugins,
@@ -148,7 +159,7 @@ impl Hub {
             money: &self.money.conn,
             hub: &self.hub,
         };
-        let d = rebuild::rebuild_value(&stores, today, true).map_err(crash)?;
+        let d = rebuild::rebuild_shared(&stores, today, true).map_err(crash)?;
         let v = Arc::new(View::from_value(d, &self.hub).map_err(|_| Fail::Crash("ValueError"))?);
         // glibc only: musl (the static release build) and macOS have no malloc_trim.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]

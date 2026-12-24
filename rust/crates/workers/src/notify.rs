@@ -1094,12 +1094,56 @@ pub fn cli(args: &[String]) -> i32 {
     }
 }
 
+/// Only the settings lines go to stdout, so `>>` can add them to the settings file; the rest is said on stderr.
+fn generate_key_cli(data_dir: &Path, key_set: bool) -> i32 {
+    if key_set {
+        eprintln!("STOP: a push key is already set (MONEYHUB_VAPID_KEY). To use it, run `plainbook push-key --write-public`");
+        return 1;
+    }
+    let file = data_dir.join(PUBLIC_FILE);
+    if file.exists() {
+        eprintln!(
+            "STOP: this Plainbook already has a push key, so its settings need the MONEYHUB_VAPID_KEY made with it. \
+             If that is lost, delete {} and run this again; every phone must then turn notifications on again",
+            file.display()
+        );
+        return 1;
+    }
+    let (private, public) = webpush::generate_key();
+    if let Err(e) = hub_store::hubdb::private_dir(data_dir) {
+        eprintln!("{e}");
+        return 1;
+    }
+    let lines = format!("\n# Phone alerts. Keep this key private.\nMONEYHUB_NOTIFIER=webpush\nMONEYHUB_VAPID_KEY={private}\n");
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = std::io::Write::write_all(&mut out, lines.as_bytes()).and_then(|()| std::io::Write::flush(&mut out)) {
+        eprintln!("STOP: could not write the key: {e}. Remove any MONEYHUB_VAPID_KEY line it left in your settings file, then run this again");
+        return 1;
+    }
+    if let Err(e) = write_public_key(data_dir, &public) {
+        eprintln!("STOP: the key is made, but its public half could not be saved in {}: {e}. Fix that, restart Plainbook, then run `plainbook push-key --write-public`", data_dir.display());
+        return 1;
+    }
+    eprintln!("{GENERATED}");
+    if let Some(old) = std::env::var("MONEYHUB_NOTIFIER").ok().filter(|v| !matches!(v.as_str(), "" | "none" | "webpush")) {
+        eprintln!("This replaces MONEYHUB_NOTIFIER={old}: your reminders go to your phone instead.");
+    }
+    0
+}
+
+const GENERATED: &str = "Made a push key for phone alerts. Next:
+1. Put the two MONEYHUB_ lines in your settings file: ~/.config/plainbook/plainbook.env after a one-line install,
+   .env with Docker. If you ended this command with >> and that file, they are there already.
+2. Restart Plainbook: plainbook restart (with Docker: docker compose up -d).
+3. Open Plainbook on your phone and turn on notifications in Settings.";
+
 pub fn push_key_cli(args: &[String]) -> i32 {
-    if args != ["--write-public"] {
+    let generate = args == ["--generate"];
+    if !generate && args != ["--write-public"] {
         return crate::usage(
             "push-key",
             if args.is_empty() {
-                "the following arguments are required: --write-public"
+                "one of the arguments --generate --write-public is required"
             } else {
                 "unrecognized arguments"
             },
@@ -1116,11 +1160,18 @@ pub fn push_key_cli(args: &[String]) -> i32 {
         eprintln!("{e}");
         return 1;
     }
-    let Some(key) = std::env::var("MONEYHUB_VAPID_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-    else {
-        println!("STOP: MONEYHUB_VAPID_KEY is not set (or MONEYHUB_VAPID_KEY_FILE)");
+    let key = match hub_store::config::secret("MONEYHUB_VAPID_KEY") {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("STOP: {e}");
+            return 1;
+        }
+    };
+    if generate {
+        return generate_key_cli(&cfg.data_dir, key.is_some());
+    }
+    let Some(key) = key else {
+        println!("STOP: MONEYHUB_VAPID_KEY (or MONEYHUB_VAPID_KEY_FILE) is not set. Make a key with `plainbook push-key --generate`");
         return 1;
     };
     match webpush::public_from_private(&key) {

@@ -30,14 +30,25 @@ def store_lock(path: Path):
         os.close(fd)
 
 
+OPENED_BY = "app.version"  # which program last opened the store
+
+
 def open_hub(path: Path) -> sqlite3.Connection:
     with store_lock(path):
+        from . import __version__, backup
         conn = migrations.open_store(Path(path))
-        if migrations.version(conn) > 0 and migrations.pending(conn, MIGRATIONS):
-            from . import backup
-            data_dir = Path(path).parent
-            backup.create(data_dir, data_dir / "backups")
+        have, data_dir = migrations.version(conn), Path(path).parent
+        same = have > 0 and get_setting(conn, OPENED_BY) == __version__
+        # Another version of the program used this last: save what it left before anything changes.
+        changed = have > 0 and (not same or bool(migrations.pending(conn, MIGRATIONS)))
+        if changed:
+            backup.before_upgrade(data_dir, have)
         migrations.apply(conn, migrations_list=MIGRATIONS)
+        if not same:
+            set_setting(conn, OPENED_BY, __version__)
+            conn.commit()
+        if changed:
+            backup.upgraded(data_dir)
     return conn
 
 

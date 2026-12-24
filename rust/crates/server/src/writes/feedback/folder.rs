@@ -157,7 +157,7 @@ fn membership(d: &View, fid: Option<i64>) -> HashSet<String> {
 }
 
 fn member_row<'d>(d: &'d View, i: &str) -> Option<&'d Value> {
-    d.d.at("folders").at("rows").get(i).filter(|r| r.is_object())
+    rebuild::folders::row(&d.d, i).filter(|r| r.is_object())
 }
 
 pub(super) fn feedback_folder(hub: &mut Hub, body: &Body, viewer: i64, access: &crate::permission::Access) -> R<Value> {

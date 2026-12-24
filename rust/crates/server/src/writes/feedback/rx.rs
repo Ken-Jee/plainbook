@@ -44,8 +44,8 @@ pub(crate) fn bank_rows(conn: &Connection, money: &Connection, tax: &Taxonomy) -
     let sql = format!(
         "SELECT transaction_id, account_id, date, authorized_date, -amount_cents AS amount_cents, currency, name, merchant_name, pending, \
          pending_transaction_id, category_primary, category_detailed, payment_channel, updated_at, {} FROM transactions \
-         ORDER BY date DESC, transaction_id",
-        logo.join(", ")
+         WHERE {} ORDER BY date DESC, transaction_id",
+        logo.join(", "), rebuild::store::USABLE
     );
     let raw = rebuild::store::rows_then(money, &sql, [], &rebuild::engine::OVERLAY_KEYS)?;
     let merchants = keyed(rebuild::store::rows(conn, "SELECT * FROM merchants", [])?, "merchant_key");

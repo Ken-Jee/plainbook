@@ -46,7 +46,10 @@ fn parser() -> Parser {
         .add(Act::opt("--now").help("the local time to act as (tests and replay), YYYY-MM-DDTHH:MM"));
     p.sub("trials-suggest", Some("propose free trials from the evidence; they wait on your tick in the app (counts only)"))
         .add(Act::flag("--dry-run").help("count what would be proposed; nothing is written"));
-    p.sub("push-key", None).add(Act::flag("--write-public").required());
+    p.sub("push-key", None).group(true, vec![
+        Act::flag("--generate").help("make a key for phone alerts and print its settings lines"),
+        Act::flag("--write-public").help("publish the public half of the key you set"),
+    ]);
     p.sub("receipts-categorize", None);
     p.sub("receipts-match", None);
     p.sub("receipts-reconcile", None).add(Act::flag("--counts").required().help("print check ids, pass/fail and counts only"));

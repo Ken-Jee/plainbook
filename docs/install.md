@@ -5,7 +5,7 @@ How to set Plainbook up, reach it from your phone, and keep it backed up and up 
 ## Install
 
 One line sets up Plainbook on your own computer: the **app** you open in a browser, a **sync** worker that
-talks to your bank (it never gets the sign-in password), and a **jobs** worker for reminders and backups.
+talks to your bank, and a **jobs** worker for reminders and backups.
 These one-line installs are new in 0.1.0.
 
 Just looking? The [demo](../README.md#try-the-demo) needs no password and no bank.
@@ -47,9 +47,10 @@ port and settings.
 
 An update checks that the app and both workers start. If the switch fails, Plainbook puts the
 previous files back when it can do so safely. A new program may have changed the database.
-In that case, the installer stops the services and prints the folder with the saved files.
-Keep that folder private. Check the logs and retry the same version. To go back to an older
-version, restore a backup from before the update.
+In that case, the installer stops the services and says how to try again, where the logs are, and
+where it kept the copy of your data and the older program. Keep that folder private. If the upgrade
+is still running after 15 minutes, the installer leaves it running and tells you so.
+To use the older version again, see [Go back to the older version](#go-back-to-the-older-version).
 
 **Already set Plainbook up by hand?** The installer marks the folders it makes. If
 `~/.config/plainbook` (where the bank key lives) or the program folder is already there without that
@@ -128,8 +129,13 @@ installer tested above.
 Docker is optional. You need Docker Engine with Compose v2, or Docker Desktop. In an empty folder:
 
 ```sh
-curl -fsSLO https://github.com/Ken-Jee/plainbook/releases/latest/download/compose.yaml && docker compose up -d
+curl -fsSLO https://github.com/Ken-Jee/plainbook/releases/latest/download/compose.yaml
+tz=$(readlink /etc/localtime | sed -n 's|.*zoneinfo/||p'); tz=${tz:-$(cat /etc/timezone 2>/dev/null)}
+[ -n "$tz" ] && printf '\nTZ=%s\n' "$tz" >> .env || echo "Time zone not found. Add yours to .env, such as TZ=America/New_York"
+docker compose up -d
 ```
+
+The two middle lines save this computer's time zone. Docker uses UTC on its own, so a US evening would count as the next day.
 
 It pulls the image `ghcr.io/ken-jee/plainbook` (for amd64 and arm64) and starts the app, sync and jobs.
 Open http://127.0.0.1:8151 and create your password. The app asks for a setup code first, so nobody
@@ -153,6 +159,8 @@ the app, or see [Connect a bank](bank-and-files.md#connect-a-bank).
 - **Only this machine can reach it.** The port listens on 127.0.0.1. To use it from your phone, put
   it [behind HTTPS](#reach-it-from-your-phone).
 - **Another port:** `MONEYHUB_PORT=9000 docker compose up -d`.
+- **Time zone:** `TZ=America/New_York` in `.env`, then `docker compose up -d`. Use a name with a `/`, as in
+  [this list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones). Without one, or with a misspelled one, days follow UTC.
 - **A set version:** `PLAINBOOK_VERSION=0.1.0 docker compose up -d` (or put it in `.env`). The default is
   the latest release.
 - **Your data** lives in the Docker volume `data`: the databases, receipt photos, logos and
@@ -334,7 +342,28 @@ Assistant keys, receipt upload keys, and passkeys are separate and keep working.
 
 Plainbook needs a connection to your server to open your accounts and receipts. The browser saves the app files for offline startup. It does not save copies of your financial screens.
 
-Once Plainbook is [behind HTTPS](#reach-it-from-your-phone), open it in your phone's browser and choose **Add to Home Screen**. To turn on phone reminders, see `MONEYHUB_NOTIFIER` in [Reference](reference.md#settings).
+Once Plainbook is [behind HTTPS](#reach-it-from-your-phone), open it in your phone's browser and choose **Add to Home Screen**.
+
+### Turn on phone alerts
+
+Plainbook sends alerts straight to your phone's push service, signed with a key only you have. Make that key once. After a one-line install:
+
+```sh
+plainbook push-key --generate >> ~/.config/plainbook/plainbook.env
+plainbook restart
+```
+
+With Docker, in the folder with `compose.yaml`:
+
+```sh
+touch .env && chmod 600 .env
+docker compose exec -T app plainbook push-key --generate >> .env
+docker compose up -d
+```
+
+Then open Plainbook on your phone over [HTTPS](#reach-it-from-your-phone) (on an iPhone, from the home screen), go to **Settings**, then **Notifications & alerts**, and tap **Turn on notifications**. **Send a test** checks it.
+
+The command prints two settings lines, and `>>` adds them to your settings file. Keep the key private. If your reminders went to a webhook, they go to your phone instead. The command won't make a second key: a new one would silence every phone until you turned notifications on there again.
 
 ## Reach it from your phone
 
@@ -409,6 +438,8 @@ plainbook backup                                 # saves to <data folder>/backup
 plainbook backup --no-files --out /srv/backups   # skip photos, uploads and logos
 ```
 
+With Docker, run it in the app's container: `docker compose exec app plainbook backup`.
+
 Under Docker, the `jobs` service makes a backup every day and keeps the last 7 daily and 4 weekly copies.
 
 A backup is one `.tar.gz` file containing your databases (`hub.sqlite`, `bank.sqlite`, `passkeys.sqlite`), `session.key`, bill statements, receipt photos, uploaded files (including bank files waiting to be imported), logo cache, and a checksum list of every file. It includes configured `MONEYHUB_BANK_DB` and `MONEYHUB_STATEMENTS` paths even if they live outside your data folder. It does **not** include `.env`, `.env.sync`, your bank key, or external secret files.
@@ -420,8 +451,11 @@ A backup is one `.tar.gz` file containing your databases (`hub.sqlite`, `bank.sq
 - The command reports whether the archive is `complete`, `database-only`, or `legacy-incomplete`.
 - A server that has never been started has no `session.key`; `plainbook backup` never creates one, so that archive is marked incomplete and does not preserve sign-ins.
 - Configured folders must be full (absolute) paths with no symlinked parent folders.
-- If a bank sync or file import is busy, backup exits safely without writing a bad copy — wait for the job to finish and try again. The daily schedule retries on its next interval.
+- If a bank sync or file import is busy, backup exits safely without writing a bad copy — wait for the job to finish and try again. The daily schedule tries again a minute later. After any other failure it tries again within an hour.
 - Plainbook checks the new backup before saving it. If a check fails or the file list exceeds 16 MiB, the daily job fails and keeps your older backups.
+- If no daily backup has worked for two days, the dashboard says so and gives the reason. A first backup that fails is reported at once. **Settings → Sync and checks** shows the last backup.
+- To turn daily backups off, leave `backup` out of the worker's `--jobs` list. The dashboard then stops asking for them.
+- If the computer's clock was ahead for a while, those backups have wrong dates. Plainbook keeps them next to the new ones until it has a week of newer daily backups.
 
 ### Restore
 
@@ -433,11 +467,16 @@ Check the server settings too. Turn off `MONEYHUB_NO_AUTH` and replace any old p
 
 Allow free space for the expanded backup, another copy at the destination and a copy of the files you are replacing. Docker uses the data volume for the temporary copy. On other systems, set `TMPDIR` to a folder with enough space outside the folders being restored.
 
-Check the backup first. Replace `backup.tar.gz` with your file name. Add `--force` to the second command if you are replacing an existing installation.
+Check the backup first. Replace `backup.tar.gz` with your file name. `--force` replaces the data that is there now; leave it out on a new, empty data folder.
+
+With the one-line install, `plainbook stop` and `plainbook start` cover the app, sync and jobs:
 
 ```sh
+plainbook stop
 plainbook restore /srv/backups/backup.tar.gz --dry-run --reset-access
-plainbook restore /srv/backups/backup.tar.gz --reset-access
+plainbook restore /srv/backups/backup.tar.gz --force --reset-access
+plainbook start
+plainbook setup-code    # after --reset-access: a code to make a new password
 ```
 
 For Docker, stop `ocr` too if you use it. Keep any extra Compose files you use for your sign-in settings.
@@ -453,18 +492,12 @@ Start only the app and keep it private. If the server has no password or PIN set
 
 If you leave out `--reset-access`, an old password, sessions, passkeys, assistant keys, receipt upload keys and push subscriptions can work again. Review each one before allowing access. `plainbook sessions revoke-all` only ends sessions and forgets known browsers. If in doubt, repeat the restore with `--force --reset-access` before restarting.
 
-Restore checks each file before replacing anything. With `--force`, it keeps your current files, including pending uploads and database sidecars, in `pre-restore-<time>-<token>/`. Only uploads in the backup run after restart. Check the old folder before you discard it. Backups made with `--no-files` or older versions may have no pending uploads.
+Restore checks each file before replacing anything. With `--force`, it keeps your current files, including pending uploads and database sidecars, in `pre-restore-<time>-<token>/`. Only uploads in the backup run after restart. Check the old folder before you discard it. Backups made with `--no-files` or older versions may have no pending uploads. A `--no-files` backup leaves the receipt photos, imported files and logos that are already there.
 
 #### If a restore is interrupted or files are damaged
 
 - **Normal failure:** restore puts your previous files back automatically.
-- **Killed mid-restore:** Plainbook leaves a private `restore-journal.json` (or `.pending` file) and refuses to open the databases until you finish recovery. Don't get around this by restarting workers. To recover:
-  1. Stop every Plainbook process.
-  2. Read the journal. It lists each old and new file and the steps to recover.
-  3. If it says `installing`, put every old file back, not just one database.
-  4. If it says `committed`, keep all the new files and clean up.
-
-  If only a `.pending` file exists, installation never started; look at it and the staging files before cleaning up. Temporary extraction files may remain in your system temp folder.
+- **Killed mid-restore:** start Plainbook, or run the restore again. Either one settles it first and prints what it did: your data from before the restore is put back, or, if every file was already swapped, the restored data is kept. It never leaves a mix of the two. If you moved the data folder in between, Plainbook refuses to start and names the `restore-journal.json` file, which lists each file and the steps. Temporary extraction files may remain in your system temp folder.
 - **Damaged current files:** leave every original file and sidecar untouched. Restore your good backup into brand-new empty paths using explicit `MONEYHUB_DATA_DIR`, `MONEYHUB_BANK_DB`, and `MONEYHUB_STATEMENTS` settings, and verify your balances before switching over. In-place restore refuses an unreadable current install and keeps an unverified copy for diagnosis.
 - **Power loss or cross-filesystem moves:** these journals recover from stopped processes, not power loss or filesystem failures. After a crash or power outage, inspect all destination folders and `pre-restore-*` files and never start Plainbook with a mix of old and new files.
 - **Exclusive lock:** restore takes an exclusive lock on the data folder (`serve`, CLI, plugins, and `moneyhub-workers` hold shared/lifecycle locks; read-only helpers like `--help`, `passwd-hash`, `bank-key`, and `aliases` do not open the databases).
@@ -476,8 +509,11 @@ Restore checks each file before replacing anything. With `--force`, it keeps you
 - **A copy of the repository:** get the new version, then `docker compose up -d --build`. Keep `--build`, so
   Docker makes new volumes (`helper` and `bank-key`) with the right file owner.
 
-On start, Plainbook backs up and upgrades its database by itself. When you run the program by hand,
-run the upgrade yourself:
+The first time a new version starts, it saves your databases as `moneyhub-before-v<new version>-<time>.tar.gz`
+in `backups/`, then upgrades them. It does not upgrade if it can't save the copy. Large databases can take a few
+minutes on a slow computer. If an upgrade fails and starts again, it keeps using the copy it already made. The newest
+three of these copies stay. The daily clean-up leaves them alone. When you run the program by hand, run the upgrade
+yourself:
 
 ```sh
 plainbook migrate --status    # see current version and waiting upgrades
@@ -485,6 +521,46 @@ plainbook migrate             # back up, then upgrade
 ```
 
 `plainbook migrate` is safe to run more than once and can jump across multiple versions.
+
+#### Go back to the older version
+
+This brings back your data as it was just before the update. Anything you added or synced since then is not in it, but
+stays in a `pre-restore-<time>-<token>` folder. Restore the copy with the newer program first, then install the older one.
+Use the file name you see in `backups`.
+
+With the one-line installer (on a Mac, the data folder is `~/Library/Application Support/Plainbook/data`):
+
+```sh
+cd ~/.local/share/plainbook/data
+ls backups
+plainbook stop
+plainbook restore backups/moneyhub-before-v0.1.3-20270115T080000Z.tar.gz --force
+curl -fsSL https://github.com/Ken-Jee/plainbook/releases/latest/download/install.sh | sh -s -- --version v0.1.1
+```
+
+With Docker:
+
+```sh
+docker compose exec app ls /data/backups
+docker compose stop app sync jobs
+docker compose run --rm app plainbook restore /data/backups/moneyhub-before-v0.1.3-20270115T080000Z.tar.gz --force
+printf '\nPLAINBOOK_VERSION=0.1.1\n' >> .env
+docker compose up -d
+```
+
+**If the copy is a folder**, without `.tar.gz` at the end, `plainbook restore` can't read it. Plainbook makes a folder
+when the disk is nearly full or the data folder is a link. It holds plain copies of `hub.sqlite`, `bank.sqlite` and
+`passkeys.sqlite`. Stop Plainbook, then swap them in from the data folder:
+
+```sh
+mkdir before-going-back
+mv hub.sqlite* bank.sqlite* passkeys.sqlite* before-going-back/
+cp backups/moneyhub-before-v0.1.3-20270115T080000Z/*.sqlite .
+```
+
+If you set `MONEYHUB_BANK_DB`, move and replace the bank file at that path instead. Under Docker, open a shell in the data
+folder first: `docker compose run --rm -w /data app sh`. Then install the older version as above, and check your balances
+before you delete `before-going-back`.
 
 ### Scheduled jobs
 

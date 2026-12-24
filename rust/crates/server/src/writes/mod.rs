@@ -27,7 +27,7 @@ pub(crate) fn rb(e: rebuild::Error) -> Fail {
     Fail::Crash(match e {
         rebuild::Error::Py(name) => name,
         rebuild::Error::Money(_) => "OverflowError",
-        rebuild::Error::Store(_) => "OperationalError",
+        rebuild::Error::Store(e) => return e.into(),
         rebuild::Error::Contract(_) => "ValueError",
     })
 }

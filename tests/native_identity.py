@@ -428,7 +428,7 @@ class IdentityContracts(unittest.TestCase):
             try:
                 passkey_lock.execute('BEGIN IMMEDIATE')
                 proc=app.spawn()
-                deadline=time.monotonic()+4
+                deadline=time.monotonic()+15
                 while time.monotonic()<deadline:
                     try:
                         identity=app.sql('SELECT instance_id,ready FROM access_installation')

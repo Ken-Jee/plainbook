@@ -27,14 +27,14 @@ pub const INBOX: &str = "receipts-inbox";
 pub const PHOTOS: &str = "receipts";
 pub const MARKER: &str = "receipts-request";
 
-pub struct View {
-    pub txns: Vec<Value>,
+pub struct View<'a> {
+    pub txns: &'a [Value],
     pub names: HashMap<String, Value>,
     pub bank_amounts: HashMap<String, Value>,
 }
 
-impl View {
-    pub fn from_json(txns: &Value, accounts: &Value, bank_amounts: &Value) -> View {
+impl<'a> View<'a> {
+    pub fn from_json(txns: &'a Value, accounts: &Value, bank_amounts: &Value) -> View<'a> {
         let names = accounts
             .as_array()
             .map_or(&[][..], Vec::as_slice)
@@ -50,7 +50,7 @@ impl View {
             m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         });
         View {
-            txns: txns.as_array().cloned().unwrap_or_default(),
+            txns: txns.as_array().map_or(&[][..], Vec::as_slice),
             names,
             bank_amounts,
         }
@@ -381,14 +381,17 @@ pub fn revoke_receipt_token(conn: &Connection, tid: i64) -> R<Value> {
 
 pub fn receipts(conn: &Connection, q: &Obj) -> R<Value> {
     let limit = qint(q, "limit", 50)?.clamp(1, 200);
+    let before = qint(q, "before", 0)?;
     let mut out = rows(
         conn,
         "SELECT r.id, r.status, r.source, r.store, r.purchased_at, r.total_cents, r.created_at, r.updated_at, r.duplicate_of, \
          coalesce(r.item_count, (SELECT count(*) FROM receipt_items i WHERE i.receipt_id=r.id)) AS item_count, \
          (SELECT count(*) FROM receipt_files f WHERE f.receipt_id=r.id) AS photos \
-         FROM receipts r WHERE r.status != 'deleted' ORDER BY r.id DESC LIMIT ?",
-        [limit],
+         FROM receipts r WHERE r.status != 'deleted' AND (? <= 0 OR r.id < ?) ORDER BY r.id DESC LIMIT ?",
+        [before, before, limit + 1],
     )?;
+    let more = out.len() > limit as usize;
+    out.truncate(limit as usize);
     let rank = |st: Option<&str>| match st {
         Some("linked") => 3,
         Some("pending_hint") => 2,
@@ -416,13 +419,35 @@ pub fn receipts(conn: &Connection, q: &Obj) -> R<Value> {
             best.get(&k).map_or(Value::Null, |v| json!(v)),
         );
     }
+    // Totals over every receipt, not only the rows on this page.
+    let to_check: i64 = conn.query_row(
+        "SELECT count(*) FROM receipts WHERE status IN ('asked','needs_look')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut months = Obj::new();
+    for r in rows(
+        conn,
+        &format!(
+            "SELECT substr(purchased_at,1,7) AS month, count(*) AS n, coalesce(sum(total_cents),0) AS cents \
+             FROM receipts WHERE coalesce(purchased_at,'')!='' AND status IN ({}) GROUP BY 1 ORDER BY 1 DESC",
+            vec!["?"; crate::matching::COUNTING.len()].join(",")
+        ),
+        rusqlite::params_from_iter(crate::matching::COUNTING),
+    )? {
+        months.insert(
+            s(&r, "month").unwrap_or("").to_string(),
+            json!({"count": r.get("n"), "cents": r.get("cents")}),
+        );
+    }
+    let next_before = if more { out.last().and_then(|r| r.get("id")).cloned() } else { None };
     let mut m = Obj::new();
-    m.insert("count".into(), json!(out.len()));
-    m.shift_insert(
-        0,
-        "items".into(),
-        Value::Array(out.into_iter().map(Value::Object).collect()),
-    );
+    let count = out.len();
+    m.insert("items".into(), Value::Array(out.into_iter().map(Value::Object).collect()));
+    m.insert("count".into(), json!(count));
+    m.insert("next_before".into(), next_before.unwrap_or(Value::Null));
+    m.insert("to_check".into(), json!(to_check));
+    m.insert("months".into(), Value::Object(months));
     Ok(Value::Object(m))
 }
 
@@ -596,7 +621,7 @@ pub fn receipt_charge(view: &View, tax: &Tax, tid: &str, state: &str, row: &Obj)
 pub fn match_checks(conn: &Connection, view: &View, tax: &Tax) -> R<Vec<Value>> {
     let _ = tax;
     let mut first: IndexMap<String, &Value> = IndexMap::new();
-    for t in &view.txns {
+    for t in view.txns {
         let k = [t.get("split_of"), t.get("transaction_id")]
             .into_iter()
             .find(|v| truthy(*v))

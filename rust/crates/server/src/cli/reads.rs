@@ -152,7 +152,7 @@ fn spend_report(v: &views::View, kind: &str, rf: Option<&str>, start: Day, end: 
                 .min_by_key(|f| (f.at("owner_id").as_i64() != Some(VIEWER), f.i("id")))
                 .ok_or_else(|| Stop("ApiError: no such folder".into()))?;
             let ids = arr(&fd["membership"][fstr(f.at("id"))]);
-            let rows = ids.iter().map(|i| fd["rows"].get(i.as_str().unwrap_or("")).ok_or_else(|| Stop("KeyError".into()))).collect::<Result<_, _>>()?;
+            let rows = ids.iter().map(|i| rebuild::folders::row(d, i.as_str().unwrap_or("")).ok_or_else(|| Stop("KeyError".into()))).collect::<Result<_, _>>()?;
             (rows, json!({"kind": "folder", "slug": f.at("slug"), "name": f.at("name")}), format!("folder {}", fstr(f.at("name"))))
         }
         ("category", Some(id)) => {

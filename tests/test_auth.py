@@ -122,6 +122,15 @@ class Lockout(unittest.TestCase):
         self.clock[0] += auth.LOCKOUT_BASE_S + 1
         self.assertEqual(lock.retry_after(ip), 0)
 
+    def test_a_lock_saved_while_the_clock_was_a_year_ahead_does_not_keep_the_owner_out(self):
+        lock = self.lock()
+        self.clock[0] += 365 * 86400
+        for _ in range(12):
+            lock.fail("192.0.2.9")
+        self.assertEqual(lock.retry_after("192.0.2.9"), int(auth.LOCKOUT_CAP_S))
+        self.clock[0] -= 365 * 86400
+        self.assertEqual(lock.retry_after("192.0.2.9"), 0)
+
     def test_the_delay_doubles_up_to_the_cap(self):
         lock = self.lock()
         ip = "192.0.2.10"

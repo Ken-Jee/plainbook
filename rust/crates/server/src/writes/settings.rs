@@ -53,10 +53,9 @@ fn sync_state(hub: &Hub) -> R<Map<String, Value>> {
         let until = parse_dt(&fin)?
             .plus(10 * 60 * 1_000_000)
             .ok_or(views::Fail::Crash("OverflowError"))?;
-        let cool = now_utc_s()
-            .minus(&until)
-            .ok_or(views::Fail::Crash("TypeError"))?
-            < 0;
+        // A finish in the future comes from a clock that was wrong.
+        let left = until.minus(&now_utc_s()).ok_or(views::Fail::Crash("TypeError"))?;
+        let cool = left > 0 && left <= 10 * 60 * 1_000_000;
         st.insert("cooldown_until".into(), until.isoformat().into());
         st.insert("cooldown".into(), cool.into());
     } else {
@@ -84,7 +83,7 @@ fn sync_marker_request(hub: &Hub) -> R<Value> {
             let span = now_utc_s()
                 .minus(&parse_dt(&started)?)
                 .ok_or(views::Fail::Crash("TypeError"))?;
-            views::dt::seconds(span) > 1800.0
+            views::dt::seconds(span).abs() > 1800.0
         };
         if !stale {
             st.insert("accepted".into(), false.into());

@@ -113,7 +113,7 @@
         Move-Item -LiteralPath "$compose.new" -Destination $compose -Force
         & docker compose -p $Project -f $compose up -d
         if ($LASTEXITCODE -ne 0) { Exit-WithMessage 'Docker could not start Plainbook.' }
-        if (-not (Wait-Healthy)) { Exit-WithMessage "Plainbook did not answer on $Url. See: docker compose -p plainbook logs app" }
+        if (-not (Wait-Healthy)) { Exit-WithMessage "Plainbook did not answer on $Url yet. After an update it may still be saving and upgrading your data, so try that page again in a few minutes. If it stays away, see: docker compose -p plainbook logs app" }
         $code = (& docker compose -p $Project -f $compose exec -T app moneyhub setup-code 2>&1) -join "`n"
         Say ''
         Say 'Plainbook is running in Docker Desktop.'
@@ -186,7 +186,8 @@
         $flags = "--port $Port"
         if ($Version) { $flags += " --version $Version" }
         if ($Force) { $flags += ' --force' }
-        $script = "curl -fsSL $Base/install.sh | PLAINBOOK_NO_BROWSER=1 sh -s -- $flags"
+        # A file, not a pipe: sh reports success for an empty pipe, so a failed download would look like a finished install.
+        $script = "curl -fsSL -o ~/.plainbook-install.sh $Base/install.sh && PLAINBOOK_NO_BROWSER=1 sh ~/.plainbook-install.sh $flags && rm -f ~/.plainbook-install.sh"
         if ((Invoke-Wsl -Distro $Distro -Script $script) -ne 0) {
             Exit-WithMessage ("the installer in $Distro stopped; see the messages above. Where they suggest --force, " +
                 "set `$env:PLAINBOOK_FORCE = 1 and run this line again.")

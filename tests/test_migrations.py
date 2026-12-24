@@ -146,6 +146,30 @@ class MigrationRunner(unittest.TestCase):
         self.assertEqual(len(archives), 1)
         self.assertEqual(backup.inspect(archives[0])["schema"], 1)
 
+    def test_an_upgrade_that_keeps_failing_makes_one_copy(self):
+        db, conn = self.v1()
+        conn.close()
+        backups = db.parent / "backups"
+        with mock.patch.object(migrations, "apply", side_effect=migrations.MigrationError("stopped")):
+            for _ in range(3):
+                with self.assertRaises(migrations.MigrationError):
+                    hubdb.open_hub(db)
+        self.assertEqual(len(list(backups.iterdir())), 1)
+        hubdb.open_hub(db).close()
+        hubdb.open_hub(db).close()
+        self.assertEqual(len(list(backups.iterdir())), 1, "the same version makes no other")
+        self.assertFalse((db.parent / "upgrade.json").exists())
+
+    def test_another_program_version_saves_a_copy_and_only_three_stay(self):
+        db, conn = self.v1()
+        conn.close()
+        hubdb.open_hub(db).close()
+        for n in range(4):
+            with mock.patch("moneyhub_oss.__version__", f"0.2.{n}"), mock.patch.object(backup, "_stamp", return_value=f"2030010{n + 1}T000000Z"):
+                hubdb.open_hub(db).close()
+        names = sorted(p.name for p in (db.parent / "backups").iterdir())
+        self.assertEqual(names, [f"moneyhub-before-v0.2.{n}-2030010{n + 1}T000000Z.tar.gz" for n in (1, 2, 3)])
+
     def test_the_migrate_command_backs_up_before_it_upgrades(self):
         db, conn = self.v1()
         conn.close()

@@ -196,6 +196,15 @@ fn build_index(folders: &[Value], members: &IndexMap<String, Vec<Value>>, txns: 
     Ok((membership, counts))
 }
 
+/// A folder member's transaction, from a rebuild that copies the rows or from one that shares them with `txns`.
+pub fn row<'d>(d: &'d Value, id: &str) -> Option<&'d Value> {
+    let folders = d.at("folders");
+    match folders.get("row_index") {
+        Some(index) => d.at("txns").get(index.get(id)?.as_u64()? as usize),
+        None => folders.at("rows").get(id),
+    }
+}
+
 pub fn evaluate(
     folder_rows: &[Value],
     member_rows: &[Value],

@@ -196,6 +196,23 @@ fn old_bank_keeps_linked_keys_and_uses_the_import_day() {
 }
 
 #[test]
+fn a_pending_csv_row_waits_for_the_statement_that_posts_it() {
+    let db = Bank::new();
+    let csv = "Date,Name,Amount,Status\n2026-01-01,Shop,-1,Posted\n2026-01-02,Hotel hold,-300,Pending\n";
+    let file = sources::parse_csv(
+        csv,
+        &json!({"date":"Date","description":"Name","amount":"Amount","pending":"Status"}),
+        "checking",
+        "USD",
+        Value::Null,
+    )
+    .unwrap();
+    assert_eq!(db.load(&file)["added"], 1);
+    let stored: i64 = db.0.db.query_row("SELECT sum(amount_cents) FROM transactions", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, 100);
+}
+
+#[test]
 fn a_csv_needs_an_account_and_uses_the_whole_reference() {
     let db = Bank::new();
     let long = "Y".repeat(250);
@@ -242,4 +259,34 @@ fn mixed_owners_require_review_before_any_write() {
     let error = result.unwrap_err();
     assert!(error.contains("backup") && error.contains("original statements"));
     assert_eq!(db.current(), 5000);
+}
+
+#[test]
+fn an_exact_nickname_wins_and_the_message_lists_the_others() {
+    let db = Bank::new();
+    let bank = "Imported statement";
+    // 0.1.0 kept each spelling as its own account.
+    for name in ["Daily", "DAILY"] {
+        let item = format!("imp_{}", &platform::hash(format!("{bank}\0{name}"))[..16]);
+        db.0.upsert_item(&json!({"item_id":item,"env":"file","token_item":"","institution_name":bank})).unwrap();
+        db.0.db.execute("INSERT INTO accounts(account_id,item_id,name,updated_at) VALUES(?1,?2,?1,'old')", [name, item.as_str()]).unwrap();
+    }
+    let file = |name: &str| sources::parse_csv("Date,Name,Amount\n2026-01-01,Shop,-1\n",
+        &json!({"date":"Date","description":"Name","amount":"Amount"}), name, "USD", Value::Null).unwrap();
+    let error = load_file(&db.0, &file("daily"), "USD", None).unwrap_err();
+    assert!(error.contains("more than one account") && error.ends_with("exactly: “DAILY”, “Daily”."), "{error}");
+    assert_eq!(db.0.counts().unwrap()["transactions"], 0);
+    for name in ["Daily", "DAILY"] {
+        assert_eq!(db.load(&file(name))["added"], 1);
+        let rows: i64 = db.0.db.query_row("SELECT count(*) FROM transactions WHERE account_id=?", [name], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+    }
+}
+
+#[test]
+fn a_two_digit_year_read_as_four_digits_is_refused() {
+    let read = |format: &str| sources::parse_csv("Date,Name,Amount\n06/01/26,Shop,-1\n",
+        &json!({"date":"Date","description":"Name","amount":"Amount","date_format":format}), "Daily", "USD", Value::Null);
+    assert!(read("%m/%d/%Y").unwrap_err().contains("no usable date"));
+    assert_eq!(read("%m/%d/%y").unwrap()["transactions"][0]["date"], "2026-06-01");
 }

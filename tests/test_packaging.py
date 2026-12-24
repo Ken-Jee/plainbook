@@ -159,6 +159,41 @@ class Compose(unittest.TestCase):
                 self.assertTrue(port.startswith("127.0.0.1:"), f"{name} exposes {port}")
                 self.assertNotIn("0.0.0.0", port)
 
+    def test_every_service_gets_the_time_zone(self):
+        # Docker runs on UTC, so a US evening counted as the next day.
+        for name, svc in COMPOSE["services"].items():
+            self.assertEqual(svc["environment"].get("TZ"), "${TZ:-}", name)
+
+    def test_the_documented_line_finds_the_time_zone(self):
+        """Runs the lines from the guide against a made-up /etc."""
+        import tempfile
+        guide = (ROOT / "docs/install.md").read_text()
+        lines = [[x for x in guide.splitlines() if "/etc/localtime" in x or "TZ=%s" in x]]
+        self.assertEqual(len(lines[0]), 2)
+        self.assertIn("(docs/install.md#already-use-docker)", (ROOT / "README.md").read_text())
+        self.assertRegex(guide, r"(?m)^#+ Already use Docker")
+        zone = "/usr/share/zoneinfo/America/New_York"
+        for what, link, text, before, want in [
+                ("a link", zone, None, "", "TZ=America/New_York"),
+                ("a Mac", "/var/db/timezone/zoneinfo/Europe/Paris", None, "", "TZ=Europe/Paris"),
+                ("a plain file", "", "Asia/Tokyo\n", "", "TZ=Asia/Tokyo"),
+                ("only /etc/timezone", None, "Asia/Tokyo\n", "", "TZ=Asia/Tokyo"),
+                ("no answer", "", None, "", ""),
+                ("an .env without a last newline", zone, None, "MONEYHUB_PORT=9000", "MONEYHUB_PORT=9000 TZ=America/New_York")]:
+            with self.subTest(what), tempfile.TemporaryDirectory() as d:
+                etc = Path(d, "etc")
+                etc.mkdir()
+                if link:
+                    (etc / "localtime").symlink_to(link)
+                elif link == "":
+                    (etc / "localtime").write_bytes(b"TZif2")
+                if text:
+                    (etc / "timezone").write_text(text)
+                env = Path(d, ".env")
+                env.write_text(before)
+                subprocess.run(["sh", "-c", "\n".join(lines[0]).replace("/etc/", f"{etc}/")], cwd=d, check=True, capture_output=True)
+                self.assertEqual(" ".join(env.read_text().split()), want)
+
     def test_it_starts_from_the_compose_file_alone(self):
         # No secrets folder, no .env, no build: `docker compose up -d` in an empty folder.
         self.assertNotIn("secrets", COMPOSE)
